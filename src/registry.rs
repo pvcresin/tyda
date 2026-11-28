@@ -5471,9 +5471,14 @@ impl TypeRegistry {
                 if resolved != Type::Untyped && Self::is_resolved_attr_return_type(&resolved) {
                     return Some(resolved);
                 }
+                // `@h = h.dup` makes the value `X | f(h)`. Handing that out for `h` puts the
+                // whole value inside the next write, and each writer nests it once more. Such
+                // a value has no finite expansion, so the reader stays a reference.
+                if self.ivar_value_nests_own_reader(class_name, is_singleton, &ivar, &ivar_ty) {
+                    return None;
+                }
                 return Some(ivar_ty);
-            }
-            if !matches!(
+            } else if !matches!(
                 ivar_ty,
                 Type::Untyped
                     | Type::ParamRef(_)
@@ -5483,8 +5488,7 @@ impl TypeRegistry {
                     | Type::ReceiverMethodRef(..)
             ) {
                 return Some(ivar_ty);
-            }
-            if matches!(
+            } else if matches!(
                 ivar_ty,
                 Type::IvarRef(_) | Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
             ) {
@@ -9879,6 +9883,90 @@ impl TypeRegistry {
                 .attr_ivar_name_through_ancestors(class_name, method.as_str(), is_singleton)
                 .as_deref()
                 == Some(ivar)
+    }
+
+    /// Whether `ty` is a read of `ivar` itself: the ivar, or a self call of its reader.
+    fn is_own_ivar_read(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        ty: &Type,
+    ) -> bool {
+        match ty {
+            Type::IvarRef(name) => name.as_str() == ivar,
+            Type::MethodReturnRef(owner, method) => {
+                (owner.as_str() == class_name
+                    || self.resolve_method_call_owner_ref(owner, method, is_singleton)
+                        == self.resolve_method_call_owner_ref(class_name, method, is_singleton))
+                    && self
+                        .attr_ivar_name_through_ancestors(owner, method.as_str(), is_singleton)
+                        .as_deref()
+                        == Some(ivar)
+            }
+            Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => {
+                self.is_own_ivar_read(class_name, is_singleton, ivar, inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn type_reads_own_ivar(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        ty: &Type,
+    ) -> bool {
+        if self.is_own_ivar_read(class_name, is_singleton, ivar, ty) {
+            return true;
+        }
+        let reads = |inner: &Type| self.type_reads_own_ivar(class_name, is_singleton, ivar, inner);
+        match ty {
+            Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
+                parts.iter().any(reads)
+            }
+            Type::Generic { args, .. } => args.iter().any(reads),
+            Type::Array(Some(inner))
+            | Type::ReceiverMethodRef(inner, _)
+            | Type::PatternIndexRef(inner, _)
+            | Type::PatternRestRef(inner)
+            | Type::PatternTrailingRef(inner, _)
+            | Type::PatternKeyRef(inner, _)
+            | Type::PatternKeyRestRef(inner, _)
+            | Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner)
+            | Type::SplatRef(inner) => reads(inner),
+            Type::Hash(key, value) => {
+                key.as_deref().is_some_and(reads) || value.as_deref().is_some_and(reads)
+            }
+            Type::DeferredSafeNavigation(receiver, result) => reads(receiver) || reads(result),
+            Type::Record(fields) => fields.iter().any(|field| reads(&field.value)),
+            Type::Proc(proc_type) => reads(&proc_type.return_type),
+            _ => false,
+        }
+    }
+
+    /// Whether a member of the stored value of `ivar` reads the ivar again below the union
+    /// level (`@h = h.dup`). A read at the union level (`@h = h || {}`) adds nothing instead.
+    fn ivar_value_nests_own_reader(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        value: &Type,
+    ) -> bool {
+        let nests = |part: &Type| {
+            !self.is_own_ivar_read(class_name, is_singleton, ivar, part)
+                && self.type_reads_own_ivar(class_name, is_singleton, ivar, part)
+        };
+        match value {
+            Type::Union(parts) => parts.iter().any(nests),
+            other => nests(other),
+        }
     }
 
     fn is_known_ivar_value(ty: &Type) -> bool {

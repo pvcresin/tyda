@@ -216,6 +216,32 @@ fn forwarded_keywords_with_reader_chain(fields: usize) -> String {
     src
 }
 
+/// An attr_reader whose ivar starts unknown, and `writers` methods that each write the ivar
+/// back from its own reader (`Honeybadger::Config`, `self.ruby = ruby.merge(...).freeze`).
+fn ivar_rewritten_from_its_reader(writers: usize) -> String {
+    let mut src =
+        String::from("class C\n  def initialize\n    @h = foo\n  end\n  attr_reader :h\n");
+    for i in 1..=writers {
+        src.push_str(&format!("  def m{i} = @h = h.dup.dup.dup\n"));
+    }
+    src.push_str("end\n");
+    src
+}
+
+/// Two attr_readers whose ivars start unknown, each written back from the other's reader.
+fn ivars_rewritten_from_each_other(writers: usize) -> String {
+    let mut src = String::from(
+        "class C\n  def initialize\n    @a = foo\n    @b = bar\n  end\n  attr_reader :a, :b\n",
+    );
+    for i in 1..=writers {
+        src.push_str(&format!(
+            "  def m{i} = @a = b.dup.dup\n  def n{i} = @b = a.dup.dup\n"
+        ));
+    }
+    src.push_str("end\n");
+    src
+}
+
 /// Corpus of pathological Ruby / RBS / RBI. `scale` switches the generated size
 /// (moderate for the default tests, extreme for the aggressive tests).
 fn corpus(scale: usize) -> Vec<Probe> {
@@ -532,8 +558,9 @@ end
         "class A\n  attr_reader :x\n  def initialize\n    @x = compute\n  end\n  def compute = x\nend\n\ndef g = A.new.x\n".to_string(),
     ));
 
-    // --- Readers that feed parameters of their own class (each grew exponentially) ---
-    // Every field of the copy method asks for one parameter of that method again.
+    // --- Readers that feed their own ivar or parameters (each grew exponentially) ---
+    // Every field of the copy method asks for one parameter of that method again, and every
+    // writer puts the reader's value inside the next write.
     let fields = scale.clamp(2, 20);
     probes.push(ruby(
         "keyword_defaults_from_readers",
@@ -542,6 +569,14 @@ end
     probes.push(ruby(
         "forwarded_keywords_with_reader_chain",
         forwarded_keywords_with_reader_chain(fields),
+    ));
+    probes.push(ruby(
+        "ivar_rewritten_from_its_reader",
+        ivar_rewritten_from_its_reader(fields),
+    ));
+    probes.push(ruby(
+        "ivars_rewritten_from_each_other",
+        ivars_rewritten_from_each_other(fields),
     ));
 
     // --- Circular class / module hierarchies ---
@@ -986,32 +1021,5 @@ fn known_issue_loop_case_with_breaking_arms_grows_cubically() {
     assert!(
         ratio > 16.0,
         "known issue fixed (ratio {ratio:.1}); move loop_case_with_breaking_arms into the corpus"
-    );
-}
-
-/// An attr_reader whose ivar starts unknown, and `writers` methods that each write the ivar
-/// back from its own reader (`Honeybadger::Config`, `self.ruby = ruby.merge(...).freeze`).
-fn ivar_rewritten_from_its_reader(writers: usize) -> String {
-    let mut src =
-        String::from("class C\n  def initialize\n    @h = foo\n  end\n  attr_reader :h\n");
-    for i in 1..=writers {
-        src.push_str(&format!("  def m{i} = @h = h.dup.dup.dup\n"));
-    }
-    src.push_str("end\n");
-    src
-}
-
-#[test]
-fn known_issue_ivar_rewritten_from_its_reader_grows_exponentially() {
-    let ratio = growth_ratio(
-        ivar_rewritten_from_its_reader(2),
-        ivar_rewritten_from_its_reader(3),
-    );
-    // Known issue: the receiver method references fan out over every union member and the
-    // memo is keyed on a type that grows each level, so one more writer multiplies the time
-    // (4 writers take about 10s and 1.2GB). Linear growth would keep this ratio near 1.5.
-    assert!(
-        ratio > 8.0,
-        "known issue fixed (ratio {ratio:.1}); move ivar_rewritten_from_its_reader into the corpus"
     );
 }

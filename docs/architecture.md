@@ -336,6 +336,8 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
   その parameter だけを解決し、他は `untyped` として返す。他の parameter も解決すると、それぞれが読む reader と
   call site を通ってこの method の parameter を再び求め、parameter 数に対して指数的に伸びる。default が
   他の parameter を読む場合は、全 parameter を解決する。
+- ivar の値が union の要素より下でその ivar 自身を読む場合（`@h = h.dup`）、reader は値を展開せず参照のまま残す。
+  展開すると書き込みのたびに値が入れ子になり、有限の型にならない。
 - 名前だけから戻り値を補う恒久テーブルは少数箇所に集約し、追加前に RBS / plugin で表現できないか確認する。
 - framework DSL は中央の巨大な if-chain ではなく plugin registry に追加する。
 - 個別リポジトリの動的 DSL 登録を解析コアへ持ち込まない。
