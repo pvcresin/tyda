@@ -238,3 +238,40 @@ module Haml::Preserver
   TAGS: ["a", "b"]
 end
 ```
+
+## Default of an optional parameter widens when the body is typed again
+
+### update
+
+```ruby
+class Report
+  LEVELS = { error: 1, warning: 2 }
+
+  def initialize(tags: nil)
+    @tags = tags
+  end
+
+  def by_keyword(severity: :error)
+    level = LEVELS[severity]
+    names = @tags.map { |tag| tag } if @tags
+    [level, names]
+  end
+
+  def by_position(count = 1)
+    names = @tags.map { |tag| tag }
+    [count, names]
+  end
+end
+```
+
+### result
+
+```rbs
+class Report
+  LEVELS: { error: 1, warning: 2 }
+
+  def initialize: (?tags: nil) -> void
+  def by_keyword: (?severity: Symbol) -> [(1 | 2)?, untyped]
+  def by_position: (?Integer count) -> [Integer, untyped]
+end
+```

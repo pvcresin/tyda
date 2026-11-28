@@ -68333,7 +68333,7 @@ impl<'a> InferenceEngine<'a> {
             .cloned()
             .map(|ctx| self.enter_method_body_context(ctx));
 
-        let (raw_param_types, has_keyword_sites) = {
+        let (raw_param_types, has_keyword_sites, has_call_site) = {
             let call_sites = self.registry.get_call_sites(class_name);
             let method_call_sites: Vec<&CallSite> = call_sites
                 .iter()
@@ -68343,6 +68343,7 @@ impl<'a> InferenceEngine<'a> {
                 })
                 .chain(&includer_call_sites)
                 .collect();
+            let has_call_site = !method_call_sites.is_empty();
             let has_keyword_sites = method_call_sites.iter().any(|site| {
                 !site.keyword_arg_types.is_empty() || site.keyword_rest_shape.is_some()
             });
@@ -68368,7 +68369,17 @@ impl<'a> InferenceEngine<'a> {
                     &method_call_sites,
                 ),
                 has_keyword_sites,
+                has_call_site,
             )
+        };
+        // A call that leaves an optional parameter out gives it the default's own value. With
+        // no caller known, one may pass another value: the default widens as an argument does.
+        let default_value = |default_ty: Type| {
+            if has_call_site {
+                default_ty
+            } else {
+                default_ty.widen_arg_for_param()
+            }
         };
         let resolved_param_types: Vec<Type> = raw_param_types
             .iter()
@@ -68478,7 +68489,7 @@ impl<'a> InferenceEngine<'a> {
                                 }
                             }
                             ty = if ty == Type::Untyped {
-                                default_ty
+                                default_value(default_ty)
                             } else {
                                 ty.union_with(default_ty)
                             };
@@ -68526,7 +68537,7 @@ impl<'a> InferenceEngine<'a> {
                         let ty = if pi.kind == ParamKind::KeywordOptional {
                             if let Some(default_ty) = pi.default_type.clone() {
                                 if matches!(ty, Type::Untyped | Type::KeywordParamRef(_)) {
-                                    default_ty
+                                    default_value(default_ty)
                                 } else {
                                     ty.union_with(default_ty)
                                 }
