@@ -32629,6 +32629,7 @@ impl<'a> InferenceEngine<'a> {
                                 class_name,
                                 parse_result,
                                 scope,
+                                Some((&arg_types, &kw_types)),
                             )
                         {
                             break 'no_recv result;
@@ -32885,6 +32886,7 @@ impl<'a> InferenceEngine<'a> {
                                         class_name,
                                         parse_result,
                                         scope,
+                                        Some((&arg_types_for_resolve, &kw_types_for_resolve)),
                                     )
                                 {
                                     resolved = Some(ty);
@@ -34306,6 +34308,8 @@ impl<'a> InferenceEngine<'a> {
                         let mut call_arg_types_for_generic: Vec<Type> = Vec::new();
                         let mut call_kw_arg_types_for_generic: HashMap<String, Type> =
                             HashMap::new();
+                        // Set once the two above hold the call's arguments as inferred.
+                        let mut call_args_collected = false;
                         let mut user_defined_block_call_result: Option<Type> = None;
                         let mut block_uses_rbs_signature = false;
                         let mut first_pass_block_return: Option<Type> = None;
@@ -34385,6 +34389,7 @@ impl<'a> InferenceEngine<'a> {
                             }
                             call_arg_types_for_generic = arg_types.clone();
                             call_kw_arg_types_for_generic = kw_types.clone();
+                            call_args_collected = !has_bot_argument;
                             let method_is_singleton = Self::receiver_is_singleton_dispatch(
                                 &receiver,
                                 scope.singleton_dispatch,
@@ -35386,6 +35391,10 @@ impl<'a> InferenceEngine<'a> {
                             class_name,
                             parse_result,
                             scope,
+                            call_args_collected.then_some((
+                                call_arg_types_for_generic.as_slice(),
+                                &call_kw_arg_types_for_generic,
+                            )),
                         ) {
                             break 'recv wrap(overload_result);
                         }
@@ -51340,6 +51349,7 @@ impl<'a> InferenceEngine<'a> {
 
     /// An optional receiver picks the overload for the arguments on its value. A `nil` arm
     /// without the method raises, so it adds nothing to the result.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overloaded_call_per_arm(
         &mut self,
         call_node: &ruby_prism::CallNode<'_>,
@@ -51348,6 +51358,7 @@ impl<'a> InferenceEngine<'a> {
         class_name: &str,
         parse_result: &ParseResult<'_>,
         scope: &Scope,
+        collected_args: Option<(&[Type], &HashMap<String, Type>)>,
     ) -> Option<Type> {
         // Decide the arms first, so a call this rule leaves to the others changes nothing.
         if parts
@@ -51382,6 +51393,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                collected_args,
             )?;
             // An arm that cannot tell leaves the whole call to the general rules.
             if result == Type::Untyped {
@@ -51392,6 +51404,8 @@ impl<'a> InferenceEngine<'a> {
         (!results.is_empty()).then(|| Type::from_type_vec(results))
     }
 
+    /// `collected_args` are the call's arguments when the caller has already inferred them.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overloaded_call(
         &mut self,
         call_node: &ruby_prism::CallNode<'_>,
@@ -51400,6 +51414,7 @@ impl<'a> InferenceEngine<'a> {
         class_name: &str,
         parse_result: &ParseResult<'_>,
         scope: &Scope,
+        collected_args: Option<(&[Type], &HashMap<String, Type>)>,
     ) -> Option<Type> {
         if let Type::Union(parts) = receiver_type
             && let Some(result) = self.resolve_overloaded_call_per_arm(
@@ -51409,6 +51424,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                collected_args,
             )
         {
             return Some(result);
@@ -51429,8 +51445,16 @@ impl<'a> InferenceEngine<'a> {
             return None;
         }
 
-        let (arg_types, kw_arg_types) =
-            self.collect_call_arg_types_with_kw_skip(call_node, parse_result, class_name, scope, 0);
+        let (arg_types, kw_arg_types) = match collected_args {
+            Some((positional, keywords)) => (positional.to_vec(), keywords.clone()),
+            None => self.collect_call_arg_types_with_kw_skip(
+                call_node,
+                parse_result,
+                class_name,
+                scope,
+                0,
+            ),
+        };
         if arg_types.is_empty() && kw_arg_types.is_empty() {
             return None;
         }
@@ -56235,6 +56259,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                None,
             );
         }
 
