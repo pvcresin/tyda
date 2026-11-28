@@ -966,7 +966,7 @@ fn keyword_defaults_from_two_other_readers(fields: usize) -> String {
 fn known_issue_keyword_defaults_from_two_other_readers_grow_exponentially() {
     let ratio = growth_ratio(
         keyword_defaults_from_two_other_readers(4),
-        keyword_defaults_from_two_other_readers(9),
+        keyword_defaults_from_two_other_readers(11),
     );
     // Known issue: a reader resolves through the parameter that feeds its ivar, and that
     // parameter's default reads two more readers. The cycle guards cut each path only where
