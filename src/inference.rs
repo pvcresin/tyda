@@ -738,6 +738,15 @@ struct CollectedCallArgs {
     open_splat: Option<u16>,
 }
 
+/// What processing one statement found.
+struct ProcessedStatement {
+    exits: bool,
+    /// What the statement does to facts on self once it ends.
+    deferred_effect: Option<SelfFactEffect>,
+    /// The statement's value, when processing inferred it.
+    value: Option<Type>,
+}
+
 struct IndexWriteKey<'n, 'pr> {
     node: &'n Node<'pr>,
     slice: bool,
@@ -1302,9 +1311,6 @@ pub struct InferenceEngine<'a> {
     /// the merged registry, as the files that declare them left them.
     replay_loads_workspace_classes: bool,
     replay_workspace_classes: FxHashSet<String>,
-    /// The value a local write statement just assigned, so the statement's value is not
-    /// inferred again with the scope it changed.
-    last_local_write_value: Option<(usize, Type)>,
     case_when_narrowing_enabled: bool,
     source_base_case_equality_override: bool,
     /// Source of each `===` defined in this file, reparsed when a call site asks how it narrows.
@@ -3031,7 +3037,6 @@ impl<'a> InferenceEngine<'a> {
             suppress_external_merge: false,
             replay_loads_workspace_classes: false,
             replay_workspace_classes: FxHashSet::default(),
-            last_local_write_value: None,
             case_when_narrowing_enabled: false,
             source_base_case_equality_override: false,
             source_case_equality_defs: HashMap::new(),
@@ -3150,7 +3155,6 @@ impl<'a> InferenceEngine<'a> {
             suppress_external_merge: false,
             replay_loads_workspace_classes: false,
             replay_workspace_classes: FxHashSet::default(),
-            last_local_write_value: None,
             case_when_narrowing_enabled: false,
             source_base_case_equality_override: false,
             source_case_equality_defs: HashMap::new(),
@@ -24093,22 +24097,22 @@ impl<'a> InferenceEngine<'a> {
                 return ty;
             }
         }
-        self.last_local_write_value = None;
-        let (_, deferred_effect) =
-            self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
+        let ProcessedStatement {
+            deferred_effect,
+            value,
+            ..
+        } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
         // Inferring `x = f(x)` again would read the `x` it just wrote. In a loop or block that
         // value does reach the next pass, so the call sees it there.
         let in_loop = scope.loop_depth > 0 || scope.jump_entry_locals.is_some();
-        let assigned = self
-            .last_local_write_value
-            .take()
-            .filter(|(offset, _)| {
-                !in_loop
-                    && node.as_local_variable_write_node().is_some()
-                    && *offset == node.location().start_offset()
-            })
-            .map(|(_, ty)| ty);
-        let ty = match assigned {
+        let value = if node.as_local_variable_write_node().is_some() {
+            value.filter(|_| !in_loop)
+        } else {
+            // Walking the statement can load classes and record call sites, so a value that still
+            // waits on another method may resolve when it is inferred again.
+            value.filter(|ty| !Self::type_waits_on_method_return(ty))
+        };
+        let ty = match value {
             Some(ty) => ty,
             None => self.infer_node_type(class_name, node, parse_result, scope),
         };
@@ -28054,8 +28058,11 @@ impl<'a> InferenceEngine<'a> {
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
     ) -> bool {
-        let (statement_exits, deferred_effect) =
-            self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
+        let ProcessedStatement {
+            exits: statement_exits,
+            deferred_effect,
+            ..
+        } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
         if let Some(effect) = deferred_effect {
             scope.apply_self_fact_effect(&effect);
         }
@@ -28177,15 +28184,15 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    /// Also returns what the statement does to facts on self once it ends. They still hold while
-    /// its own value is inferred, because the statement reads its operands before its last call.
+    /// Facts on self that the statement invalidates still hold while its own value is inferred,
+    /// because the statement reads its operands before its last call, so they are returned.
     fn process_statement_keeping_read_facts(
         &mut self,
         class_name: &str,
         node: &Node<'_>,
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
-    ) -> (bool, Option<SelfFactEffect>) {
+    ) -> ProcessedStatement {
         let _trace_site = self.enter_trace_site(class_name, node, parse_result, scope);
         if !scope.array_first_facts.is_empty()
             && !Self::statement_consumes_array_first_fact(node, &scope.array_first_facts)
@@ -28235,7 +28242,7 @@ impl<'a> InferenceEngine<'a> {
             None
         };
         if node.as_call_node().is_some() && Self::condition_has_flow_effects(node) {
-            self.infer_node_type(class_name, node, parse_result, scope);
+            let value = self.infer_node_type(class_name, node, parse_result, scope);
             self.apply_condition_effects(
                 class_name,
                 node,
@@ -28243,9 +28250,14 @@ impl<'a> InferenceEngine<'a> {
                 parse_result,
                 scope,
             );
-            return (false, deferred_effect);
+            return ProcessedStatement {
+                exits: false,
+                deferred_effect,
+                value: Some(value),
+            };
         }
         let mut statement_exits = false;
+        let mut value = None;
         match node {
             Node::DefNode { .. } => {
                 if let Some(def_node) = node.as_def_node() {
@@ -28266,8 +28278,7 @@ impl<'a> InferenceEngine<'a> {
                 let runtime_fact =
                     self.runtime_fact_from_value(class_name, &value_node, parse_result, scope);
                 let value_type = self.infer_node_type(class_name, node, parse_result, scope);
-                self.last_local_write_value =
-                    Some((write_node.location().start_offset(), value_type.clone()));
+                value = Some(value_type.clone());
                 self.record_assigned_short_circuit_control(
                     class_name,
                     &value_node,
@@ -29375,7 +29386,7 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
                     }
-                    self.infer_node_type(class_name, node, parse_result, scope);
+                    value = Some(self.infer_node_type(class_name, node, parse_result, scope));
                     self.apply_runtime_fact_call(class_name, &call_node, parse_result, scope);
                 }
                 self.apply_assertion_narrowing(class_name, &call_node, parse_result, scope);
@@ -29475,7 +29486,7 @@ impl<'a> InferenceEngine<'a> {
                     .1;
             }
             _ => {
-                self.infer_node_type(class_name, node, parse_result, scope);
+                value = Some(self.infer_node_type(class_name, node, parse_result, scope));
                 self.apply_condition_effects(
                     class_name,
                     node,
@@ -29486,7 +29497,11 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         scope.clear_array_first_facts();
-        (statement_exits, deferred_effect)
+        ProcessedStatement {
+            exits: statement_exits,
+            deferred_effect,
+            value,
+        }
     }
 
     fn infer_node_type_with_scope(
@@ -58687,6 +58702,42 @@ impl<'a> InferenceEngine<'a> {
             | Type::NonNilProjection(inner) => Self::type_contains_method_reference(inner),
             Type::DeferredSafeNavigation(receiver, _) => {
                 Self::type_contains_method_reference(receiver)
+            }
+            _ => false,
+        }
+    }
+
+    /// `untyped`, or a method's return that is not known yet anywhere in the type. A call on a
+    /// parameter waits for the callers instead, so it does not count.
+    fn type_waits_on_method_return(ty: &Type) -> bool {
+        match ty {
+            Type::Untyped | Type::MethodReturnRef(..) => true,
+            Type::ReceiverMethodRef(receiver, _) => match receiver.as_ref() {
+                Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::IvarRef(_) => false,
+                Type::ReceiverMethodRef(..) | Type::Union(_) => {
+                    Self::type_waits_on_method_return(receiver)
+                }
+                _ => true,
+            },
+            Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
+                parts.iter().any(Self::type_waits_on_method_return)
+            }
+            Type::Array(Some(inner))
+            | Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => Self::type_waits_on_method_return(inner),
+            Type::Hash(key, value) => [key, value]
+                .into_iter()
+                .flatten()
+                .any(|part| Self::type_waits_on_method_return(part)),
+            Type::Record(fields) => fields
+                .iter()
+                .any(|field| Self::type_waits_on_method_return(&field.value)),
+            Type::Generic { args, .. } => args.iter().any(Self::type_waits_on_method_return),
+            Type::Proc(proc_type) => Self::type_waits_on_method_return(&proc_type.return_type),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Self::type_waits_on_method_return(receiver)
+                    || Self::type_waits_on_method_return(result)
             }
             _ => false,
         }

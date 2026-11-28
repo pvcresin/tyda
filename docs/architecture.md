@@ -332,6 +332,13 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
 
 - 型の深さ、union の要素数、式木の fuel、collection shape の成長に上限を設ける。
 - 上限に達した場合は panic / hang / OOM を避けて `untyped` へ縮退する。
+- fuel は病的入力の安全弁で、通常のコードでは使い切らない。そのため同じ式を何度も推論しない。文の走査で
+  推論した値は、`untyped` やまだ決まらない他の method の戻り値を含まなければそのまま文の値に使い、overload の
+  選択も集めた引数型を使い回す。括弧や block の最後の文が入れ子になっても、式ごとの推論回数は深さで増えない。
+  他の method の戻り値を待つ値は、文の走査で class の読み込みや call site の記録が進むので推論し直す。loop /
+  block 内の local 代入も、次の pass の値を読むため推論し直す。
+- block 付き呼び出しの文は、値を求める走査と外側の scope への効果を求める走査で block を 2 回走査し、入れ子の
+  block ではこれが段ごとに重なる（`tests/pathological_inputs.rs` の `known_issue_nested_block_calls_grow_exponentially`）。
 - 名前だけから戻り値を補う恒久テーブルは少数箇所に集約し、追加前に RBS / plugin で表現できないか確認する。
 - framework DSL は中央の巨大な if-chain ではなく plugin registry に追加する。
 - 個別リポジトリの動的 DSL 登録を解析コアへ持ち込まない。
