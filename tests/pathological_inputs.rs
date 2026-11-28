@@ -166,6 +166,56 @@ fn repeat(line: &str, n: usize) -> String {
     line.repeat(n)
 }
 
+/// `def update(a: self.a, ...) = self.class.new(a: a, ...)`: the copy-with-changes method of
+/// immutable value objects (`RBS::AST::Members::MethodDefinition#update`).
+fn keyword_defaults_from_readers(fields: usize) -> String {
+    let names: Vec<String> = (1..=fields).map(|i| format!("f{i}")).collect();
+    let mut src = String::from("class P\n");
+    for name in &names {
+        src.push_str(&format!("  attr_reader :{name}\n"));
+    }
+    let required: Vec<String> = names.iter().map(|n| format!("{n}:")).collect();
+    src.push_str(&format!("  def initialize({})\n", required.join(", ")));
+    for name in &names {
+        src.push_str(&format!("    @{name} = {name}\n"));
+    }
+    src.push_str("  end\n");
+    let defaults: Vec<String> = names.iter().map(|n| format!("{n}: self.{n}")).collect();
+    let passed: Vec<String> = names.iter().map(|n| format!("{n}: {n}")).collect();
+    src.push_str(&format!(
+        "  def update({}) = self.class.new({})\nend\n",
+        defaults.join(", "),
+        passed.join(", ")
+    ));
+    src
+}
+
+/// A base class with keyword `initialize`, two subclasses forwarding the keywords with
+/// `super`, and one expression that chains every reader (`Base#hash` in the steep gem).
+fn forwarded_keywords_with_reader_chain(fields: usize) -> String {
+    let names: Vec<String> = (1..=fields).map(|i| format!("f{i}")).collect();
+    let symbols: Vec<String> = names.iter().map(|n| format!(":{n}")).collect();
+    let required: Vec<String> = names.iter().map(|n| format!("{n}:")).collect();
+    let passed: Vec<String> = names.iter().map(|n| format!("{n}: {n}")).collect();
+    let mut src = format!(
+        "class Base\n  attr_reader {}\n  def initialize({})\n",
+        symbols.join(", "),
+        required.join(", ")
+    );
+    for name in &names {
+        src.push_str(&format!("    @{name} = {name}\n"));
+    }
+    src.push_str(&format!("  end\n  def use = {}\nend\n", names.join(" ^ ")));
+    for sub in 0..2 {
+        src.push_str(&format!(
+            "class Sub{sub} < Base\n  def initialize({})\n    super({})\n  end\nend\n",
+            required.join(", "),
+            passed.join(", ")
+        ));
+    }
+    src
+}
+
 /// Corpus of pathological Ruby / RBS / RBI. `scale` switches the generated size
 /// (moderate for the default tests, extreme for the aggressive tests).
 fn corpus(scale: usize) -> Vec<Probe> {
@@ -482,6 +532,18 @@ end
         "class A\n  attr_reader :x\n  def initialize\n    @x = compute\n  end\n  def compute = x\nend\n\ndef g = A.new.x\n".to_string(),
     ));
 
+    // --- Readers that feed parameters of their own class (each grew exponentially) ---
+    // Every field of the copy method asks for one parameter of that method again.
+    let fields = scale.clamp(2, 20);
+    probes.push(ruby(
+        "keyword_defaults_from_readers",
+        keyword_defaults_from_readers(fields),
+    ));
+    probes.push(ruby(
+        "forwarded_keywords_with_reader_chain",
+        forwarded_keywords_with_reader_chain(fields),
+    ));
+
     // --- Circular class / module hierarchies ---
     probes.push(ruby(
         "self_superclass",
@@ -779,44 +841,6 @@ fn growth_ratio(small: String, large: String) -> f64 {
     large_time.as_secs_f64() / small_time.as_secs_f64()
 }
 
-/// `def update(a: self.a, ...) = self.class.new(a: a, ...)`: the copy-with-changes method of
-/// immutable value objects (`RBS::AST::Members::MethodDefinition#update`).
-fn keyword_defaults_from_readers(fields: usize) -> String {
-    let names: Vec<String> = (1..=fields).map(|i| format!("f{i}")).collect();
-    let mut src = String::from("class P\n");
-    for name in &names {
-        src.push_str(&format!("  attr_reader :{name}\n"));
-    }
-    let required: Vec<String> = names.iter().map(|n| format!("{n}:")).collect();
-    src.push_str(&format!("  def initialize({})\n", required.join(", ")));
-    for name in &names {
-        src.push_str(&format!("    @{name} = {name}\n"));
-    }
-    src.push_str("  end\n");
-    let defaults: Vec<String> = names.iter().map(|n| format!("{n}: self.{n}")).collect();
-    let passed: Vec<String> = names.iter().map(|n| format!("{n}: {n}")).collect();
-    src.push_str(&format!(
-        "  def update({}) = self.class.new({})\nend\n",
-        defaults.join(", "),
-        passed.join(", ")
-    ));
-    src
-}
-
-#[test]
-fn known_issue_keyword_defaults_from_readers_grow_exponentially() {
-    let ratio = growth_ratio(
-        keyword_defaults_from_readers(2),
-        keyword_defaults_from_readers(6),
-    );
-    // Known issue: each extra field multiplies the time by about 10 (rbs gem `lib/rbs/ast`
-    // does not finish). Linear growth would keep this ratio near 1.
-    assert!(
-        ratio > 10.0,
-        "known issue fixed (ratio {ratio:.1}); move keyword_defaults_from_readers into the corpus"
-    );
-}
-
 /// `r = [r, *items]` inside `depth` nested `while` loops, with `items` untyped: the shape of a
 /// kpeg-generated parser (rdoc `lib/rdoc/markdown.rb`, which runs out of memory).
 fn nested_loops_growing_splat(depth: usize) -> String {
@@ -870,44 +894,53 @@ fn known_issue_sibling_loops_grow_with_locals_squared() {
     );
 }
 
-/// A base class with keyword `initialize`, two subclasses forwarding the keywords with
-/// `super`, and one expression that chains every reader (`Base#hash` in the steep gem).
-fn forwarded_keywords_with_reader_chain(fields: usize) -> String {
+/// A copy method whose keyword defaults each read two other readers
+/// (`def update(a: [b, c], b: [c, d], ...) = self.class.new(a: a, b: b, ...)`).
+fn keyword_defaults_from_two_other_readers(fields: usize) -> String {
     let names: Vec<String> = (1..=fields).map(|i| format!("f{i}")).collect();
-    let symbols: Vec<String> = names.iter().map(|n| format!(":{n}")).collect();
+    let mut src = String::from("class P\n");
+    for name in &names {
+        src.push_str(&format!("  attr_reader :{name}\n"));
+    }
     let required: Vec<String> = names.iter().map(|n| format!("{n}:")).collect();
-    let passed: Vec<String> = names.iter().map(|n| format!("{n}: {n}")).collect();
-    let mut src = format!(
-        "class Base\n  attr_reader {}\n  def initialize({})\n",
-        symbols.join(", "),
-        required.join(", ")
-    );
+    src.push_str(&format!("  def initialize({})\n", required.join(", ")));
     for name in &names {
         src.push_str(&format!("    @{name} = {name}\n"));
     }
-    src.push_str(&format!("  end\n  def use = {}\nend\n", names.join(" ^ ")));
-    for sub in 0..2 {
-        src.push_str(&format!(
-            "class Sub{sub} < Base\n  def initialize({})\n    super({})\n  end\nend\n",
-            required.join(", "),
-            passed.join(", ")
-        ));
-    }
+    src.push_str("  end\n");
+    let defaults: Vec<String> = (0..fields)
+        .map(|i| {
+            format!(
+                "{}: [self.{}, self.{}]",
+                names[i],
+                names[(i + 1) % fields],
+                names[(i + 2) % fields]
+            )
+        })
+        .collect();
+    let passed: Vec<String> = names.iter().map(|n| format!("{n}: {n}")).collect();
+    src.push_str(&format!(
+        "  def update({}) = self.class.new({})\nend\n",
+        defaults.join(", "),
+        passed.join(", ")
+    ));
     src
 }
 
 #[test]
-fn known_issue_forwarded_keywords_with_reader_chain_grow_exponentially() {
+fn known_issue_keyword_defaults_from_two_other_readers_grow_exponentially() {
     let ratio = growth_ratio(
-        forwarded_keywords_with_reader_chain(2),
-        forwarded_keywords_with_reader_chain(5),
+        keyword_defaults_from_two_other_readers(4),
+        keyword_defaults_from_two_other_readers(9),
     );
-    // Known issue: each reader in the chain resolves its type from the `initialize`
-    // keyword again through every `super` call site, without a memo, so each extra field
-    // multiplies the time by about 10.
+    // Known issue: a reader resolves through the parameter that feeds its ivar, and that
+    // parameter's default reads two more readers. The cycle guards cut each path only where
+    // it meets itself and nothing is shared between paths, so every simple path through the
+    // readers is walked (12 fields take seconds). The nested cycle also unrolls into an
+    // `Array[Array[...]]` as deep as the path instead of `untyped`.
     assert!(
         ratio > 10.0,
-        "known issue fixed (ratio {ratio:.1}); move forwarded_keywords_with_reader_chain into the corpus"
+        "known issue fixed (ratio {ratio:.1}); move keyword_defaults_from_two_other_readers into the corpus"
     );
 }
 
