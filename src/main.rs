@@ -1366,6 +1366,7 @@ fn run_cli(
         );
     }
 
+    tyda::guard_stats::report_if_requested();
     // Batch CLI: skip Drop of GB-scale registries / 64MiB rayon stacks. Walking
     // every allocation after stdout was already complete looks like a hang.
     std::process::exit(0);

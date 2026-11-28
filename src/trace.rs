@@ -648,7 +648,8 @@ impl Emitter<'_> {
             // Resolving the body again on the final registry names the methods it reads
             // through ancestors, call-site parameters, and attr readers.
             for (read_owner, read_method) in
-                self.registry.return_type_reads(owner_sym, name_sym, body)
+                self.registry
+                    .return_type_reads(owner_sym, name_sym, method.is_singleton, body)
             {
                 deps.push(self.method_ref(read_owner.as_str(), read_method.as_str(), None));
             }

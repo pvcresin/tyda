@@ -1007,6 +1007,7 @@ impl InferNodeGuard {
                     .with(|fuel| fuel.set(INFER_NODE_FUEL_BUDGET.with(std::cell::Cell::get)));
             }
             if current >= MAX_INFER_NODE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::InferNodeDepth);
                 return false;
             }
             depth.set(current + 1);
@@ -1025,6 +1026,7 @@ impl InferNodeGuard {
             }
         });
         if !fuel_ok {
+            crate::guard_stats::hit(crate::guard_stats::Guard::InferNodeFuel);
             INFER_NODE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
             return None;
         }
@@ -5517,6 +5519,7 @@ impl<'a> InferenceEngine<'a> {
         names.extend(then_scope.locals.keys().cloned());
         names.extend(else_scope.locals.keys().cloned());
         if names.len() > Self::MAX_PRECISE_SCOPE_MERGE_LOCALS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::ScopeMergeLocals);
             let mut merged = base.clone();
             let mut return_types = Vec::with_capacity(
                 base.return_types.len()
@@ -5896,6 +5899,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         if names.len() > Self::MAX_PRECISE_SCOPE_MERGE_LOCALS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::CorrelationLocals);
             return None;
         }
         let mut worlds = Vec::new();
@@ -5922,6 +5926,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         if worlds.len() > Self::MAX_CORRELATED_WORLDS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::CorrelatedWorlds);
             return None;
         }
         CorrelatedWorlds { names, worlds }
@@ -9150,6 +9155,9 @@ impl<'a> InferenceEngine<'a> {
                 loop_scope.regexp_required_captures = merged.regexp_required_captures;
                 break;
             }
+            if iteration + 1 == LOOP_FIXPOINT_LIMIT {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LoopFixpoint);
+            }
             loop_scope = match entry {
                 Some(entry) if iteration + 1 < LOOP_FIXPOINT_LIMIT => entry,
                 _ => merged,
@@ -10697,6 +10705,7 @@ impl<'a> InferenceEngine<'a> {
                     + Self::type_complexity(&arg_ty)
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     elems.push(arg_ty);
                     let merged = Type::from_type_vec(elems);
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
@@ -10731,6 +10740,7 @@ impl<'a> InferenceEngine<'a> {
                     .sum::<usize>()
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let merged = Type::from_type_vec(arg_types.into_iter().chain(elems).collect());
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
                 }
@@ -10765,6 +10775,7 @@ impl<'a> InferenceEngine<'a> {
                 elems.extend(args);
                 let projected_complexity = elems.iter().map(Self::type_complexity).sum::<usize>();
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let merged = Type::from_type_vec(elems);
                     Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
                 } else {
@@ -10875,6 +10886,7 @@ impl<'a> InferenceEngine<'a> {
                     .sum::<usize>()
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     elems.splice(index..index, arg_types);
                     let merged = Type::from_type_vec(elems);
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
@@ -10956,6 +10968,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn cap_collection_growth_type(ty: Type) -> Type {
         if Self::type_complexity(&ty) > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
             Type::Untyped
         } else {
             ty
@@ -10968,6 +10981,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn type_complexity_inner(ty: &Type, depth: usize) -> usize {
         if depth > Self::TYPE_COMPLEXITY_DEPTH_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexityDepth);
             return Self::TUPLE_PUSH_COMPLEXITY_LIMIT + 1;
         }
         match ty {
@@ -11085,6 +11099,7 @@ impl<'a> InferenceEngine<'a> {
                     .map(|f| Self::type_complexity(&f.value))
                     .sum::<usize>();
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let key_ty = Type::from_type_vec(
                         fields
                             .iter()
@@ -11464,6 +11479,7 @@ impl<'a> InferenceEngine<'a> {
     fn ensure_class_available_with_ancestors(&mut self, class_name: &str, depth: usize) {
         const MAX_DEPTH: usize = 16;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::AncestorLoadDepth);
             return;
         }
         let generation = self.registry.class_generation();
@@ -11684,6 +11700,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_bool_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11703,6 +11720,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_string_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11722,6 +11740,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_integer_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11763,6 +11782,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_integer_convertible_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11843,6 +11863,7 @@ impl<'a> InferenceEngine<'a> {
                 separator,
             )?);
             if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 return None;
             }
         }
@@ -11867,6 +11888,7 @@ impl<'a> InferenceEngine<'a> {
             let elem_values = Self::array_join_element_values(elem, separator)?;
             let next_len = values.len().checked_mul(elem_values.len())?;
             if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 return None;
             }
             let mut next = Vec::with_capacity(next_len);
@@ -11909,6 +11931,7 @@ impl<'a> InferenceEngine<'a> {
         values.sort();
         values.dedup();
         if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             None
         } else {
             Some(values)
@@ -12246,6 +12269,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     results.push(Self::resolve_literal_no_arg_method(part, method_name)?);
                     if results.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12342,6 +12366,7 @@ impl<'a> InferenceEngine<'a> {
         let args = Self::literal_integer_variants(arg_type)?;
         let next_len = receivers.len().checked_mul(args.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12384,6 +12409,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12402,6 +12428,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12421,6 +12448,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12440,6 +12468,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 Some(Type::from_type_vec(
@@ -12463,6 +12492,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut tuples = Vec::with_capacity(next_len);
@@ -12507,6 +12537,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut tuples = Vec::with_capacity(next_len);
@@ -12524,6 +12555,7 @@ impl<'a> InferenceEngine<'a> {
                             parts.pop();
                         }
                         if parts.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                             return None;
                         }
                         tuples.push(Type::Tuple(
@@ -12541,6 +12573,7 @@ impl<'a> InferenceEngine<'a> {
         let counts = Self::literal_integer_convertible_variants(arg_type)?;
         let next_len = receivers.len().checked_mul(counts.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12553,6 +12586,7 @@ impl<'a> InferenceEngine<'a> {
                 let count = usize::try_from(*count).ok()?;
                 let byte_len = receiver.len().checked_mul(count)?;
                 if byte_len > Self::MAX_EXACT_LITERAL_STRING_BYTES {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralStringBytes);
                     return None;
                 }
                 values.push(receiver.repeat(count));
@@ -12565,6 +12599,7 @@ impl<'a> InferenceEngine<'a> {
         let arg_lists = Self::literal_string_format_arg_lists(arg_type)?;
         let next_len = receivers.len().checked_mul(arg_lists.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12573,6 +12608,7 @@ impl<'a> InferenceEngine<'a> {
             for args in &arg_lists {
                 let value = Self::format_literal_string(receiver, args)?;
                 if value.len() > Self::MAX_EXACT_LITERAL_STRING_BYTES {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralStringBytes);
                     return None;
                 }
                 values.push(value);
@@ -12592,6 +12628,7 @@ impl<'a> InferenceEngine<'a> {
                     }
                     lists.push(vec![part.clone()]);
                     if lists.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12702,6 +12739,7 @@ impl<'a> InferenceEngine<'a> {
                 let bases = Self::literal_integer_convertible_variants(base)?;
                 let next_len = strings.len().checked_mul(bases.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
 
@@ -12734,6 +12772,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.push(Self::kernel_integer_literal_value(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12857,6 +12896,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(separators.len())?
             .checked_mul(chomp_values.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12866,6 +12906,7 @@ impl<'a> InferenceEngine<'a> {
                 for chomp in chomp_values {
                     let items = Self::literal_string_line_items(receiver, separator, *chomp)?;
                     if items.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                     tuples.push(Type::Tuple(items));
@@ -12885,6 +12926,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(separators.len())?
             .checked_mul(chomp_values.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12972,6 +13014,7 @@ impl<'a> InferenceEngine<'a> {
                     _ => 1,
                 };
                 if result_variant_count > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 results.push(result);
@@ -13097,6 +13140,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_string_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13114,6 +13158,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_string_pattern_results(receivers: &[String], needles: &[String]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(needles.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13142,6 +13187,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(starts.len())?
             .checked_mul(lengths.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13165,6 +13211,7 @@ impl<'a> InferenceEngine<'a> {
         exclude_end: bool,
     ) -> Option<Type> {
         if receivers.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13180,6 +13227,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_byteslice_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13197,6 +13245,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_getbyte_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13221,6 +13270,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(starts.len())?
             .checked_mul(lengths.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13244,6 +13294,7 @@ impl<'a> InferenceEngine<'a> {
         exclude_end: bool,
     ) -> Option<Type> {
         if receivers.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -23231,6 +23282,7 @@ impl<'a> InferenceEngine<'a> {
             return false;
         };
         if variant_count > Type::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return false;
         }
         let mut merged = Vec::with_capacity(variant_count);
@@ -25366,6 +25418,7 @@ impl<'a> InferenceEngine<'a> {
         depth: usize,
     ) -> Option<Vec<Type>> {
         if depth > 8 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::BlockParamDepth);
             return None;
         }
         let (dispatch_owner, method_is_singleton) =
@@ -26234,6 +26287,7 @@ impl<'a> InferenceEngine<'a> {
         depth: usize,
     ) -> Option<Type> {
         if depth > 8 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::BlockSelfDepth);
             return None;
         }
         let method =
@@ -30839,6 +30893,7 @@ impl<'a> InferenceEngine<'a> {
 
         let projected = elem_types.iter().map(Self::type_complexity).sum::<usize>() + 1;
         if projected > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
             let merged = Type::from_type_vec(elem_types);
             Some(Type::Array(Some(Box::new(merged))))
         } else {
@@ -31335,6 +31390,9 @@ impl<'a> InferenceEngine<'a> {
 
         let mut all_static_keys = true;
         let preserve_record_shape = elements.len() <= Self::MAX_PRECISE_RECORD_LITERAL_FIELDS;
+        if !preserve_record_shape {
+            crate::guard_stats::hit(crate::guard_stats::Guard::RecordLiteralFields);
+        }
         let mut record_fields = Vec::new();
         let mut key_types = Vec::new();
         let mut value_types = Vec::new();
@@ -37205,6 +37263,9 @@ impl<'a> InferenceEngine<'a> {
 
         let mut all_static_keys = true;
         let preserve_record_shape = elements.len() <= Self::MAX_PRECISE_RECORD_LITERAL_FIELDS;
+        if !preserve_record_shape {
+            crate::guard_stats::hit(crate::guard_stats::Guard::RecordLiteralFields);
+        }
         let mut record_fields: Vec<RecordField> = Vec::new();
         let mut key_types = Vec::new();
         let mut value_types = Vec::new();
@@ -37406,6 +37467,7 @@ impl<'a> InferenceEngine<'a> {
                 continue;
             };
             if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 variants = None;
                 continue;
             }
@@ -37479,6 +37541,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::interpolation_string_values(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -37489,6 +37552,7 @@ impl<'a> InferenceEngine<'a> {
         values.sort();
         values.dedup();
         if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             None
         } else {
             Some(values)
@@ -59623,6 +59687,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> Type {
         const MAX_DEPTH: usize = 32;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::ReceiverRefDepth);
             return ty.clone();
         }
         if Self::is_unknown_receiver_chain(ty) || Self::receiver_resolution_is_identity(ty) {
@@ -59997,6 +60062,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> Type {
         const MAX_DEPTH: usize = 32;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::DestructureRefDepth);
             return ty.clone();
         }
         let key = (ty.clone(), false);
@@ -66344,11 +66410,17 @@ impl<'a> InferenceEngine<'a> {
             }
             // An ivar that later methods write reads as a deferred reference, which a guard
             // narrows like any value.
+            // A stored parameter reference belongs to the method that wrote the ivar.
             NarrowSubject::Ivar(name) => scope
                 .self_facts
                 .get(name)
                 .cloned()
-                .or_else(|| self.current_ivar_type(class_name, scope, name))
+                .or_else(|| {
+                    self.current_ivar_type(class_name, scope, name)
+                        .filter(|ty| {
+                            scope.singleton_dispatch || !Self::type_contains_call_site_param_ref(ty)
+                        })
+                })
                 .or_else(|| (!scope.singleton_dispatch).then(|| Type::IvarRef(Sym::new(name)))),
             NarrowSubject::SelfMethod(name) => scope.self_facts.get(name).cloned().or_else(|| {
                 if scope.singleton_dispatch {
@@ -66359,10 +66431,12 @@ impl<'a> InferenceEngine<'a> {
                 if is_reader && !self.reader_writers_are_collected(class_name, name) {
                     return Some(deferred);
                 }
+                // `untyped` here means the writes are not resolved yet, not that they never will be.
                 if is_reader
                     && let Some(ty) = self
                         .registry
                         .resolve_attr_reader_return_type(class_name, name, false)
+                    && ty != Type::Untyped
                     && !Self::contains_unresolved_ref(&ty)
                 {
                     return Some(if self.reader_has_other_writers(class_name, name) {
@@ -66374,11 +66448,15 @@ impl<'a> InferenceEngine<'a> {
                 let Some(sig) = self.registry.lookup_method_sig(class_name, name) else {
                     return Some(deferred);
                 };
-                Some(if Self::contains_unresolved_ref(&sig.return_type) {
-                    deferred
-                } else {
-                    sig.return_type
-                })
+                Some(
+                    if sig.return_type == Type::Untyped
+                        || Self::contains_unresolved_ref(&sig.return_type)
+                    {
+                        deferred
+                    } else {
+                        sig.return_type
+                    },
+                )
             }),
             NarrowSubject::SourceRead(key) => scope.self_facts.get(key).cloned(),
             NarrowSubject::HashKey(..) => None,

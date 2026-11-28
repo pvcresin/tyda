@@ -413,7 +413,10 @@ impl<'a> InferenceEngine<'a> {
         if class_names.is_empty() {
             return;
         }
-        for _ in 0..MAX_ITERATIONS {
+        for iteration in 0..MAX_ITERATIONS {
+            if iteration + 1 == MAX_ITERATIONS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::PassIterations);
+            }
             let mut changed = false;
             for class_name in &class_names {
                 let Some(data) = self.registry.class_data_for(class_name) else {
@@ -476,6 +479,7 @@ impl<'a> InferenceEngine<'a> {
         depth: usize,
     ) -> Type {
         if depth >= 12 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::GeneralRefDepth);
             return ty.clone();
         }
         match ty {

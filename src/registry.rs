@@ -43,6 +43,7 @@ impl ResolveDepthGuard {
         RESOLVE_DEPTH.with(|d| {
             let current = d.get();
             if current >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 None
             } else {
                 d.set(current + 1);
@@ -139,7 +140,15 @@ thread_local! {
 
 type DeferredHopMemo = FxHashMap<Arc<DeferredKey>, Type>;
 type DeferredMemo = FxHashMap<Arc<DeferredKey>, Type>;
-type DeferredVisiting = FxHashSet<Arc<DeferredKey>>;
+
+/// Types being resolved, each with the receiver calls found to lead back to it.
+#[derive(Default)]
+struct DeferredVisiting {
+    active: FxHashMap<Arc<DeferredKey>, Vec<Type>>,
+    /// The receiver call whose method return is about to be resolved.
+    entering_call: Option<Type>,
+    back_edges: usize,
+}
 
 /// Key for the deferred-ref memo and its `visiting` set. Both maps are probed with the
 /// same key, and the `Type` component is a whole subtree, so the hash is computed once
@@ -586,6 +595,7 @@ impl TypeSlotAccumulator {
             self.parts.insert(part);
         }
         if self.parts.len() > Type::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             self.parts = rustc_hash::FxHashSet::default();
             self.saturated = true;
         }
@@ -3022,8 +3032,14 @@ struct GlobalResolveBudget {
     exhausted: bool,
     /// The slot being resolved. A return-position cycle back to it adds nothing to its least fixpoint.
     cycle_root: Option<(Sym, Sym)>,
+    /// Whether the slot being resolved is a singleton method; receiver calls tell the two apart.
+    cycle_root_singleton: Option<bool>,
     /// How many non-union type constructors enclose the current node. Only `0` is return position.
     nesting: usize,
+    /// Methods entered through a receiver call and still being resolved.
+    receiver_hops: FxHashSet<(Sym, Sym, bool)>,
+    /// Counts cut cycles: a result computed without one does not depend on where it was asked.
+    cycle_cuts: usize,
 }
 
 impl GlobalResolveBudget {
@@ -3034,12 +3050,20 @@ impl GlobalResolveBudget {
             remaining_nodes: Self::NODE_LIMIT,
             exhausted: false,
             cycle_root: None,
+            cycle_root_singleton: None,
             nesting: 0,
+            receiver_hops: FxHashSet::default(),
+            cycle_cuts: 0,
         }
+    }
+
+    fn is_cycle_root(&self, hop: (Sym, Sym, bool)) -> bool {
+        self.cycle_root == Some((hop.0, hop.1)) && self.cycle_root_singleton == Some(hop.2)
     }
 
     fn consume(&mut self) -> bool {
         if self.remaining_nodes == 0 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::GlobalRefBudget);
             self.exhausted = true;
             return false;
         }
@@ -3397,7 +3421,10 @@ impl TypeRegistry {
 }
 
 impl TypeRegistry {
-    const DEFERRED_REF_MAX_DEPTH: usize = 16;
+    /// Guards pathological nesting. Each call in a chain takes a few levels, so ordinary code
+    /// (gitlab reaches 65) must stay well below it; cycles are cut by `DeferredVisiting`.
+    const DEFERRED_REF_MAX_DEPTH: usize = 256;
+    const GLOBAL_REF_MAX_DEPTH: usize = 12;
     /// exceeding the `resolve_params_cache` limit drops the whole map (coarser than LRU but O(1) cap, avoids `Vec<Param>` bloat in long-lived LSP sessions).
     const RESOLVE_PARAMS_CACHE_CAP: usize = 8192;
 
@@ -4296,6 +4323,7 @@ impl TypeRegistry {
         let mut depth = 0;
         while let Some(cls) = current {
             if depth >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 break;
             }
             depth += 1;
@@ -4336,6 +4364,7 @@ impl TypeRegistry {
         let mut depth = 0;
         while let Some(cls) = current {
             if depth >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 break;
             }
             depth += 1;
@@ -4364,6 +4393,7 @@ impl TypeRegistry {
         let mut depth = 0;
         while let Some(cls) = current {
             if depth >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 break;
             }
             depth += 1;
@@ -7011,6 +7041,7 @@ impl TypeRegistry {
         let mut depth = 0;
         while let Some(cls) = current {
             if depth >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 break;
             }
             depth += 1;
@@ -7940,6 +7971,7 @@ impl TypeRegistry {
         let mut depth = 0;
         while let Some(cls) = current {
             if depth >= MAX_RESOLVE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ResolveDepth);
                 break;
             }
             depth += 1;
@@ -9478,6 +9510,7 @@ impl TypeRegistry {
         &self,
         class_name: Sym,
         method_name: Sym,
+        is_singleton: bool,
         ty: &Type,
     ) -> Vec<(Sym, Sym)> {
         if !Self::global_type_contains_ref(ty) {
@@ -9490,6 +9523,7 @@ impl TypeRegistry {
         let outer = RETURN_TYPE_READS.with(|cell| cell.borrow_mut().replace(FxHashSet::default()));
         let mut budget = GlobalResolveBudget::new();
         budget.cycle_root = Some((class_name, method_name));
+        budget.cycle_root_singleton = Some(is_singleton);
         self.resolve_global_refs(
             class_name.as_str(),
             ty,
@@ -9590,6 +9624,7 @@ impl TypeRegistry {
         let round_timing = std::env::var_os("TYDA_RESOLUTION_TIMING").is_some();
         for round in 0..=ROUND_BACKSTOP {
             if round == ROUND_BACKSTOP {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ReturnRoundBackstop);
                 eprintln!(
                     "tyda: method-return-ref resolution did not settle after {ROUND_BACKSTOP} rounds; leaving remaining refs unresolved"
                 );
@@ -9621,6 +9656,7 @@ impl TypeRegistry {
                 });
                 let mut resolve_budget = GlobalResolveBudget::new();
                 resolve_budget.cycle_root = Some((class_name, Sym::new(method.name)));
+                resolve_budget.cycle_root_singleton = Some(method.is_singleton);
                 let mut resolved = self.resolve_global_refs(
                     class_name.as_str(),
                     &method.raw_return_type,
@@ -9928,30 +9964,33 @@ impl TypeRegistry {
         if budget.is_exhausted() {
             return Type::Untyped;
         }
-        if depth >= 12 {
+        if !Self::global_type_contains_ref(ty) {
             return ty.clone();
         }
-        if !Self::global_type_contains_ref(ty) {
+        if depth >= Self::GLOBAL_REF_MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::GlobalRefDepth);
+            budget.cycle_cuts += 1;
             return ty.clone();
         }
         if !budget.consume() {
             return Type::Untyped;
         }
-        // A return-position result can drop the cycle back to the root slot, so it must not
-        // be shared with nested positions through the memo.
         let return_position = budget.nesting == 0;
         // keyed per context so the type probes by reference: building a `(Sym, Type)`
         // key would deep-clone `ty` on every lookup, which outweighs the memo on wide unions.
         let context_key = Sym::new(context_class);
-        if !return_position
-            && let Some(cached) = memo.get(&context_key).and_then(|slot| slot.get(ty))
-        {
+        if let Some(cached) = memo.get(&context_key).and_then(|slot| slot.get(ty)) {
             return cached.clone();
         }
-        let encloses = !matches!(ty, Type::Union(_) | Type::MethodReturnRef(..));
+        // A receiver call sits where its result goes; only its receiver is enclosed.
+        let encloses = !matches!(
+            ty,
+            Type::Union(_) | Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+        );
         if encloses {
             budget.nesting += 1;
         }
+        let cuts_before = budget.cycle_cuts;
         let resolved =
             self.resolve_global_ref_node(context_class, ty, visiting, memo, depth, budget);
         if encloses {
@@ -9960,12 +9999,90 @@ impl TypeRegistry {
         if budget.is_exhausted() {
             return Type::Untyped;
         }
-        if !return_position && Self::is_concrete_for_global_resolve(&resolved) {
+        // A return-position result can drop the cycle back to the root slot, so it is shared
+        // only when no cycle was cut while computing it.
+        let position_independent = !return_position || budget.cycle_cuts == cuts_before;
+        if position_independent && Self::is_concrete_for_global_resolve(&resolved) {
             memo.entry(context_key)
                 .or_default()
                 .insert(ty.clone(), resolved.clone());
         }
         resolved
+    }
+
+    /// The result of `method_name` called on a receiver of `receiver_class`, with the
+    /// method's own return resolved in that class.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_receiver_hop(
+        &self,
+        receiver_type: &Type,
+        resolved_receiver: Type,
+        receiver_class: &str,
+        method_name: Sym,
+        prefer_singleton: bool,
+        visiting: &mut FxHashSet<(Sym, Sym)>,
+        memo: &mut FxHashMap<Sym, FxHashMap<Type, Type>>,
+        depth: usize,
+        budget: &mut GlobalResolveBudget,
+    ) -> Type {
+        let ret = if self.argless_overloads_disagree(receiver_class, &method_name, prefer_singleton)
+        {
+            None
+        } else {
+            self.lookup_method_return_type_direct(receiver_class, &method_name)
+                .or_else(|| {
+                    self.lookup_method_return_type_with_hint(
+                        receiver_class,
+                        &method_name,
+                        prefer_singleton,
+                    )
+                })
+        };
+        if let Some(ret) = ret {
+            let resolved =
+                self.resolve_global_refs(receiver_class, &ret, visiting, memo, depth + 1, budget);
+            if budget.is_exhausted() {
+                return Type::Untyped;
+            }
+            // even on the deferred path, resolve `instance` to the receiver's instance type (prevents collapsing to the owner).
+            let resolved = Self::deferred_self_return(&resolved, &resolved_receiver);
+            let resolved =
+                Self::keep_receiver_type_arguments(resolved, &resolved_receiver, &method_name);
+            if Self::is_concrete_for_global_resolve(&resolved) {
+                resolved
+            } else if let Some(ivar_ty) =
+                self.resolve_attr_reader_return_type(receiver_class, &method_name, prefer_singleton)
+            {
+                ivar_ty
+            } else {
+                Self::deferred_receiver_method_ref(receiver_type, resolved_receiver, method_name)
+            }
+        } else if let Some(ivar_ty) =
+            self.resolve_attr_reader_return_type(receiver_class, &method_name, prefer_singleton)
+        {
+            ivar_ty
+        } else if let Some(stdlib_ret) =
+            stdlib_returns::stdlib_receiver_method_return(&resolved_receiver, method_name.as_str())
+        {
+            // stdlib on the deferred path: a pure table of return-invariant entries only (no lazy loader).
+            stdlib_ret
+        } else {
+            Self::deferred_receiver_method_ref(receiver_type, resolved_receiver, method_name)
+        }
+    }
+
+    /// Names the method a receiver call lands on by its owner, so calls through a subclass
+    /// and through the defining class are the same hop.
+    fn receiver_hop_key(
+        &self,
+        receiver_class: &str,
+        method_name: Sym,
+        prefer_singleton: bool,
+    ) -> (Sym, Sym, bool) {
+        match self.first_method_call_owner_cached(receiver_class, &method_name, prefer_singleton) {
+            Some((owner, is_singleton)) => (Sym::new(owner.as_ref()), method_name, is_singleton),
+            None => (Sym::new(receiver_class), method_name, prefer_singleton),
+        }
     }
 
     fn resolve_global_ref_node(
@@ -9986,6 +10103,7 @@ impl TypeRegistry {
             Type::IvarRef(ivar_name) => {
                 let key = (Sym::new(context_class), *ivar_name);
                 if visiting.contains(&key) {
+                    budget.cycle_cuts += 1;
                     ty.clone()
                 } else {
                     visiting.insert(key);
@@ -10023,11 +10141,13 @@ impl TypeRegistry {
                     if budget.nesting == 0 && budget.cycle_root == Some((*class_name, *method_name))
                     {
                         // `x = C | x` has least solution `C`: the back edge is the union identity.
+                        budget.cycle_cuts += 1;
                         return Type::Bot;
                     }
                     // Record the cycle partner: if it resolves through some
                     // other path later, this slot must be re-evaluated.
                     note_return_type_read(*class_name, *method_name);
+                    budget.cycle_cuts += 1;
                     ty.clone()
                 } else {
                     let ret = self
@@ -10061,6 +10181,7 @@ impl TypeRegistry {
                 }
             }
             Type::ReceiverMethodRef(receiver_type, method_name) => {
+                budget.nesting += 1;
                 let resolved_receiver = self.resolve_global_refs(
                     context_class,
                     receiver_type,
@@ -10069,6 +10190,7 @@ impl TypeRegistry {
                     depth + 1,
                     budget,
                 );
+                budget.nesting -= 1;
                 if budget.is_exhausted() {
                     return Type::Untyped;
                 }
@@ -10112,75 +10234,36 @@ impl TypeRegistry {
                     }
                 } else if let Some(receiver_class) = Self::type_to_class_name(&resolved_receiver) {
                     let prefer_singleton = matches!(resolved_receiver, Type::Singleton(_));
-                    let ret = if self.argless_overloads_disagree(
-                        &receiver_class,
-                        method_name,
-                        prefer_singleton,
-                    ) {
-                        None
-                    } else {
-                        self.lookup_method_return_type_direct(&receiver_class, method_name)
-                            .or_else(|| {
-                                self.lookup_method_return_type_with_hint(
-                                    &receiver_class,
-                                    method_name,
-                                    prefer_singleton,
-                                )
-                            })
-                    };
-                    if let Some(ret) = ret {
-                        let resolved = self.resolve_global_refs(
-                            &receiver_class,
-                            &ret,
-                            visiting,
-                            memo,
-                            depth + 1,
-                            budget,
-                        );
-                        if budget.is_exhausted() {
-                            return Type::Untyped;
-                        }
-                        // even on the deferred path, resolve `instance` to the receiver's instance type (prevents collapsing to the owner).
-                        let resolved = Self::deferred_self_return(&resolved, &resolved_receiver);
-                        let resolved = Self::keep_receiver_type_arguments(
-                            resolved,
-                            &resolved_receiver,
-                            method_name,
-                        );
-                        if Self::is_concrete_for_global_resolve(&resolved) {
-                            resolved
-                        } else if let Some(ivar_ty) = self.resolve_attr_reader_return_type(
-                            &receiver_class,
-                            method_name,
-                            prefer_singleton,
-                        ) {
-                            ivar_ty
-                        } else {
-                            Self::deferred_receiver_method_ref(
-                                receiver_type,
-                                resolved_receiver,
-                                *method_name,
-                            )
-                        }
-                    } else if let Some(ivar_ty) = self.resolve_attr_reader_return_type(
-                        &receiver_class,
-                        method_name,
-                        prefer_singleton,
-                    ) {
-                        ivar_ty
-                    } else if let Some(stdlib_ret) = stdlib_returns::stdlib_receiver_method_return(
-                        &resolved_receiver,
-                        method_name.as_str(),
-                    ) {
-                        // stdlib on the deferred path: a pure table of return-invariant entries only (no lazy loader).
-                        stdlib_ret
-                    } else {
-                        Self::deferred_receiver_method_ref(
+                    let hop =
+                        self.receiver_hop_key(&receiver_class, *method_name, prefer_singleton);
+                    let reenters_root = budget.is_cycle_root(hop);
+                    if reenters_root && budget.nesting == 0 {
+                        // `x = C | recv.x` with `recv` of the same class: the back edge adds nothing.
+                        budget.cycle_cuts += 1;
+                        return Type::Bot;
+                    }
+                    if reenters_root || !budget.receiver_hops.insert(hop) {
+                        budget.cycle_cuts += 1;
+                        note_return_type_read(hop.0, hop.1);
+                        return Self::deferred_receiver_method_ref(
                             receiver_type,
                             resolved_receiver,
                             *method_name,
-                        )
+                        );
                     }
+                    let resolved = self.resolve_receiver_hop(
+                        receiver_type,
+                        resolved_receiver,
+                        &receiver_class,
+                        *method_name,
+                        prefer_singleton,
+                        visiting,
+                        memo,
+                        depth,
+                        budget,
+                    );
+                    budget.receiver_hops.remove(&hop);
+                    resolved
                 } else {
                     Self::deferred_receiver_method_ref(
                         receiver_type,
@@ -10688,6 +10771,7 @@ impl TypeRegistry {
 
     fn type_needs_deferred_resolution_depth(ty: &Type, depth: usize) -> bool {
         if depth >= Self::DEFERRED_REF_MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::DeferredRefDepth);
             return true;
         }
         match ty {
@@ -10778,7 +10862,7 @@ impl TypeRegistry {
             }
         }
         let mut memo = FxHashMap::default();
-        let mut visiting = FxHashSet::default();
+        let mut visiting = DeferredVisiting::default();
         let resolved = self.resolve_deferred_refs_depth(
             class_name,
             singleton_context,
@@ -10842,7 +10926,9 @@ impl TypeRegistry {
         memo: &mut DeferredMemo,
         visiting: &mut DeferredVisiting,
     ) -> Type {
+        let entering_call = visiting.entering_call.take();
         if depth >= Self::DEFERRED_REF_MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::DeferredRefDepth);
             return Type::Untyped;
         }
         if !Self::type_needs_deferred_resolution_depth(ty, depth) {
@@ -10860,7 +10946,14 @@ impl TypeRegistry {
             if let Some(resolved) = memo.get(key) {
                 return resolved.clone();
             }
-            if !visiting.insert(Arc::clone(key)) {
+            if let Some(back_edges) = visiting.active.get_mut(key) {
+                // A call of the method whose return is being resolved stays a reference: that
+                // resolution drops it in return position.
+                if let Some(call) = entering_call {
+                    back_edges.push(call.clone());
+                    visiting.back_edges += 1;
+                    return call;
+                }
                 // A method-return cycle stays a reference: the enclosing resolution of the same
                 // method drops it in return position (see `without_return_position_self_ref`).
                 let method_return_cycle = match ty {
@@ -10876,7 +10969,9 @@ impl TypeRegistry {
                     Type::Untyped
                 };
             }
+            visiting.active.insert(Arc::clone(key), Vec::new());
         }
+        let back_edges_before = visiting.back_edges;
         // Every exit of the node must leave `visiting`; a stale entry looks like a cycle later.
         let resolved = self.resolve_deferred_ref_node(
             class_name,
@@ -10886,8 +10981,15 @@ impl TypeRegistry {
             memo,
             visiting,
         );
-        if let Some(key) = key {
-            visiting.remove(&key);
+        let Some(key) = key else {
+            return resolved;
+        };
+        let own_back_edges = visiting.active.remove(&key).unwrap_or_default();
+        let resolved = own_back_edges.iter().fold(resolved, |resolved, call| {
+            Self::without_return_position_self_ref(resolved, call)
+        });
+        // A result that still refers to an enclosing resolution is only valid inside it.
+        if visiting.back_edges - back_edges_before == own_back_edges.len() {
             memo.insert(key, resolved.clone());
         }
         resolved
@@ -11453,6 +11555,10 @@ impl TypeRegistry {
                 .lookup_argless_receiver_return(&cls, method_name, prefer_singleton)
                 .unwrap_or(Type::Untyped);
             let ret = Self::deferred_self_return(&ret, resolved_receiver);
+            visiting.entering_call = Some(Type::ReceiverMethodRef(
+                Box::new(resolved_receiver.clone()),
+                Sym::new(method_name),
+            ));
             let resolved = self.resolve_deferred_refs_depth(
                 &cls,
                 prefer_singleton,
@@ -11461,6 +11567,7 @@ impl TypeRegistry {
                 memo,
                 visiting,
             );
+            visiting.entering_call = None;
             if resolved != Type::Untyped {
                 return Self::keep_receiver_type_arguments(
                     resolved,
@@ -11529,6 +11636,10 @@ impl TypeRegistry {
                         .lookup_argless_receiver_return(&cls, method_name, prefer_singleton)
                         .unwrap_or(Type::Untyped);
                     let ret = Self::substitute_self_type(&ret, part);
+                    visiting.entering_call = Some(Type::ReceiverMethodRef(
+                        Box::new(part.clone()),
+                        Sym::new(method_name),
+                    ));
                     let resolved = self.resolve_deferred_refs_depth(
                         &cls,
                         prefer_singleton,
@@ -11537,6 +11648,7 @@ impl TypeRegistry {
                         memo,
                         visiting,
                     );
+                    visiting.entering_call = None;
                     if resolved != Type::Untyped {
                         resolved_parts.push(resolved);
                     } else if let Some(ivar_ty) =
@@ -12188,6 +12300,10 @@ impl TypeRegistry {
                 if Self::type_contains_param_ref(&resolved_inner)
                     || Self::type_needs_deferred_resolution(&resolved_inner)
                 {
+                    // A guard on a value that stays unknown says as little as the value itself.
+                    if self.call_site_value_is_unknown(call_site, &resolved_inner) {
+                        return Type::Untyped;
+                    }
                     match ty {
                         Type::TruthyProjection(_) => {
                             Type::TruthyProjection(Box::new(resolved_inner))
@@ -12210,6 +12326,83 @@ impl TypeRegistry {
             }
             _ => ty.clone(),
         }
+    }
+
+    /// An argument type resolved in its caller. Calls folded into one site keep an argument
+    /// known only later as a union part; when it turns out unknown, the known parts stay
+    /// evidence, as they do when an untyped argument is folded in.
+    fn resolve_call_site_argument(
+        &self,
+        callee_class: &str,
+        call_site: &CallSite,
+        ty: &Type,
+        visiting: &mut FxHashSet<(String, String, bool)>,
+    ) -> Type {
+        let mut resolve_part = |part: &Type| {
+            if self.self_call_guards_unknown_ivar(callee_class, call_site, part) {
+                return Type::Untyped;
+            }
+            self.resolve_call_site_type_from_caller_context(call_site, part, visiting)
+        };
+        let Type::Union(parts) = ty else {
+            return resolve_part(ty);
+        };
+        let mut known = Vec::with_capacity(parts.len());
+        let mut dropped_unknown = false;
+        for part in parts {
+            let resolved = resolve_part(part);
+            if resolved == Type::Untyped && *part != Type::Untyped {
+                dropped_unknown = true;
+            } else {
+                known.push(resolved);
+            }
+        }
+        if dropped_unknown
+            && (known.is_empty() || !known.iter().all(Self::is_concrete_for_global_resolve))
+        {
+            known.push(Type::Untyped);
+        }
+        Type::from_type_vec_preserve_untyped(known)
+    }
+
+    /// A self call records no caller, yet its ivars are those of the class it is called on.
+    fn self_call_guards_unknown_ivar(
+        &self,
+        callee_class: &str,
+        call_site: &CallSite,
+        ty: &Type,
+    ) -> bool {
+        if call_site.caller_context.is_some() || !call_site.self_call {
+            return false;
+        }
+        let (Type::TruthyProjection(inner)
+        | Type::FalsyProjection(inner)
+        | Type::NonNilProjection(inner)) = ty
+        else {
+            return false;
+        };
+        matches!(**inner, Type::IvarRef(_))
+            && !Self::is_concrete_for_global_resolve(&self.resolve_deferred_refs_for_context(
+                callee_class,
+                call_site.method_is_singleton,
+                inner,
+            ))
+    }
+
+    fn call_site_value_is_unknown(&self, call_site: &CallSite, ty: &Type) -> bool {
+        let resolved = match ty {
+            Type::MethodReturnRef(class_name, _) => {
+                self.resolve_deferred_refs_for_context(class_name, false, ty)
+            }
+            Type::IvarRef(_) => {
+                let Some(ctx) = call_site.caller_context.as_deref() else {
+                    return false;
+                };
+                self.resolve_deferred_refs_for_context(&ctx.class_name, ctx.method_is_singleton, ty)
+            }
+            _ => return false,
+        };
+        !Self::is_concrete_for_global_resolve(&resolved)
     }
 
     fn resolve_caller_positional_param_type(
@@ -12457,6 +12650,7 @@ impl TypeRegistry {
         const ROUND_BACKSTOP: usize = 64;
         for round in 0..=ROUND_BACKSTOP {
             if round == ROUND_BACKSTOP {
+                crate::guard_stats::hit(crate::guard_stats::Guard::ParamRoundBackstop);
                 eprintln!(
                     "tyda: param fixpoint did not settle after {ROUND_BACKSTOP} rounds; freezing current table"
                 );
@@ -12537,6 +12731,7 @@ impl TypeRegistry {
                     let count = refinement_counts.entry(key.clone()).or_insert(0);
                     *count += 1;
                     if *count >= MAX_KEY_REFINEMENTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::KeyRefinements);
                         frozen_keys.insert(key.clone());
                     }
                     changed_keys.insert(key);
@@ -12718,9 +12913,7 @@ impl TypeRegistry {
                             ) {
                                 return Type::Bot;
                             }
-                            self.resolve_call_site_type_from_caller_context(
-                                call_site, &ty, visiting,
-                            )
+                            self.resolve_call_site_argument(class_name, call_site, &ty, visiting)
                         })
                         .collect::<Vec<_>>();
                 let mut resolved_arg_types = resolved_arg_types;
@@ -12984,8 +13177,7 @@ impl TypeRegistry {
                 && call_site.method_is_singleton == method_is_singleton
                 && let Some(ty) = call_site.keyword_arg_types.get(kw_name)
             {
-                let resolved =
-                    self.resolve_call_site_type_from_caller_context(call_site, ty, visiting);
+                let resolved = self.resolve_call_site_argument(class_name, call_site, ty, visiting);
                 Type::append_argument_parts(&mut types, resolved);
             }
         }
@@ -15636,11 +15828,12 @@ mod tests {
     #[test]
     fn resolve_deferred_refs_caps_deep_structural_types() {
         let registry = TypeRegistry::new();
+        let cap = TypeRegistry::DEFERRED_REF_MAX_DEPTH;
         assert!(!TypeRegistry::type_needs_deferred_resolution(&Type::Array(
             Some(Box::new(Type::String))
         )));
         let mut ty = Type::Tuple(Vec::new());
-        for _ in 0..25 {
+        for _ in 0..cap + 9 {
             ty = Type::Array(Some(Box::new(ty)));
         }
 
@@ -15648,20 +15841,20 @@ mod tests {
         let resolved = registry.resolve_deferred_refs_for_context("Object", false, &ty);
 
         let mut expected = Type::Untyped;
-        for _ in 0..16 {
+        for _ in 0..cap {
             expected = Type::Array(Some(Box::new(expected)));
         }
         assert_eq!(resolved, expected);
 
         let mut ty = Type::Tuple(Vec::new());
-        for _ in 0..25 {
+        for _ in 0..cap + 9 {
             ty = Type::Tuple(vec![ty]);
         }
 
         let resolved = registry.resolve_deferred_refs_for_context("Object", false, &ty);
 
         let mut expected = Type::Untyped;
-        for _ in 0..16 {
+        for _ in 0..cap {
             expected = Type::Tuple(vec![expected]);
         }
         assert_eq!(resolved, expected);

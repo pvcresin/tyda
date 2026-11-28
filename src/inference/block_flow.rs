@@ -375,7 +375,10 @@ impl BlockFlowWalker {
     }
 
     fn exceeded_depth(&mut self) -> bool {
-        self.too_deep |= self.depth > MAX_FLOW_DEPTH;
+        if self.depth > MAX_FLOW_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::FlowDepth);
+            self.too_deep = true;
+        }
         self.too_deep
     }
 

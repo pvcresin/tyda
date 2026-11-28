@@ -1232,12 +1232,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         let had_untyped = parts.contains(&Type::Untyped);
@@ -1275,12 +1277,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         if parts.len() > 1 {
@@ -1303,12 +1307,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         if parts.len() > 1 {

@@ -26,6 +26,7 @@ pub mod completion;
 pub mod coverage;
 pub mod dep_graph;
 pub mod diagnostics;
+pub mod guard_stats;
 pub mod inference;
 // The LSP server depends on tower-lsp / tokio; only enabled under the `lsp` feature.
 #[cfg(feature = "lsp")]

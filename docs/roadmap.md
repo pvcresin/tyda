@@ -93,6 +93,8 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 
 - [ ] demand-driven receiver post-pass を再評価する
 - [ ] method-return-ref の依存グラフを SCC 単位で解き、収束しない循環を `untyped` にする方式を再考する
+- [ ] method-return-ref の解決（`resolve_global_refs`）から深さ 12 の上限を外す。上限を外すと循環の中の結果を memo できず、gitlab の round が 0.3 秒から 5 秒になる。循環に依存する結果を、依存先が解決中の間だけ再利用する memo が要る（`TYDA_GUARD_STATS` の `GlobalRefDepth`）
+- [ ] receiver を通る再帰のうち、引数付きの呼び出しを挟むもの（`@parent.level + 1`、`@parent.path + [@name]`）を解く。遅延参照は引数を持たないため、戻り値の位置の循環しか落とせない。反復で最小不動点を求める
 - [ ] `DirtyPattern`、`CallSiteStore`、LSP scan state を段階的に整理する
 
 個別 repository の runtime DSL 登録（Redmine など）は対象外。型が必要な場合は外部 RBS / RBI
