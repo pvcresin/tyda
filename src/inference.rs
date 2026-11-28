@@ -66416,10 +66416,27 @@ impl<'a> InferenceEngine<'a> {
                 .get(name)
                 .cloned()
                 .or_else(|| {
-                    self.current_ivar_type(class_name, scope, name)
-                        .filter(|ty| {
-                            scope.singleton_dispatch || !Self::type_contains_call_site_param_ref(ty)
-                        })
+                    let ty = self.current_ivar_type(class_name, scope, name)?;
+                    if scope.singleton_dispatch || !Self::type_contains_call_site_param_ref(&ty) {
+                        return Some(ty);
+                    }
+                    // The members that hold no such reference are known here; the others are
+                    // read through the ivar once its writer's callers are known.
+                    let Type::Union(parts) = ty else {
+                        return None;
+                    };
+                    let mut known: Vec<Type> = parts
+                        .into_iter()
+                        .filter(|part| !Self::type_contains_call_site_param_ref(part))
+                        .collect();
+                    if known
+                        .iter()
+                        .all(|part| matches!(part, Type::Nil | Type::Untyped))
+                    {
+                        return None;
+                    }
+                    known.push(Type::IvarRef(Sym::new(name)));
+                    Some(Type::from_type_vec_preserve_untyped(known))
                 })
                 .or_else(|| (!scope.singleton_dispatch).then(|| Type::IvarRef(Sym::new(name)))),
             NarrowSubject::SelfMethod(name) => scope.self_facts.get(name).cloned().or_else(|| {

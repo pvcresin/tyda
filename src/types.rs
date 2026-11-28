@@ -847,6 +847,52 @@ impl Type {
         }
     }
 
+    /// The type with every occurrence of `needle` replaced, at any depth.
+    pub(crate) fn replacing(&self, needle: &Type, replacement: &Type) -> Type {
+        if self == needle {
+            return replacement.clone();
+        }
+        let sub = |ty: &Type| ty.replacing(needle, replacement);
+        let boxed = |ty: &Type| Box::new(ty.replacing(needle, replacement));
+        match self {
+            Type::Union(parts) => {
+                Type::from_type_vec_preserve_untyped(parts.iter().map(sub).collect())
+            }
+            Type::Intersection(parts) => Type::Intersection(parts.iter().map(sub).collect()),
+            Type::Tuple(parts) => Type::Tuple(parts.iter().map(sub).collect()),
+            Type::Generic { base, args } => Type::Generic {
+                base: *base,
+                args: args.iter().map(sub).collect(),
+            },
+            Type::Array(Some(inner)) => Type::Array(Some(boxed(inner))),
+            Type::Hash(key, value) => {
+                Type::Hash(key.as_deref().map(boxed), value.as_deref().map(boxed))
+            }
+            Type::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|field| RecordField {
+                        key: field.key.clone(),
+                        value: sub(&field.value),
+                        optional: field.optional,
+                    })
+                    .collect(),
+            ),
+            Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(sub))),
+            Type::ReceiverMethodRef(receiver, method) => {
+                Type::ReceiverMethodRef(boxed(receiver), *method)
+            }
+            Type::TruthyProjection(inner) => Type::TruthyProjection(boxed(inner)),
+            Type::FalsyProjection(inner) => Type::FalsyProjection(boxed(inner)),
+            Type::NonNilProjection(inner) => Type::NonNilProjection(boxed(inner)),
+            Type::SplatRef(inner) => Type::SplatRef(boxed(inner)),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Type::DeferredSafeNavigation(boxed(receiver), boxed(result))
+            }
+            _ => self.clone(),
+        }
+    }
+
     pub(crate) fn replace_instance_type(&self, instance_type: &Type) -> Type {
         if !self.contains_instance_type() {
             return self.clone();

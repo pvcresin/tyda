@@ -10986,7 +10986,9 @@ impl TypeRegistry {
         };
         let own_back_edges = visiting.active.remove(&key).unwrap_or_default();
         let resolved = own_back_edges.iter().fold(resolved, |resolved, call| {
-            Self::without_return_position_self_ref(resolved, call)
+            // A back edge left inside a container would make the type contain itself, so it
+            // reads as `untyped` there.
+            Self::without_return_position_self_ref(resolved, call).replacing(call, &Type::Untyped)
         });
         // A result that still refers to an enclosing resolution is only valid inside it.
         if visiting.back_edges - back_edges_before == own_back_edges.len() {
