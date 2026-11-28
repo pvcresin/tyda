@@ -6052,7 +6052,8 @@ impl<'a> InferenceEngine<'a> {
             .diff(&loop_scope.locals, |name, base_ty, loop_ty| {
                 match (base_ty, loop_ty) {
                     (Some(lhs), Some(rhs)) => {
-                        locals.insert(name, Self::widen_loop_local_type(lhs.clone(), rhs.clone()))
+                        let rhs = Self::widen_self_nesting(rhs, lhs).unwrap_or_else(|| rhs.clone());
+                        locals.insert(name, Self::widen_loop_local_type(lhs.clone(), rhs))
                     }
                     (None, Some(rhs)) => locals.insert(name, rhs.clone().union_with(Type::Nil)),
                     (_, None) => {}
@@ -6145,6 +6146,53 @@ impl<'a> InferenceEngine<'a> {
             .extend(loop_scope.callback_mutated_record_locals.iter().cloned());
         merged.callback_mutated_record_locals = Arc::new(callback_mutated_record_locals);
         merged
+    }
+
+    /// A loop local whose new value nests its whole value from before the pass, such as
+    /// `r = [r, *items]`, grows on every pass. Its limit is a recursive type, which RBS cannot
+    /// write, so the nested previous value becomes `untyped` and the loop reaches a fixpoint.
+    /// Returns `None` when nothing is nested. A previous value without parts, such as `nil`,
+    /// is skipped: it is too common to tell a nested copy from an unrelated value.
+    fn widen_self_nesting(ty: &Type, previous: &Type) -> Option<Type> {
+        fn has_parts(ty: &Type) -> bool {
+            match ty {
+                Type::Union(members) => members.iter().any(has_parts),
+                Type::Array(Some(_))
+                | Type::Hash(..)
+                | Type::Record(_)
+                | Type::Tuple(_)
+                | Type::SplatRef(_)
+                | Type::Generic { .. } => true,
+                _ => false,
+            }
+        }
+        fn replace(ty: &Type, previous: &Type, nested: bool, found: &mut bool) -> Type {
+            if nested && ty == previous {
+                *found = true;
+                return Type::Untyped;
+            }
+            match ty {
+                Type::Union(members) => Type::from_type_vec_preserve_untyped(
+                    members
+                        .iter()
+                        .map(|member| replace(member, previous, nested, found))
+                        .collect(),
+                ),
+                Type::Array(Some(inner)) => {
+                    Type::Array(Some(Box::new(replace(inner, previous, true, found))))
+                }
+                Type::SplatRef(inner) => {
+                    Type::SplatRef(Box::new(replace(inner, previous, true, found)))
+                }
+                _ => ty.map_children(|part| replace(part, previous, true, found)),
+            }
+        }
+        if !has_parts(previous) {
+            return None;
+        }
+        let mut found = false;
+        let widened = replace(ty, previous, false, &mut found);
+        found.then_some(widened)
     }
 
     fn widen_loop_local_type(lhs: Type, rhs: Type) -> Type {
@@ -9157,6 +9205,21 @@ impl<'a> InferenceEngine<'a> {
                 &merged,
             );
             if Self::loop_locals_stable(&loop_scope, entry.as_ref().unwrap_or(&merged)) {
+                // The body value of a local that nests its value at the loop head grows again
+                // after the loop; widen it as the fixpoint did.
+                let mut widened = Vec::new();
+                loop_scope
+                    .locals
+                    .diff(&body_scope.locals, |name, head, body| {
+                        if let (Some(head), Some(body)) = (head, body)
+                            && let Some(ty) = Self::widen_self_nesting(body, head)
+                        {
+                            widened.push((name.to_string(), ty));
+                        }
+                    });
+                for (name, ty) in widened {
+                    body_scope.set(&name, ty);
+                }
                 loop_scope = body_scope;
                 loop_scope.return_types = merged.return_types;
                 loop_scope.next_types = merged.next_types;

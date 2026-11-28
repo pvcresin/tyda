@@ -166,6 +166,26 @@ fn repeat(line: &str, n: usize) -> String {
     line.repeat(n)
 }
 
+/// `r = [r, *items]` inside `depth` nested `while` loops (or `begin ... end while` loops), with
+/// `items` untyped: the shape of a kpeg-generated parser (rdoc `lib/rdoc/markdown.rb`).
+fn nested_loops_growing_splat(depth: usize, post_test: bool) -> String {
+    let (open, close) = if post_test {
+        ("begin", "end while c")
+    } else {
+        ("while c", "end")
+    };
+    let mut src = String::from("class C\n  def m(items, c)\n    r = nil\n");
+    for level in 0..depth {
+        src.push_str(&format!("{}{open}\n", "  ".repeat(level + 2)));
+    }
+    src.push_str(&format!("{}r = [r, *items]\n", "  ".repeat(depth + 2)));
+    for level in (0..depth).rev() {
+        src.push_str(&format!("{}{close}\n", "  ".repeat(level + 2)));
+    }
+    src.push_str("    r\n  end\nend\n");
+    src
+}
+
 /// A loop whose `case` has `arms` arms that each `break`, while a local grows every pass
 /// (the Ragel-generated lexers of the parser gem).
 fn loop_case_with_breaking_arms(arms: usize) -> String {
@@ -424,6 +444,14 @@ end
     ));
 
     // --- Loop fixpoints ---
+    probes.push(ruby(
+        "nested_loops_growing_splat",
+        nested_loops_growing_splat(scale / 10, false),
+    ));
+    probes.push(ruby(
+        "nested_post_test_loops_growing_splat",
+        nested_loops_growing_splat(scale / 10, true),
+    ));
     probes.push(ruby(
         "loop_case_with_breaking_arms",
         loop_case_with_breaking_arms(scale / 5),
@@ -833,33 +861,6 @@ fn known_issue_keyword_defaults_from_readers_grow_exponentially() {
     assert!(
         ratio > 10.0,
         "known issue fixed (ratio {ratio:.1}); move keyword_defaults_from_readers into the corpus"
-    );
-}
-
-/// `r = [r, *items]` inside `depth` nested `while` loops, with `items` untyped: the shape of a
-/// kpeg-generated parser (rdoc `lib/rdoc/markdown.rb`, which runs out of memory).
-fn nested_loops_growing_splat(depth: usize) -> String {
-    let mut src = String::from("class C\n  def m(items, c)\n    r = nil\n");
-    for level in 0..depth {
-        src.push_str(&format!("{}while c\n", "  ".repeat(level + 2)));
-    }
-    src.push_str(&format!("{}r = [r, *items]\n", "  ".repeat(depth + 2)));
-    for level in (0..depth).rev() {
-        src.push_str(&format!("{}end\n", "  ".repeat(level + 2)));
-    }
-    src.push_str("    r\n  end\nend\n");
-    src
-}
-
-#[test]
-fn known_issue_nested_loops_growing_a_splat_grow_exponentially() {
-    let ratio = growth_ratio(nested_loops_growing_splat(1), nested_loops_growing_splat(2));
-    // Known issue: the loop fixpoint stops after a fixed number of passes without widening,
-    // and each nested loop repeats them for every outer pass, so the type size grows
-    // exponentially with the depth. Depth 3 runs out of memory.
-    assert!(
-        ratio > 6.0,
-        "known issue fixed (ratio {ratio:.1}); move nested_loops_growing_splat into the corpus"
     );
 }
 
