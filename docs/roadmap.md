@@ -93,6 +93,9 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 
 - [ ] demand-driven receiver post-pass を再評価する
 - [ ] method-return-ref の依存グラフを SCC 単位で解き、収束しない循環を `untyped` にする方式を再考する
+- [ ] batch resolution を読み込み順に依存しない形にする。解決は `raw_return_type` を上書きするので、後から読み込んだ stdlib 宣言では取り戻せない結果がある（宣言を解決前に一括で読み込むと、改善と悪化の両方が出る）。元の型と解決済みの型を分けて持ち、宣言が増えたら元の型から解き直す
+- [ ] 解決後に stdlib 宣言が増えたときの全クラス再解決をなくす（gitlab/app で約 0.13 秒、`TYDA_RESOLUTION_TIMING` の `stdlib-declarations`）。新しい宣言に依存する slot だけを解き直す
+- [ ] instance 変数に入れた別ファイルの戻り値への引数付き呼び出し（`@count = Counter.count; @count + 4`）を再推論する（`tests/cli.rs` の known issue）
 - [ ] `DirtyPattern`、`CallSiteStore`、LSP scan state を段階的に整理する
 
 個別 repository の runtime DSL 登録（Redmine など）は対象外。型が必要な場合は外部 RBS / RBI

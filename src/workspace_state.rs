@@ -573,23 +573,45 @@ impl WorkspaceState {
     }
 
     /// Call-site substitution reveals receivers no single file saw, so their declarations load here. Each round only adds classes, which ends the loop.
-    fn resolve_with_stdlib_declarations(registry: &mut TypeRegistry, loader: &LazyRbsLoader) {
-        let mut attempted: HashSet<String> = HashSet::new();
-        loop {
-            let mut pending = registry.deferred_receiver_classes();
-            let mut merged = false;
-            while let Some(class_name) = pending.pop() {
-                if !attempted.insert(class_name.clone()) {
-                    continue;
-                }
-                merged |= loader.merge_class_into(&class_name, registry);
-                pending.extend(registry.declared_ancestor_names(&class_name));
-            }
-            if !merged {
-                return;
-            }
+    /// `attempted` names the classes whose declarations were already asked for.
+    fn resolve_with_stdlib_declarations(
+        registry: &mut TypeRegistry,
+        loader: &LazyRbsLoader,
+        mut attempted: HashSet<String>,
+    ) {
+        while Self::load_receiver_declarations(registry, loader, &mut attempted) {
             registry.resolve_with_new_declarations();
         }
+    }
+
+    /// Merges the stdlib declarations of the classes that deferred receivers name, with their
+    /// ancestors. Returns whether a class was added.
+    fn load_receiver_declarations(
+        registry: &mut TypeRegistry,
+        loader: &LazyRbsLoader,
+        attempted: &mut HashSet<String>,
+    ) -> bool {
+        let pending = registry.deferred_receiver_classes();
+        Self::load_declarations(registry, loader, pending, attempted)
+    }
+
+    /// Merges the stdlib declarations of `pending` classes and of their ancestors, skipping
+    /// the ones in `attempted`. Returns whether a class was added.
+    fn load_declarations(
+        registry: &mut TypeRegistry,
+        loader: &LazyRbsLoader,
+        mut pending: Vec<String>,
+        attempted: &mut HashSet<String>,
+    ) -> bool {
+        let mut merged = false;
+        while let Some(class_name) = pending.pop() {
+            if !attempted.insert(class_name.clone()) {
+                continue;
+            }
+            merged |= loader.merge_class_into(&class_name, registry);
+            pending.extend(registry.declared_ancestor_names(&class_name));
+        }
+        merged
     }
 
     fn resolve_with_profile(
@@ -602,7 +624,7 @@ impl WorkspaceState {
             ResolutionProfile::Batch => {
                 let run = |registry: &mut TypeRegistry| {
                     registry.apply_cli_resolution();
-                    Self::finish_batch_resolution(registry, stdlib_loader);
+                    Self::finish_batch_resolution(registry, stdlib_loader, HashSet::new());
                 };
                 match pool {
                     Some(pool) => pool.install(|| run(registry)),
@@ -623,13 +645,31 @@ impl WorkspaceState {
         }
     }
 
-    fn finish_batch_resolution(registry: &mut TypeRegistry, stdlib_loader: Option<&LazyRbsLoader>) {
+    fn finish_batch_resolution(
+        registry: &mut TypeRegistry,
+        stdlib_loader: Option<&LazyRbsLoader>,
+        attempted: HashSet<String>,
+    ) {
+        let timing = std::env::var_os("TYDA_RESOLUTION_TIMING").is_some();
+        let mut stamp = std::time::Instant::now();
+        let mut report = |label: &str| {
+            if timing {
+                eprintln!(
+                    "cli-resolution {label}: {:.3}s",
+                    stamp.elapsed().as_secs_f64()
+                );
+            }
+            stamp = std::time::Instant::now();
+        };
         if let Some(loader) = stdlib_loader {
-            Self::resolve_with_stdlib_declarations(registry, loader);
+            Self::resolve_with_stdlib_declarations(registry, loader, attempted);
             registry.add_external_type_param_counts(loader.loaded_class_type_param_counts());
         }
+        report("stdlib-declarations");
         registry.prewarm_and_freeze_resolve_params();
+        report("param-prewarm-total");
         registry.compact_after_batch_freeze();
+        report("compact");
     }
 
     pub fn invalidate_dependents_of(&mut self, symbols: &HashSet<String>) -> HashSet<String> {
@@ -668,6 +708,9 @@ impl WorkspaceState {
         self.files.len()
     }
 }
+
+/// A file path with the parameter-dependent bodies its analysis left for a replay.
+type ParamDependentFile = (String, Vec<ParamDependentBody>);
 
 /// Streaming counterpart to `push_batch_file` + a final drain: merges each chunk's
 /// snapshots into the registry as soon as that chunk's analysis finishes, instead of
@@ -728,21 +771,53 @@ impl BatchProjectionBuilder {
         }
         let bodies = std::mem::take(&mut self.param_dependent_bodies);
         let run = |registry: &mut TypeRegistry| {
+            let mut attempted: HashSet<String> = HashSet::new();
             registry.apply_cli_call_site_resolution();
             let requests_started = std::time::Instant::now();
-            let shared: &TypeRegistry = registry;
-            // The registry does not change until the replay, so each worker keeps its memos
-            // across the bodies it reads.
-            let requests: Vec<(String, Vec<ParamReplayRequest>)> = bodies
-                .par_iter()
-                .map_init(ResolutionMemoGuard::enter, |_memos, (file_path, bodies)| {
-                    let requests: Vec<ParamReplayRequest> = bodies
-                        .iter()
-                        .filter_map(|body| shared.param_replay_request(body))
+            // The registry does not change while requests are computed, so each worker keeps
+            // its memos across the bodies it reads.
+            let file_requests = |registry: &TypeRegistry, files: &[&ParamDependentFile]| {
+                files
+                    .par_iter()
+                    .map_init(ResolutionMemoGuard::enter, |_memos, (_, bodies)| {
+                        let mut undeclared = Vec::new();
+                        let requests: Vec<ParamReplayRequest> = bodies
+                            .iter()
+                            .filter_map(|body| {
+                                registry
+                                    .param_replay_request_noting_receivers(body, &mut undeclared)
+                            })
+                            .collect();
+                        (requests, undeclared)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let all_files: Vec<&ParamDependentFile> = bodies.iter().collect();
+            let mut per_file = file_requests(registry, &all_files);
+            // A receiver that only the merged files type may be a class whose declaration no
+            // file loaded. Whether its call takes the replay is known once it is loaded.
+            if let Some(loader) = stdlib_loader {
+                let undeclared: std::collections::BTreeSet<&String> =
+                    per_file.iter().flat_map(|(_, names)| names).collect();
+                let pending: Vec<String> = undeclared.into_iter().cloned().collect();
+                if WorkspaceState::load_declarations(registry, loader, pending, &mut attempted) {
+                    registry.index_new_declarations();
+                    let waiting: Vec<usize> = (0..per_file.len())
+                        .filter(|&index| !per_file[index].1.is_empty())
                         .collect();
-                    (!requests.is_empty()).then(|| (file_path.clone(), requests))
-                })
-                .flatten()
+                    let waiting_files: Vec<&ParamDependentFile> =
+                        waiting.iter().map(|&index| &bodies[index]).collect();
+                    let retried = file_requests(registry, &waiting_files);
+                    for (index, result) in waiting.into_iter().zip(retried) {
+                        per_file[index] = result;
+                    }
+                }
+            }
+            let requests: Vec<(String, Vec<ParamReplayRequest>)> = bodies
+                .iter()
+                .zip(per_file)
+                .filter(|(_, (requests, _))| !requests.is_empty())
+                .map(|((file_path, _), (requests, _))| (file_path.clone(), requests))
                 .collect();
             if std::env::var_os("TYDA_RESOLUTION_TIMING").is_some() {
                 eprintln!(
@@ -811,7 +886,7 @@ impl BatchProjectionBuilder {
                 registry.invalidate_resolve_cache();
             }
             registry.apply_cli_return_resolution();
-            WorkspaceState::finish_batch_resolution(registry, stdlib_loader);
+            WorkspaceState::finish_batch_resolution(registry, stdlib_loader, attempted);
         };
         match pool {
             Some(pool) => pool.install(|| run(&mut self.registry)),

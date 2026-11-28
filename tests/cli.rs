@@ -321,6 +321,80 @@ end
 }
 
 #[test]
+fn calls_on_another_files_return_take_their_arguments() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("counter.rb"),
+        r#"class Counter
+  def self.count = 4
+  def self.items = [1, 2]
+end
+"#,
+    )
+    .expect("failed to write");
+    // No file names `Integer` or `Array` as a receiver, so their declarations are not
+    // loaded when the calls below are looked at again with the merged files.
+    fs::write(
+        dir.path().join("pool.rb"),
+        r#"class Pool
+  def total = Counter.count + 4
+  def first_two = Counter.items.first(2)
+  def mapped = Counter.items.map { |i| i.to_s }
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "def total: -> Integer",
+        "def first_two: -> [1, 2]",
+        "def mapped: -> Array[String]",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected}: {stdout}");
+    }
+}
+
+#[test]
+fn known_issue_call_with_arguments_on_an_ivar_from_another_files_return_is_untyped() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("counter.rb"),
+        "class Counter\n  def self.count = 4\nend\n",
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("pool.rb"),
+        r#"class Pool
+  def stored
+    @count = Counter.count
+    @count + 4
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the call on the instance variable is not typed again with its argument
+    // once the other file gives `@count` its type.
+    assert!(
+        stdout.contains("  def stored: -> untyped\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
 fn analyze_directory() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(dir.path().join("a.rb"), RB2).expect("failed to write");
@@ -1127,7 +1201,7 @@ fn known_issue_constant_declared_in_project_rbs_is_rendered_again() {
 }
 
 #[test]
-fn known_issue_call_with_arguments_on_a_deferred_module_function_is_untyped() {
+fn call_with_arguments_on_a_deferred_module_function_takes_them() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("version.rb"),
@@ -1161,12 +1235,9 @@ fn known_issue_call_with_arguments_on_a_deferred_module_function_is_untyped() {
         .expect("failed to run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Known issue: `App::Version.to_s` is a `module_function` in another file, so it stays a
-    // reference, and the `split` call on that reference loses its argument.
-    assert!(
-        stdout.contains("  def parts: -> untyped\n"),
-        "known issue fixed; drop this check and expect Array[String]: {stdout}"
-    );
+    // `App::Version.to_s` is a `module_function` in another file, so it stays a reference
+    // until the files merge; `split` is typed again with its argument once `String` loads.
+    assert!(stdout.contains("  def parts: -> [\"4\"]\n"), "{stdout}");
 }
 
 #[test]
