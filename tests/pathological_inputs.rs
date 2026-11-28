@@ -166,6 +166,12 @@ fn repeat(line: &str, n: usize) -> String {
     line.repeat(n)
 }
 
+/// `t&.a0&.a1...` on an unknown receiver; `link` writes each call.
+fn safe_navigation_chain(links: usize, link: impl Fn(usize) -> String) -> String {
+    let chain: String = (0..links).map(|i| format!("&.{}", link(i))).collect();
+    format!("class C\n  def m(t) = t{chain}\n  def n = @t{chain}\nend\n")
+}
+
 /// Corpus of pathological Ruby / RBS / RBI. `scale` switches the generated size
 /// (moderate for the default tests, extreme for the aggressive tests).
 fn corpus(scale: usize) -> Vec<Probe> {
@@ -661,6 +667,25 @@ end
         ),
     ));
 
+    // --- Safe navigation chains on a receiver that is not known yet ---
+    // Each link's deferred type holds its receiver once, so a chain is linear in its length.
+    for links in [40, scale] {
+        probes.push(ruby(
+            format!("safe_navigation_chain_{links}"),
+            safe_navigation_chain(links, |i| format!("a{i}")),
+        ));
+        probes.push(ruby(
+            format!("safe_navigation_chain_returning_receiver_{links}"),
+            safe_navigation_chain(links, |i| {
+                ["itself", "tap { }", "then { _1 }"][i % 3].into()
+            }),
+        ));
+        probes.push(ruby(
+            format!("safe_navigation_chain_with_blocks_{links}"),
+            safe_navigation_chain(links, |i| format!("a{i} {{ |x| x&.b{i} || t }}")),
+        ));
+    }
+
     probes
 }
 
@@ -908,23 +933,6 @@ fn known_issue_forwarded_keywords_with_reader_chain_grow_exponentially() {
     assert!(
         ratio > 10.0,
         "known issue fixed (ratio {ratio:.1}); move forwarded_keywords_with_reader_chain into the corpus"
-    );
-}
-
-/// `t&.a0&.a1...` on an unknown receiver.
-fn safe_navigation_chain(links: usize) -> String {
-    let chain: String = (0..links).map(|i| format!("&.a{i}")).collect();
-    format!("class C\n  def m(t) = t{chain}\nend\n")
-}
-
-#[test]
-fn known_issue_safe_navigation_chain_grows_exponentially() {
-    let ratio = growth_ratio(safe_navigation_chain(4), safe_navigation_chain(9));
-    // Known issue: the deferred type of each `&.` keeps a copy of its receiver, so every
-    // link doubles the type tree (21 links take about 20s and 1.2GB).
-    assert!(
-        ratio > 10.0,
-        "known issue fixed (ratio {ratio:.1}); move safe_navigation_chain into the corpus"
     );
 }
 
