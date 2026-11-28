@@ -1626,3 +1626,27 @@ class Walker
   def run: -> nil
 end
 ```
+
+## break before a case in a loop body
+
+```ruby
+class BreakBeforeCase
+  def run(x)
+    while x
+      break "s" if x
+      case x
+      when 1 then 2
+      else raise "no"
+      end
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class BreakBeforeCase
+  def run: (untyped x) -> "s"?
+end
+```

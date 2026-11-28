@@ -1904,6 +1904,13 @@ struct JumpTargets {
     jump_entry_locals: Option<LocalMap<Type>>,
 }
 
+/// `return`, `next` and `break` values a scope has collected so far.
+struct ControlOutputs {
+    return_types: Vec<Type>,
+    next_types: Vec<Type>,
+    break_types: Vec<Type>,
+}
+
 #[derive(Clone, Copy)]
 struct MethodParamHoverContext<'a> {
     class_name: &'a str,
@@ -2652,6 +2659,22 @@ impl Scope {
         self.next_locals = None;
         self.break_locals = None;
         self.jump_entry_locals = Some(self.locals.clone());
+    }
+
+    /// Sets the collected outputs aside while a construct joins its branches, so that each
+    /// join counts them once. `prepend_control_outputs` puts them back.
+    fn take_control_outputs(&mut self) -> ControlOutputs {
+        ControlOutputs {
+            return_types: std::mem::take(&mut self.return_types),
+            next_types: std::mem::take(&mut self.next_types),
+            break_types: std::mem::take(&mut self.break_types),
+        }
+    }
+
+    fn prepend_control_outputs(&mut self, prior: ControlOutputs) {
+        self.return_types.splice(0..0, prior.return_types);
+        self.next_types.splice(0..0, prior.next_types);
+        self.break_types.splice(0..0, prior.break_types);
     }
 
     fn take_jump_targets(&mut self) -> JumpTargets {
@@ -6020,6 +6043,8 @@ impl<'a> InferenceEngine<'a> {
         merged
     }
 
+    /// `loop_scope` continues from `base`, so its collected outputs already hold the ones of
+    /// `base`.
     fn merge_loop_scope_locals(&self, base: &Scope, loop_scope: &Scope) -> Scope {
         // Only the locals the body changed need a join; the rest stay shared with `base`.
         let mut locals = base.locals.clone();
@@ -6045,9 +6070,9 @@ impl<'a> InferenceEngine<'a> {
             locals,
             aliases: Arc::new(HashMap::new()),
             definitions,
-            return_types: base.return_types.clone(),
-            next_types: base.next_types.clone(),
-            break_types: base.break_types.clone(),
+            return_types: loop_scope.return_types.clone(),
+            next_types: loop_scope.next_types.clone(),
+            break_types: loop_scope.break_types.clone(),
             method_name: base.method_name.clone(),
             singleton_dispatch: base.singleton_dispatch,
             class_body_self: base.class_body_self,
@@ -6074,7 +6099,7 @@ impl<'a> InferenceEngine<'a> {
             ),
             jump_entry_locals: base.jump_entry_locals.clone(),
             enumerator_yielder_names: base.enumerator_yielder_names.clone(),
-            enumerator_yielded_types: base.enumerator_yielded_types.clone(),
+            enumerator_yielded_types: loop_scope.enumerator_yielded_types.clone(),
             loop_depth: base.loop_depth,
             self_override: Self::merge_loop_self_override(base, loop_scope),
             self_facts: Arc::default(),
@@ -6101,18 +6126,6 @@ impl<'a> InferenceEngine<'a> {
             exclusive_local_alts: None,
         };
 
-        merged
-            .return_types
-            .extend(loop_scope.return_types.iter().cloned());
-        merged
-            .next_types
-            .extend(loop_scope.next_types.iter().cloned());
-        merged
-            .break_types
-            .extend(loop_scope.break_types.iter().cloned());
-        merged
-            .enumerator_yielded_types
-            .extend(loop_scope.enumerator_yielded_types.iter().cloned());
         merged.enumerator_yielder_names = base.enumerator_yielder_names.clone();
         merged.runtime_facts =
             merge_identical_scope_maps(&base.runtime_facts, &loop_scope.runtime_facts);
@@ -30079,6 +30092,7 @@ impl<'a> InferenceEngine<'a> {
                     .filter(|ty| Self::is_closed_case_subject_type(ty))
                     .cloned();
 
+                let prior_outputs = scope.take_control_outputs();
                 let mut branch_types: Vec<Type> = Vec::new();
                 let mut merged_scope: Option<Scope> = None;
                 let mut terminating_scope: Option<Scope> = None;
@@ -30309,6 +30323,7 @@ impl<'a> InferenceEngine<'a> {
                 } else if let Some(terminating_scope) = terminating_scope {
                     continuation_scope = terminating_scope;
                 };
+                continuation_scope.prepend_control_outputs(prior_outputs);
                 *scope = continuation_scope;
                 Self::merge_reachable_types(branch_types)
             }
@@ -30329,6 +30344,7 @@ impl<'a> InferenceEngine<'a> {
                     self.infer_node_type(class_name, &predicate, parse_result, scope)
                 });
 
+                let prior_outputs = scope.take_control_outputs();
                 let mut branch_types: Vec<Type> = Vec::new();
                 let mut merged_scope: Option<Scope> = None;
                 let mut terminating_scope: Option<Scope> = None;
@@ -30538,6 +30554,7 @@ impl<'a> InferenceEngine<'a> {
                 } else if let Some(terminating_scope) = terminating_scope {
                     *scope = terminating_scope;
                 }
+                scope.prepend_control_outputs(prior_outputs);
                 Self::merge_reachable_types(branch_types)
             }
             Node::ElseNode { .. } => {

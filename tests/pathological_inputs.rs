@@ -166,6 +166,19 @@ fn repeat(line: &str, n: usize) -> String {
     line.repeat(n)
 }
 
+/// A loop whose `case` has `arms` arms that each `break`, while a local grows every pass
+/// (the Ragel-generated lexers of the parser gem).
+fn loop_case_with_breaking_arms(arms: usize) -> String {
+    let mut src = String::from(
+        "class L\n  def advance\n    acts = nil\n    while c\n      acts += 1\n      case x\n",
+    );
+    for i in 1..=arms {
+        src.push_str(&format!("      when {i}\n        break\n"));
+    }
+    src.push_str("      end\n    end\n  end\nend\n");
+    src
+}
+
 /// Corpus of pathological Ruby / RBS / RBI. `scale` switches the generated size
 /// (moderate for the default tests, extreme for the aggressive tests).
 fn corpus(scale: usize) -> Vec<Probe> {
@@ -408,6 +421,12 @@ end
                 .map(|i| format!("{}end\n", repeat("  ", nest - i)))
                 .collect::<String>(),
         ),
+    ));
+
+    // --- Loop fixpoints ---
+    probes.push(ruby(
+        "loop_case_with_breaking_arms",
+        loop_case_with_breaking_arms(scale / 5),
     ));
 
     // --- Huge unions / huge literals (cardinality cap) ---
@@ -925,34 +944,6 @@ fn known_issue_safe_navigation_chain_grows_exponentially() {
     assert!(
         ratio > 10.0,
         "known issue fixed (ratio {ratio:.1}); move safe_navigation_chain into the corpus"
-    );
-}
-
-/// A loop whose `case` has `arms` arms that each `break`, while a local grows every pass
-/// (the Ragel-generated lexers of the parser gem, which run out of memory).
-fn loop_case_with_breaking_arms(arms: usize) -> String {
-    let mut src = String::from(
-        "class L\n  def advance\n    acts = nil\n    while c\n      acts += 1\n      case x\n",
-    );
-    for i in 1..=arms {
-        src.push_str(&format!("      when {i}\n        break\n"));
-    }
-    src.push_str("      end\n    end\n  end\nend\n");
-    src
-}
-
-#[test]
-fn known_issue_loop_case_with_breaking_arms_grows_cubically() {
-    let ratio = growth_ratio(
-        loop_case_with_breaking_arms(8),
-        loop_case_with_breaking_arms(32),
-    );
-    // Known issue: the jump locals of every arm are merged and cloned again on each loop
-    // pass, so time and memory grow about with the cube of the arm count (64 arms run out
-    // of memory). Linear growth would keep this ratio near 4.
-    assert!(
-        ratio > 16.0,
-        "known issue fixed (ratio {ratio:.1}); move loop_case_with_breaking_arms into the corpus"
     );
 }
 
