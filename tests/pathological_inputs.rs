@@ -186,6 +186,18 @@ fn nested_loops_growing_splat(depth: usize, post_test: bool) -> String {
     src
 }
 
+/// `loops` sibling `while` loops in one method, each assigning a fresh local and breaking.
+fn sibling_loops_with_fresh_locals(loops: usize) -> String {
+    let mut src = String::from("class C\n  def m(c)\n");
+    for i in 0..loops {
+        src.push_str(&format!(
+            "    while c\n      s{i} = 1\n      break if c\n    end\n"
+        ));
+    }
+    src.push_str("    c\n  end\nend\n");
+    src
+}
+
 /// A loop whose `case` has `arms` arms that each `break`, while a local grows every pass
 /// (the Ragel-generated lexers of the parser gem).
 fn loop_case_with_breaking_arms(arms: usize) -> String {
@@ -451,6 +463,10 @@ end
     probes.push(ruby(
         "nested_post_test_loops_growing_splat",
         nested_loops_growing_splat(scale / 10, true),
+    ));
+    probes.push(ruby(
+        "sibling_loops_with_fresh_locals",
+        sibling_loops_with_fresh_locals(scale),
     ));
     probes.push(ruby(
         "loop_case_with_breaking_arms",
@@ -864,29 +880,26 @@ fn known_issue_keyword_defaults_from_readers_grow_exponentially() {
     );
 }
 
-/// `loops` sibling `while` loops in one method, each assigning a fresh local and breaking.
-fn sibling_loops_with_fresh_locals(loops: usize) -> String {
-    let mut src = String::from("class C\n  def m(c)\n");
-    for i in 0..loops {
-        src.push_str(&format!(
-            "    while c\n      s{i} = 1\n      break if c\n    end\n"
-        ));
+/// One method with `locals` assignments, each a hover target on the display path.
+fn method_with_many_locals(locals: usize) -> String {
+    let mut src = String::from("class C\n  def m\n");
+    for i in 0..locals {
+        src.push_str(&format!("    s{i} = {i}\n"));
     }
-    src.push_str("    c\n  end\nend\n");
+    src.push_str("  end\nend\n");
     src
 }
 
 #[test]
-fn known_issue_sibling_loops_grow_with_locals_squared() {
-    let ratio = growth_ratio(
-        sibling_loops_with_fresh_locals(50),
-        sibling_loops_with_fresh_locals(400),
-    );
-    // Known issue: every loop pass and every `break` walks all locals of the method, so time
-    // is O(loops * locals). 8x the input takes 20x to 60x the time; linear would be about 8x.
+fn known_issue_display_hovers_grow_with_locals_squared() {
+    let ratio = growth_ratio(method_with_many_locals(100), method_with_many_locals(1600));
+    // Known issue: the playground display path answers each hover with an engine rebuilt from
+    // the whole file snapshot (`FileAnalysisSnapshot::hover_at`), so time is O(hovers * file).
+    // Reusing one engine is not a fix: a hover can then depend on what earlier hovers loaded.
+    // 16x the input takes about 85x the time; linear growth would keep this ratio near 16.
     assert!(
-        ratio > 16.0,
-        "known issue fixed (ratio {ratio:.1}); move sibling_loops_with_fresh_locals into the corpus"
+        ratio > 40.0,
+        "known issue fixed (ratio {ratio:.1}); move method_with_many_locals into the corpus"
     );
 }
 
