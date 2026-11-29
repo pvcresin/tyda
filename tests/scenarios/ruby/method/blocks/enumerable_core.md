@@ -2011,3 +2011,44 @@ class Conditions
   def all?: (untyped items) -> untyped
 end
 ```
+
+## Block call on an array of procs from another file returns the array
+
+### update
+
+### file: lib/hooks.rb
+
+```ruby
+module Hooks
+  @hooks ||= []
+
+  def self.add(&hook)
+    @hooks << hook
+  end
+
+  class << self
+    attr_reader :hooks
+  end
+end
+```
+
+```ruby
+class Runner
+  def run
+    Hooks.hooks.each { |hook| hook.call(self) }
+  end
+
+  def run_unless_empty
+    Hooks.hooks.each { |hook| hook.call(self) } unless Hooks.hooks.empty?
+  end
+end
+```
+
+### result
+
+```rbs
+class Runner
+  def run: -> Array[Proc]
+  def run_unless_empty: -> Array[Proc]?
+end
+```

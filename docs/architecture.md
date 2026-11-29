@@ -220,14 +220,17 @@ workspace context を分ける。
    engine の文脈は最初の解析と同じ外部 RBS で、ほかのファイルの定義は従来どおり参照として残り
    merge 済み registry が解決する。型の決まらない引数と、workspace のクラスを含む引数は parameter 参照
    のまま渡す（再推論の文脈は workspace のソースを読まないため）。再推論の戻り値が `untyped` を含み、
-   最初の解析の戻り値が含まない場合は最初の解析を残す。再推論はそうした method を含むファイルだけを読み直す。
+   最初の解析の戻り値が含まない場合は最初の解析を残す。ただし最初の解析の戻り値が merge 済み registry でも
+   `untyped` のまま（union なら、再推論の戻り値にない member がすべて `untyped`）なら、`untyped` を含む
+   再推論の戻り値（`Array[Proc]`、`Array[Proc]?`）を使う。再推論はそうした method を含むファイルだけを読み直す。
    別ファイルで宣言されたクラスへの引数も block もない呼び出し（`Javascript.constants`）は、このファイルで
    `Module` や `Object` など全クラス共通の祖先のメソッドしか見つからなくても即決せず参照として残し、merge 済み registry で解決する。クラス自身の RBS が宣言する祖先（`extend Enumerable`）のメソッドはそのまま使う。
    別ファイルのメソッドに由来する遅延参照（`ctx.get(2)` の `ctx`、`Ctx.make.get(2)`）への引数付き・
    block 付きの呼び出しも同じく引数を失うので、その受け手と呼んだ method を記録する。記録するのは、
    型の分かる引数（literal、定数、型の分かる local）か literal の block を持ち、結果が戻り値に届く
    （`untyped` になった呼び出しは戻り値が `untyped` を含む、参照のまま残った呼び出しはその参照が戻り値に
-   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり、かつ呼び出しが `untyped` に
+   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり（型引数が分からなくても、
+   `Array[Proc]` のように未解決の参照を含まずクラスが決まればよい）、かつ呼び出しが `untyped` に
    なったか呼び先の戻り値が引数・block・型引数に依存する場合だけ再推論する。この再推論の走査では、
    そのファイルが宣言していないクラスを merge 済み registry から読み込む（ファイル自身のクラスは最初の
    解析と同じ文脈のまま）。再推論の要求を計算する間は registry が変わらないので、worker ごとに解決の

@@ -857,8 +857,28 @@ impl BatchProjectionBuilder {
                         TypeRegistry::is_concrete_for_global_resolve(ty)
                             && !TypeRegistry::type_contains_untyped_member(ty)
                     };
-                    let replaces_return = settled(&result.return_type)
-                        && first_pass.as_ref().is_none_or(|ty| !settled(ty));
+                    // A return with an unknown part (`Array[untyped]`) still says more than a
+                    // first pass whose members the merged registry leaves unknown, apart from
+                    // those the replay also gives (`nil` from a modifier `unless`).
+                    let first_pass_knows_less = |ty: &Type| {
+                        let resolved = registry.resolve_deferred_refs_for_context(
+                            body.owner.as_str(),
+                            body.is_singleton,
+                            ty,
+                        );
+                        let replayed = result.return_type.union_member_slice();
+                        resolved
+                            .union_member_slice()
+                            .iter()
+                            .all(|member| member.renders_as_untyped() || replayed.contains(member))
+                    };
+                    let replaces_return = if settled(&result.return_type) {
+                        first_pass.as_ref().is_none_or(|ty| !settled(ty))
+                    } else {
+                        TypeRegistry::is_concrete_for_global_resolve(&result.return_type)
+                            && !result.return_type.renders_as_untyped()
+                            && first_pass.as_ref().is_some_and(first_pass_knows_less)
+                    };
                     let replaces_block = result.block_meta.as_ref().is_some_and(|meta| {
                         !meta.yield_param_types.is_empty()
                             && meta.yield_param_types.iter().all(settled)

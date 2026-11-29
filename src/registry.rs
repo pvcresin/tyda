@@ -5848,7 +5848,11 @@ impl TypeRegistry {
                 body.is_singleton,
                 &call.receiver,
             );
-            if !settled(&receiver) {
+            // A receiver with a known class (`Array[untyped]`) picks the method, even when its
+            // type arguments are unknown.
+            let has_class = Self::is_concrete_for_global_resolve(&receiver)
+                && Self::type_to_class_name(&receiver).is_some();
+            if !settled(&receiver) && !has_class {
                 return false;
             }
             if call.untyped {
@@ -10910,7 +10914,7 @@ impl TypeRegistry {
         Self::substitute_self_type(ty, receiver_type)
     }
 
-    pub(super) fn resolve_deferred_refs_for_context(
+    pub(crate) fn resolve_deferred_refs_for_context(
         &self,
         class_name: &str,
         singleton_context: bool,

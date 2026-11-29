@@ -481,6 +481,56 @@ end
 }
 
 #[test]
+fn block_call_on_an_array_of_procs_from_another_file_returns_the_array() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("hooks.rb"),
+        r#"module Hooks
+  @hooks ||= []
+
+  def self.add(&hook)
+    @hooks << hook
+  end
+
+  class << self
+    attr_reader :hooks
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("runner.rb"),
+        r#"class Runner
+  def run
+    Hooks.hooks.each { |hook| hook.call(self) }
+  end
+
+  def run_unless_empty
+    Hooks.hooks.each { |hook| hook.call(self) } unless Hooks.hooks.empty?
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def run: -> Array[Proc]\n"),
+        "unexpected run: {stdout}"
+    );
+    assert!(
+        stdout.contains("  def run_unless_empty: -> Array[Proc]?\n"),
+        "unexpected run_unless_empty: {stdout}"
+    );
+}
+
+#[test]
 fn known_issue_append_to_an_initialize_array_ivar_from_another_file_is_lost() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(

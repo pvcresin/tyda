@@ -1542,7 +1542,7 @@ impl Type {
         }
     }
 
-    fn union_member_slice(&self) -> &[Type] {
+    pub(crate) fn union_member_slice(&self) -> &[Type] {
         match self {
             Type::Union(parts) => parts,
             other => std::slice::from_ref(other),
@@ -1765,7 +1765,7 @@ impl Type {
 
 impl Type {
     /// Unknown values and references left unresolved at display time both print as `untyped`.
-    fn renders_as_untyped(&self) -> bool {
+    pub(crate) fn renders_as_untyped(&self) -> bool {
         matches!(
             self,
             Type::Untyped
