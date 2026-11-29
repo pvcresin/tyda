@@ -255,6 +255,7 @@ fn write_symbolic(ty: &Type, out: &mut String) {
             out.push_str(&format!(".{method}>"));
         }
         Type::BlockReturnRef => out.push_str("<block return>"),
+        Type::SafeNavigationReceiver => out.push_str("<receiver>"),
         Type::DeferredSafeNavigation(receiver, value) => {
             out.push_str("<&. ");
             write_symbolic(receiver, out);
@@ -482,6 +483,38 @@ struct Emitter<'a> {
 }
 
 impl Emitter<'_> {
+    /// The method a call on `receiver` reaches once the receiver is resolved.
+    fn collect_call_refs(
+        &self,
+        owner: &str,
+        singleton: bool,
+        receiver: &Type,
+        method: &str,
+        refs: &mut Vec<String>,
+    ) {
+        let resolved = self
+            .registry
+            .resolve_deferred_refs_for_context(owner, singleton, receiver);
+        let receivers = match &resolved {
+            Type::Union(parts) => parts.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        for receiver in receivers {
+            match receiver {
+                Type::Class(class) | Type::Generic { base: class, .. } => {
+                    refs.push(self.method_ref(class.as_str(), method, Some(false)));
+                }
+                Type::Singleton(class) => {
+                    refs.push(self.method_ref(class.as_str(), method, Some(true)));
+                }
+                Type::SelfType | Type::InstanceType => {
+                    refs.push(self.method_ref(owner, method, Some(singleton)));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Declarations a type still refers to. A method on a receiver known only after resolution is
     /// named by the receiver's resolved class, and every method by the class defining it.
     fn collect_refs(&self, owner: &str, singleton: bool, ty: &Type, refs: &mut Vec<String>) {
@@ -490,31 +523,7 @@ impl Emitter<'_> {
                 refs.push(self.method_ref(class.as_str(), method.as_str(), None));
             }
             Type::ReceiverMethodRef(receiver, method) => {
-                let resolved = self
-                    .registry
-                    .resolve_deferred_refs_for_context(owner, singleton, receiver);
-                let receivers = match &resolved {
-                    Type::Union(parts) => parts.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                for receiver in receivers {
-                    match receiver {
-                        Type::Class(class) | Type::Generic { base: class, .. } => {
-                            refs.push(self.method_ref(
-                                class.as_str(),
-                                method.as_str(),
-                                Some(false),
-                            ));
-                        }
-                        Type::Singleton(class) => {
-                            refs.push(self.method_ref(class.as_str(), method.as_str(), Some(true)));
-                        }
-                        Type::SelfType | Type::InstanceType => {
-                            refs.push(self.method_ref(owner, method.as_str(), Some(singleton)));
-                        }
-                        _ => {}
-                    }
-                }
+                self.collect_call_refs(owner, singleton, receiver, method.as_str(), refs);
                 self.collect_refs(owner, singleton, receiver, refs);
             }
             Type::IvarRef(name) => refs.push(ivar_id(owner, name.as_str(), singleton)),
@@ -546,6 +555,9 @@ impl Emitter<'_> {
             }
             Type::DeferredSafeNavigation(receiver, value) => {
                 self.collect_refs(owner, singleton, receiver, refs);
+                value.for_each_safe_navigation_call(&mut |method| {
+                    self.collect_call_refs(owner, singleton, receiver, method.as_str(), refs);
+                });
                 self.collect_refs(owner, singleton, value, refs);
             }
             Type::Record(fields) => {

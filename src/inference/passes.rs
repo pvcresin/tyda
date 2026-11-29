@@ -601,21 +601,15 @@ impl<'a> InferenceEngine<'a> {
                 Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = Self::resolve_deferred_receiver_type(
-                    registry,
-                    context_class,
-                    receiver_type,
-                    visiting,
-                    depth + 1,
-                );
-                let resolved_result = Self::resolve_deferred_receiver_type(
-                    registry,
-                    context_class,
-                    result_type,
-                    visiting,
-                    depth + 1,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    Self::resolve_deferred_receiver_type(
+                        registry,
+                        context_class,
+                        part,
+                        visiting,
+                        depth + 1,
+                    )
+                })
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
@@ -1889,10 +1883,9 @@ impl<'a> InferenceEngine<'a> {
                 Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
             }
             Type::DeferredSafeNavigation(receiver, result) => {
-                Type::resolve_deferred_safe_navigation(
-                    Self::substitute_param_refs_with_keywords(receiver, param_types, keyword_types),
-                    Self::substitute_param_refs_with_keywords(result, param_types, keyword_types),
-                )
+                Type::resolve_safe_navigation(receiver, result, |part| {
+                    Self::substitute_param_refs_with_keywords(part, param_types, keyword_types)
+                })
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)

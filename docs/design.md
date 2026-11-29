@@ -63,6 +63,10 @@ source の annotation を更新・削除した場合は snapshot と fingerprint
 ループの各回かを区別できない。ただし一つの引数の型そのものが `untyped | T`（一部だけ分からない値を返す
 メソッドの呼び出しなど）のときは、今は `T` が残る（`known-issues/param_inference.md`）。
 
+receiverが未確定の `x&.m` は、receiverと「非nilのreceiverに対する結果」の組で遅延する。結果はreceiverを複製せず、
+receiver自身を指す印（`SafeNavigationReceiver`）で書くため、`a&.b&.c...` の連鎖は長さに比例する大きさに収まる。
+receiverが確定したら、nilを除いたreceiverで結果を解決し、receiverがnilを含むときだけ結果に `nil` を足す。
+
 メソッド戻り値の再帰は最小不動点で解く。`x = C | x` のように union の直下（truthy/falsy projection を含む）で
 自分へ戻る辺は何も足さないので `C` になる。`[x]` のように入れ子の中で戻る辺は無限の型になるため `untyped` にし、
 循環だけで値の証拠がないメソッドも `untyped` にする。循環は「分からない値」ではないので、検出時に `untyped` へ
