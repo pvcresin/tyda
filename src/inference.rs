@@ -5307,6 +5307,47 @@ impl<'a> InferenceEngine<'a> {
 
     /// Writes the value an in-place change (`<<`, `[]=`, `merge!`) leaves in `target`, which
     /// held `existing` before it.
+    /// An array or tuple, maybe `nil`, with at least one array member.
+    fn is_array_or_nil(ty: &Type) -> bool {
+        let members = match ty {
+            Type::Union(parts) => parts.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        members
+            .iter()
+            .any(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
+            && members
+                .iter()
+                .all(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_)) | Type::Nil))
+    }
+
+    /// `existing` after `appended` elements were added any number of times. The elements already
+    /// there merge as an array's elements do; the appended ones keep an `untyped` member, as a
+    /// tuple element would.
+    fn array_of_any_length(existing: &Type, appended: Vec<Type>) -> Type {
+        let mut kept = Vec::new();
+        let mut others = Vec::new();
+        let members = match existing {
+            Type::Union(parts) => parts.clone(),
+            other => vec![other.clone()],
+        };
+        for member in members {
+            match member {
+                Type::Tuple(items) => kept.extend(items),
+                Type::Array(Some(inner)) => kept.push(*inner),
+                other => others.push(other),
+            }
+        }
+        let mut elements = appended;
+        if !kept.is_empty() {
+            elements.push(Type::from_type_vec(kept));
+        }
+        others.push(Type::Array(Some(Box::new(
+            Type::from_type_vec_preserve_untyped(elements),
+        ))));
+        Type::from_type_vec_preserve_untyped(others)
+    }
+
     fn write_alias_target(
         &mut self,
         class_name: &str,
@@ -57214,7 +57255,7 @@ impl<'a> InferenceEngine<'a> {
         if let Some((target, existing)) =
             self.resolve_alias_assignment_source(class_name, &receiver, parse_result, scope)
         {
-            let Some(new_type) = self.mutating_receiver_type_for_call(
+            let Some(mut new_type) = self.mutating_receiver_type_for_call(
                 class_name,
                 &existing,
                 call_node,
@@ -57224,6 +57265,25 @@ impl<'a> InferenceEngine<'a> {
             ) else {
                 return;
             };
+            // An ivar this method did not write keeps its value outside the block's flow, so a
+            // block or loop body that may run any number of times appends to an array of any
+            // length here, as the join after the body does for a local.
+            if let AliasTarget::Ivar(name) = &target
+                && scope.jump_entry_locals.is_some()
+                && !scope.self_facts.contains_key(name)
+                && Self::is_array_or_nil(&existing)
+                && let Some(Type::Tuple(appended)) = self.mutating_receiver_type_for_call(
+                    class_name,
+                    &Type::Tuple(Vec::new()),
+                    call_node,
+                    &method_name,
+                    parse_result,
+                    scope,
+                )
+                && !appended.is_empty()
+            {
+                new_type = Self::array_of_any_length(&existing, appended);
+            }
             self.write_alias_target(class_name, scope, &target, &existing, new_type);
             return;
         }

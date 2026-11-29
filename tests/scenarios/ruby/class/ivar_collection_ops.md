@@ -25,6 +25,64 @@ class Builder
 end
 ```
 
+## Appending inside a block to an ivar from initialize gives an array
+
+### update
+
+```ruby
+class Pool
+  def initialize
+    @history = []
+  end
+
+  def locked = yield
+
+  def stat(event)
+    info = { event: event, at: 1 }
+    locked { @history << info }
+  end
+end
+```
+
+### result
+
+```rbs
+class Pool
+  def initialize: -> void
+  def locked: [R] { () -> R } -> R
+  def stat: (untyped event) -> Array[{ event: untyped, at: 1 }]
+end
+```
+
+## Appending in a loop inside a yielding block gives an array
+
+### update
+
+```ruby
+class Svc
+  def locked(name)
+    Locker.acquire(name) { yield }
+  end
+
+  def call(choices)
+    @votes = []
+    locked("x") do
+      choices.each { |choice| @votes << Integer(choice) }
+    end
+    @votes
+  end
+end
+```
+
+### result
+
+```rbs
+class Svc
+  def locked: (String name) { () -> untyped } -> untyped
+  def call: (untyped choices) -> Array[Integer]
+end
+```
+
 ## Instance variable mutating write returns the same type as a read
 
 ### update
