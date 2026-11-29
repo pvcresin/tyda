@@ -23284,7 +23284,13 @@ impl<'a> InferenceEngine<'a> {
                         shape_supported = false;
                         continue;
                     };
-                    let Some(splat_fields) = Self::keyword_fields_from_splat_type(&value_type)
+                    // Only a record says which value each key holds; a `Hash[K, V]` mixes the
+                    // values of all keys, so it is no evidence for a single keyword.
+                    let splat_variants = Self::keyword_record_variants_from_type(&value_type);
+                    let splat_fields = splat_variants
+                        .as_ref()
+                        .and_then(|_| Self::keyword_fields_from_splat_type(&value_type));
+                    let (Some(splat_variants), Some(splat_fields)) = (splat_variants, splat_fields)
                     else {
                         if capture_shape
                             && matches!(&value_type, Type::ParamRef(_) | Type::KeywordParamRef(_))
@@ -23306,17 +23312,21 @@ impl<'a> InferenceEngine<'a> {
                         } else {
                             kw_types.clear();
                             shape_supported = false;
+                            let (known_fields, _) = self.keyword_splat_known_fields(
+                                class_name,
+                                &value_node,
+                                parse_result,
+                                scope,
+                            );
+                            for field in known_fields {
+                                if let RecordKey::Symbol(name) = field.key {
+                                    kw_types.insert(name, field.value);
+                                }
+                            }
                         }
                         continue;
                     };
                     if capture_shape {
-                        let Some(splat_variants) =
-                            Self::keyword_record_variants_from_type(&value_type)
-                        else {
-                            kw_types.clear();
-                            shape_supported = false;
-                            continue;
-                        };
                         saw_concrete_splat = true;
                         if let Some(shape_variants) = shape_variants.as_mut() {
                             shape_supported &= Self::merge_keyword_record_variants(
@@ -23535,6 +23545,178 @@ impl<'a> InferenceEngine<'a> {
                 Some(self.resolve_receiver_method_refs(&ty))
             }
         }
+    }
+
+    /// The symbol keys that `**node` is known to pass with their own value types, and
+    /// whether it may pass other keys too. Keys from an unknown part (such as `args` in
+    /// `{ **args, k: v }` or `args.merge(k: v)`) are not listed; a later explicit key is,
+    /// because it overrides whatever the unknown part held.
+    fn keyword_splat_known_fields(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Vec<RecordField>, bool) {
+        let unknown = (Vec::new(), true);
+        match node {
+            Node::ParenthesesNode { .. } => {
+                let Some(body) = node.as_parentheses_node().and_then(|paren| paren.body()) else {
+                    return unknown;
+                };
+                let Some(statements) = body.as_statements_node() else {
+                    return self.keyword_splat_known_fields(class_name, &body, parse_result, scope);
+                };
+                let mut statements = statements.body().iter();
+                match (statements.next(), statements.next()) {
+                    (Some(only), None) => {
+                        self.keyword_splat_known_fields(class_name, &only, parse_result, scope)
+                    }
+                    _ => unknown,
+                }
+            }
+            Node::HashNode { .. } => {
+                let hash = node.as_hash_node().expect("must be HashNode");
+                self.keyword_splat_known_fields_from_elements(
+                    class_name,
+                    hash.elements().iter(),
+                    parse_result,
+                    scope,
+                )
+            }
+            Node::CallNode { .. } if Self::is_plain_hash_merge_call(node) => {
+                // A Hash result shows this is `Hash#merge`, whose later arguments win.
+                let merged = self.infer_node_type(class_name, node, parse_result, scope);
+                if !Self::type_is_hash_like(&self.resolve_receiver_method_refs(&merged)) {
+                    return unknown;
+                }
+                let call = node.as_call_node().expect("must be CallNode");
+                let Some(receiver) = call.receiver() else {
+                    return unknown;
+                };
+                let (mut fields, mut open) =
+                    self.keyword_splat_known_fields(class_name, &receiver, parse_result, scope);
+                for arg in call
+                    .arguments()
+                    .iter()
+                    .flat_map(|args| args.arguments().iter())
+                {
+                    let (arg_fields, arg_open) = match arg.as_keyword_hash_node() {
+                        Some(hash) => self.keyword_splat_known_fields_from_elements(
+                            class_name,
+                            hash.elements().iter(),
+                            parse_result,
+                            scope,
+                        ),
+                        None => {
+                            self.keyword_splat_known_fields(class_name, &arg, parse_result, scope)
+                        }
+                    };
+                    Self::overlay_keyword_splat_fields(
+                        &mut fields,
+                        &mut open,
+                        arg_fields,
+                        arg_open,
+                    );
+                }
+                (fields, open)
+            }
+            Node::NilNode { .. } => (Vec::new(), false),
+            _ => {
+                let ty = self.infer_node_type(class_name, node, parse_result, scope);
+                let ty = self.resolve_receiver_method_refs(&ty);
+                match Self::keyword_record_variants_from_type(&ty)
+                    .and_then(|_| Self::keyword_fields_from_splat_type(&ty))
+                {
+                    Some(fields) => (fields, false),
+                    None => unknown,
+                }
+            }
+        }
+    }
+
+    fn keyword_splat_known_fields_from_elements<'n>(
+        &mut self,
+        class_name: &str,
+        elements: impl Iterator<Item = Node<'n>>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Vec<RecordField>, bool) {
+        let mut fields = Vec::new();
+        let mut open = false;
+        for elem in elements {
+            let (elem_fields, elem_open) = match &elem {
+                Node::AssocNode { .. } => {
+                    let assoc = elem.as_assoc_node().expect("must be AssocNode");
+                    match Self::record_key_from_node(&assoc.key()) {
+                        Some(RecordKey::Symbol(name)) => {
+                            let value = self.infer_node_type(
+                                class_name,
+                                &assoc.value(),
+                                parse_result,
+                                scope,
+                            );
+                            let field = RecordField {
+                                key: RecordKey::Symbol(name),
+                                value,
+                                optional: false,
+                            };
+                            (vec![field], false)
+                        }
+                        // A string key never matches a keyword parameter.
+                        Some(RecordKey::String(_)) => (Vec::new(), false),
+                        None => (Vec::new(), true),
+                    }
+                }
+                Node::AssocSplatNode { .. } => {
+                    let assoc = elem.as_assoc_splat_node().expect("must be AssocSplatNode");
+                    match assoc.value() {
+                        Some(value) => {
+                            self.keyword_splat_known_fields(class_name, &value, parse_result, scope)
+                        }
+                        None => (Vec::new(), true),
+                    }
+                }
+                _ => (Vec::new(), true),
+            };
+            Self::overlay_keyword_splat_fields(&mut fields, &mut open, elem_fields, elem_open);
+        }
+        (fields, open)
+    }
+
+    fn overlay_keyword_splat_fields(
+        fields: &mut Vec<RecordField>,
+        open: &mut bool,
+        additions: Vec<RecordField>,
+        additions_open: bool,
+    ) {
+        if additions_open {
+            // The unknown keys may override any key known so far.
+            fields.clear();
+            *open = true;
+        }
+        for field in additions {
+            match fields.iter_mut().find(|known| known.key == field.key) {
+                Some(existing) if field.optional => {
+                    existing.value = existing.value.clone().union_with(field.value);
+                }
+                Some(existing) => *existing = field,
+                None => fields.push(field),
+            }
+        }
+    }
+
+    fn is_plain_hash_merge_call(node: &Node<'_>) -> bool {
+        node.as_call_node().is_some_and(|call| {
+            call.name().as_slice() == b"merge"
+                && call.receiver().is_some()
+                && call.block().is_none()
+                && call.arguments().is_none_or(|args| {
+                    args.arguments()
+                        .iter()
+                        .all(|arg| !matches!(arg, Node::SplatNode { .. }))
+                })
+        })
     }
 
     fn call_has_keyword_splat(call_node: &ruby_prism::CallNode<'_>) -> bool {
