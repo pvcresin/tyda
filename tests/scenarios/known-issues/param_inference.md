@@ -268,3 +268,50 @@ class Installer
   def name_for: [F] (F filename) -> ("formatted" | F)
 end
 ```
+
+## An argument from a method that returns a partly unknown hash narrows the parameter
+
+### update
+
+### file: app/dismissible_alert.rb
+
+```ruby
+class DismissibleAlert < Alert
+  def initialize(args = {})
+    super(**args.merge(alert_options: html_options))
+  end
+
+  def html_options
+    options = find_options&.dup || {}
+    options[:class] = "persistent"
+    options
+  end
+end
+```
+
+### file: app/form.rb
+
+```ruby
+class Form
+  def errors
+    Alert.new(title: "x", alert_options: { id: "error", class: "mb" })
+  end
+end
+```
+
+```ruby
+class Alert
+  def initialize(title: nil, alert_options: {})
+    @title = title
+    @alert_options = alert_options
+  end
+end
+```
+
+### result
+
+```rbs
+class Alert
+  def initialize: (?title: String?, ?alert_options: untyped) -> void
+end
+```
