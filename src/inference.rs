@@ -1118,6 +1118,9 @@ struct DeferredMethodReplay {
     source_return_dependency_resolved: bool,
     /// A method this body passes its own block to now returns that block's value.
     block_forward_resolved: bool,
+    /// The replay only reads other files' classes: parameters stay unbound, since the calls
+    /// it types do not depend on them.
+    reads_references_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -20010,6 +20013,7 @@ impl<'a> InferenceEngine<'a> {
             is_singleton,
             def_node.location().start_offset(),
         );
+        let return_is_replay_placeholder = replay_return.is_some();
         let mut return_type = if let Some(first_pass) = replay_return {
             first_pass
         } else if method_name == "initialize" {
@@ -20151,7 +20155,10 @@ impl<'a> InferenceEngine<'a> {
         if let Some(body) = def_node.body() {
             last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
         }
+        // A replayed body's placeholder `untyped` is not its result: a void here would stop
+        // the replay from typing the body.
         if !is_singleton
+            && !return_is_replay_placeholder
             && self.is_void_by_convention_ex(
                 class_name,
                 &method_name,
@@ -67240,6 +67247,7 @@ impl<'a> InferenceEngine<'a> {
                     body.def_offset,
                     DeferredMethodReplay {
                         is_singleton: body.is_singleton,
+                        reads_references_only: true,
                         ..DeferredMethodReplay::default()
                     },
                 );
@@ -67267,6 +67275,7 @@ impl<'a> InferenceEngine<'a> {
                     case_dispatch_needs_replay: false,
                     source_return_dependency_resolved: false,
                     block_forward_resolved: false,
+                    reads_references_only: false,
                 },
             );
         }
@@ -67386,6 +67395,7 @@ impl<'a> InferenceEngine<'a> {
                                 && body.has_case_class_dispatch,
                             source_return_dependency_resolved: block_forward_resolved,
                             block_forward_resolved,
+                            reads_references_only: false,
                         },
                     ))
                 })
@@ -68342,6 +68352,7 @@ impl<'a> InferenceEngine<'a> {
             && !has_concrete
             && !has_keyword_sites
             && !receiver_replay_can_use_defaults
+            && !replay.reads_references_only
             && !replay.case_dispatch_needs_replay
             && !has_hash_splat
             && !has_suppressed_call_sites

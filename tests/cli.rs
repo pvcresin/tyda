@@ -361,6 +361,51 @@ end
 }
 
 #[test]
+fn replayed_worker_perform_keeps_the_type_of_a_call_on_another_files_return() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("service.rb"),
+        r#"class Service
+  def initialize(hook); @hook = hook; end
+  def execute = Response.new
+end
+
+class Response
+  def status = 200
+end
+"#,
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("hook_worker.rb"),
+        r#"class HookWorker
+  def perform(hook)
+    return unless hook
+
+    Service.new(hook).execute.tap do |response|
+      response.status
+    end
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // No caller passes arguments, and the `perform` void convention must not stand in for
+    // the replayed body's result.
+    assert!(
+        stdout.contains("def perform: (untyped hook) -> Response?"),
+        "unexpected perform return: {stdout}"
+    );
+}
+
+#[test]
 fn known_issue_call_with_arguments_on_an_ivar_from_another_files_return_is_untyped() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
