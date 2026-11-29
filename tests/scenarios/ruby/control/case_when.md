@@ -1484,3 +1484,25 @@ class RangeWhen
   def label: -> (:low | :other)
 end
 ```
+
+## case when keeps an earlier return
+
+```ruby
+class EarlyReturnCase
+  def run(x)
+    return "s" if x
+    case x
+    when 1 then 2
+    else raise "no"
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class EarlyReturnCase
+  def run: (untyped x) -> (2 | "s")
+end
+```
