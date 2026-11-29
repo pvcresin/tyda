@@ -335,8 +335,10 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
 - fuel は病的入力の安全弁で、通常のコードでは使い切らない。そのため同じ式を何度も推論しない。文の走査で
   推論した値は、`untyped` やまだ決まらない他の method の戻り値を含まなければそのまま文の値に使い、overload の
   選択も集めた引数型を使い回す。括弧や block の最後の文が入れ子になっても、式ごとの推論回数は深さで増えない。
-  他の method の戻り値を待つ値は、文の走査で class の読み込みや call site の記録が進むので推論し直す。loop /
-  block 内の local 代入も、次の pass の値を読むため推論し直す。
+  他の method の戻り値を待つ値は、文の走査で call site の記録が進むので推論し直す。走査中に stdlib / 外部 RBS
+  の class を読み込んだ場合や、走査が local を変えた場合（collection への追加で要素型が広がるなど）も、走査の
+  途中で推論した部分式がそれを見ていないので推論し直す。overload の選択も、引数を集めた後に class を読み込んだら
+  集め直す。loop / block 内の local 代入も、次の pass の値を読むため推論し直す。
 - block 付き呼び出しの文は、値を求める走査と外側の scope への効果を求める走査で block を 2 回走査し、入れ子の
   block ではこれが段ごとに重なる（`tests/pathological_inputs.rs` の `known_issue_nested_block_calls_grow_exponentially`）。
 - loop の fixpoint は、local の型が前の周回の型を入れ子に含んで育つ場合に入れ子の部分を `untyped` へ widening して収束させる。周回数の上限だけに頼らない。

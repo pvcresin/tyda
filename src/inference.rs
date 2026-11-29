@@ -1219,6 +1219,9 @@ pub struct InferenceEngine<'a> {
     late_ivar_reads: FxHashSet<(String, String)>,
     external_rbs: Option<&'a TypeRegistry>,
     merged_external_classes: FxHashSet<String>,
+    /// How many class declarations were merged in from stdlib or external RBS on demand. An
+    /// inference that saw this change may resolve more when it runs again.
+    class_loads: usize,
     /// Classes whose ancestor walk last changed nothing, valid while the registry's classes
     /// stay at `ancestor_walk_memo_generation`: walking them again would change nothing.
     ancestor_walk_memo: FxHashSet<String>,
@@ -2996,6 +2999,7 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
             ancestry_query_memo: Default::default(),
@@ -3114,6 +3118,7 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
             ancestry_query_memo: Default::default(),
@@ -3364,6 +3369,7 @@ impl<'a> InferenceEngine<'a> {
             .is_some_and(ClassData::has_type_substance)
         {
             self.registry.merge_rbs_class_from(workspace, class_name);
+            self.class_loads += 1;
         }
     }
 
@@ -3612,13 +3618,15 @@ impl<'a> InferenceEngine<'a> {
                 }
                 self.merged_stdlib_classes.insert(stdlib_class.to_string());
                 if loader.merge_class_into(stdlib_class, &mut self.registry) {
+                    self.class_loads += 1;
                     continue;
                 }
                 if let Some((head, _)) = stdlib_class.split_once("::")
                     && loader.is_loadable_namespace_head(head)
                     && self.merged_stdlib_classes.insert(head.to_string())
+                    && loader.merge_class_into(head, &mut self.registry)
                 {
-                    loader.merge_class_into(head, &mut self.registry);
+                    self.class_loads += 1;
                 }
             }
         }
@@ -3663,6 +3671,7 @@ impl<'a> InferenceEngine<'a> {
         }
 
         self.merged_external_classes.insert(class_name.to_string());
+        self.class_loads += 1;
 
         let Some(class_data) = self.registry.class_data_for(class_name) else {
             return;
@@ -24175,6 +24184,8 @@ impl<'a> InferenceEngine<'a> {
                 return ty;
             }
         }
+        let class_loads = self.class_loads;
+        let locals_before = scope.locals.clone();
         let ProcessedStatement {
             deferred_effect,
             value,
@@ -24185,9 +24196,13 @@ impl<'a> InferenceEngine<'a> {
         let in_loop = scope.loop_depth > 0 || scope.jump_entry_locals.is_some();
         let value = if node.as_local_variable_write_node().is_some() {
             value.filter(|_| !in_loop)
+        } else if self.class_loads != class_loads || !scope.locals.same_entries(&locals_before) {
+            // The walk loaded classes or changed locals after parts of the statement were
+            // inferred, so inferring it again can see more.
+            None
         } else {
-            // Walking the statement can load classes and record call sites, so a value that still
-            // waits on another method may resolve when it is inferred again.
+            // The walk records call sites, so a value that still waits on another method may
+            // resolve when it is inferred again.
             value.filter(|ty| !Self::type_waits_on_method_return(ty))
         };
         let ty = match value {
@@ -32668,6 +32683,7 @@ impl<'a> InferenceEngine<'a> {
                             break 'no_recv result;
                         }
 
+                        let class_loads_before_args = self.class_loads;
                         let CollectedCallArgs {
                             positional: arg_types,
                             keywords: kw_types,
@@ -32726,7 +32742,8 @@ impl<'a> InferenceEngine<'a> {
                                 class_name,
                                 parse_result,
                                 scope,
-                                Some((&arg_types, &kw_types)),
+                                (self.class_loads == class_loads_before_args)
+                                    .then_some((&arg_types, &kw_types)),
                             )
                         {
                             break 'no_recv result;
@@ -32983,7 +33000,10 @@ impl<'a> InferenceEngine<'a> {
                                         class_name,
                                         parse_result,
                                         scope,
-                                        Some((&arg_types_for_resolve, &kw_types_for_resolve)),
+                                        (self.class_loads == class_loads_before_args).then_some((
+                                            &arg_types_for_resolve,
+                                            &kw_types_for_resolve,
+                                        )),
                                     )
                                 {
                                     resolved = Some(ty);
@@ -33350,6 +33370,7 @@ impl<'a> InferenceEngine<'a> {
                             );
                             break 'recv wrap(override_ty);
                         }
+                        let class_loads_before_args = self.class_loads;
                         // Arguments collected for a plugin claim are reused by the dispatch below.
                         let mut scoped_call_args = None;
                         if call_node.block().is_none()
@@ -35488,10 +35509,11 @@ impl<'a> InferenceEngine<'a> {
                             class_name,
                             parse_result,
                             scope,
-                            call_args_collected.then_some((
-                                call_arg_types_for_generic.as_slice(),
-                                &call_kw_arg_types_for_generic,
-                            )),
+                            (call_args_collected && self.class_loads == class_loads_before_args)
+                                .then_some((
+                                    call_arg_types_for_generic.as_slice(),
+                                    &call_kw_arg_types_for_generic,
+                                )),
                         ) {
                             break 'recv wrap(overload_result);
                         }
@@ -51501,7 +51523,8 @@ impl<'a> InferenceEngine<'a> {
         (!results.is_empty()).then(|| Type::from_type_vec(results))
     }
 
-    /// `collected_args` are the call's arguments when the caller has already inferred them.
+    /// `collected_args` are the call's arguments when the caller has already inferred them and no
+    /// class was loaded since, so inferring them again would give the same types.
     #[allow(clippy::too_many_arguments)]
     fn resolve_overloaded_call(
         &mut self,

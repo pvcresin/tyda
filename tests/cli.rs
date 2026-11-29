@@ -837,6 +837,66 @@ Sub.new.build("r")
 }
 
 #[test]
+fn coverage_types_a_call_on_a_class_the_statement_loads() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("task.rb"),
+        "class Task\n  def initialize(name)\n    @name = name\n  end\n\n  def name\n    @name.to_s\n  end\nend\n",
+    )
+    .expect("failed to write task");
+    fs::write(
+        dir.path().join("file_task.rb"),
+        "require_relative \"task\"\nclass FileTask < Task\nend\n",
+    )
+    .expect("failed to write file_task");
+    fs::write(
+        dir.path().join("creation_task.rb"),
+        "require_relative \"file_task\"\nclass CreationTask < FileTask\n  def needed?\n    !File.exist?(name)\n  end\nend\n",
+    )
+    .expect("failed to write creation_task");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // Walking `!File.exist?(name)` loads `Task` from the other file only after `name` was
+    // inferred, so the value pass must see the loaded class: `name`, `exist?` and `!` are typed,
+    // `@name.to_s` is not.
+    assert_eq!(report["by_kind"]["method_call"]["typed"], 3, "{report}");
+    assert_eq!(report["by_kind"]["method_call"]["total"], 4, "{report}");
+}
+
+#[test]
+fn coverage_types_a_collection_the_last_block_statement_widens() {
+    let by_kind = coverage_by_kind(concat!(
+        "class Release\n",
+        "  def ids(commits)\n",
+        "    pr_ids = Set.new\n",
+        "    commits.each_slice(15).with_index do |batch, index|\n",
+        "      result = `gh #{batch.join(\",\")}`.strip\n",
+        "      unless result.empty?\n",
+        "        result.split(\"\\n\").each do |pr_number|\n",
+        "          pr_id = pr_number.to_i\n",
+        "          next if index == 0\n",
+        "          pr_ids.add(pr_id)\n",
+        "        end\n",
+        "      end\n",
+        "    end\n",
+        "    pr_ids.to_a\n",
+        "  end\n",
+        "end\n",
+    ));
+    // Walking `pr_ids.add(pr_id)` widens `pr_ids` to `Set[Integer]`, which the value pass of the
+    // same statement reads: `pr_ids` and `add` there are typed.
+    assert_eq!(by_kind["value"]["typed"], 9, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["typed"], 8, "{by_kind}");
+}
+
+#[test]
 fn coverage_flag_rejects_display_and_diagnostic_modes() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("coverage.rb");
