@@ -65,7 +65,7 @@ impl LiteralArg {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct FlowState {
     must_hold: HashSet<Vec<u8>>,
     may_hold: HashSet<Vec<u8>>,
@@ -493,7 +493,9 @@ impl BlockFlowWalker {
         } else {
             self.state.clone()
         };
-        // A second pass lets an alias written late in the body reach its earlier reads.
+        // A second pass lets an alias written late in the body reach its earlier reads. It
+        // would only repeat the first when the first leaves the loop head unchanged.
+        let head = self.state.clone();
         for _ in 0..2 {
             if let Some(statements) = &statements {
                 self.visit_statements_node(statements);
@@ -503,6 +505,9 @@ impl BlockFlowWalker {
             }
             after = after.join(self.state.clone());
             self.state = after.clone();
+            if self.state == head {
+                break;
+            }
         }
         for exit in std::mem::replace(&mut self.loop_exits, outer_exits) {
             after = after.join(exit);
