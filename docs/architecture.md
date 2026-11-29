@@ -332,6 +332,12 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
 
 - 型の深さ、union の要素数、式木の fuel、collection shape の成長に上限を設ける。
 - 上限に達した場合は panic / hang / OOM を避けて `untyped` へ縮退する。
+- 呼び出し元の引数が呼び出し元の parameter を 1 つだけ読む場合（`def update(a: self.a) = self.class.new(a: a)`）は、
+  その parameter だけを解決し、他は `untyped` として返す。他の parameter も解決すると、それぞれが読む reader と
+  call site を通ってこの method の parameter を再び求め、parameter 数に対して指数的に伸びる。default が
+  他の parameter を読む場合は、全 parameter を解決する。
+- ivar の値が union の要素より下でその ivar 自身を読む場合（`@h = h.dup`）、reader は値を展開せず参照のまま残す。
+  展開すると書き込みのたびに値が入れ子になり、有限の型にならない。
 - loop の fixpoint は、local の型が前の周回の型を入れ子に含んで育つ場合に入れ子の部分を `untyped` へ widening して収束させる。周回数の上限だけに頼らない。
 - scope の local は永続 map（`inference/local_map.rs`）で分岐・周回・block の間で共有し、join は変わった local だけを見る。`return` / `next` / `break` の値は join ごとに一度だけ数える。
 - 名前だけから戻り値を補う恒久テーブルは少数箇所に集約し、追加前に RBS / plugin で表現できないか確認する。
