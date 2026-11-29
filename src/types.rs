@@ -167,7 +167,11 @@ pub enum Type {
     PatternKeyRef(Box<Type>, Box<RecordKey>),
     PatternKeyRestRef(Box<Type>, Box<[RecordKey]>),
     ReceiverMethodRef(Box<Type>, Sym),
+    // `receiver&.…` on a receiver not known yet, then the call's result. The result names the
+    // non-nil receiver as `SafeNavigationReceiver` instead of holding a copy of it, so a chain
+    // of safe navigations stays linear in its length.
     DeferredSafeNavigation(Box<Type>, Box<Type>),
+    SafeNavigationReceiver,
     SelfType,
     // At a call site this resolves to the receiver; when rendering a declaration, it resolves to an instance of the owner.
     InstanceType,
@@ -329,6 +333,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
             | Type::BlockReturnRef
@@ -363,6 +368,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
             | Type::IvarRef(..)
@@ -392,6 +398,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
             | Type::BlockReturnRef
@@ -415,6 +422,7 @@ impl Type {
             | Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::SafeNavigationReceiver
             | Type::BlockReturnRef
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
@@ -454,19 +462,184 @@ impl Type {
         }
     }
 
-    pub(crate) fn resolve_deferred_safe_navigation(receiver: Type, result: Type) -> Type {
+    /// `receiver&.…` on a receiver that is not known yet, from the result inferred for it.
+    pub(crate) fn deferred_safe_navigation(receiver: Type, result: Type) -> Type {
+        let result = result
+            .rewrite(&|part| (part == &receiver).then_some(Type::SafeNavigationReceiver))
+            .unwrap_or(result);
+        Type::DeferredSafeNavigation(Box::new(receiver), Box::new(result))
+    }
+
+    /// `receiver&.…` with `resolve` applied: kept while the receiver stays unknown, else `nil`
+    /// for a nil receiver and otherwise the result on the non-nil receiver.
+    pub(crate) fn resolve_safe_navigation(
+        receiver: &Type,
+        result: &Type,
+        mut resolve: impl FnMut(&Type) -> Type,
+    ) -> Type {
+        let receiver = resolve(receiver);
         if Self::contains_deferred_receiver_ref(&receiver) {
-            Self::DeferredSafeNavigation(Box::new(receiver), Box::new(result))
-        } else if receiver == Self::Nil {
-            Self::Nil
-        } else if Self::receiver_type_may_be_unknown(&receiver) || Self::contains_nil(&receiver) {
-            if result == Self::Untyped {
-                Self::Untyped
+            let result = result.resolve_receiver_free_parts(&mut resolve);
+            return Type::DeferredSafeNavigation(Box::new(receiver), Box::new(result));
+        }
+        if receiver == Type::Nil {
+            return Type::Nil;
+        }
+        let non_nil = Self::project_non_nil(&receiver);
+        let result = resolve(&result.with_safe_navigation_receiver(&non_nil));
+        if Self::receiver_type_may_be_unknown(&receiver) || Self::contains_nil(&receiver) {
+            if result == Type::Untyped {
+                Type::Untyped
             } else {
-                Self::from_type_vec_preserve_untyped(vec![result, Self::Nil])
+                Type::from_type_vec_preserve_untyped(vec![result, Type::Nil])
             }
         } else {
             result
+        }
+    }
+
+    /// The result of a deferred safe navigation with `receiver` written back in.
+    pub(crate) fn with_safe_navigation_receiver(&self, receiver: &Type) -> Type {
+        self.rewrite(&|part| matches!(part, Type::SafeNavigationReceiver).then(|| receiver.clone()))
+            .unwrap_or_else(|| self.clone())
+    }
+
+    /// The methods this result of a deferred safe navigation calls on the receiver itself.
+    pub(crate) fn for_each_safe_navigation_call(&self, f: &mut dyn FnMut(Sym)) {
+        match self {
+            Type::ReceiverMethodRef(receiver, method)
+                if matches!(**receiver, Type::SafeNavigationReceiver) =>
+            {
+                f(*method);
+            }
+            Type::DeferredSafeNavigation(receiver, _) => receiver.for_each_safe_navigation_call(f),
+            _ => self.for_each_part(&mut |part| part.for_each_safe_navigation_call(f)),
+        }
+    }
+
+    /// Whether this result of a deferred safe navigation names the receiver.
+    fn names_safe_navigation_receiver(&self) -> bool {
+        match self {
+            Type::SafeNavigationReceiver => true,
+            // The result of a nested safe navigation names that navigation's own receiver.
+            Type::DeferredSafeNavigation(receiver, _) => receiver.names_safe_navigation_receiver(),
+            _ => {
+                let mut found = false;
+                self.for_each_part(&mut |part| {
+                    found = found || part.names_safe_navigation_receiver();
+                });
+                found
+            }
+        }
+    }
+
+    /// `resolve` applied to the parts that do not name the receiver of the safe navigation;
+    /// a part that names it can only be resolved once the receiver is known.
+    fn resolve_receiver_free_parts(&self, resolve: &mut dyn FnMut(&Type) -> Type) -> Type {
+        if !self.names_safe_navigation_receiver() {
+            return resolve(self);
+        }
+        match self {
+            Type::DeferredSafeNavigation(receiver, result) => Type::DeferredSafeNavigation(
+                Box::new(receiver.resolve_receiver_free_parts(resolve)),
+                Box::new(result.resolve_receiver_free_parts(resolve)),
+            ),
+            _ => self.map_parts(&mut |part| part.resolve_receiver_free_parts(resolve)),
+        }
+    }
+
+    /// The type with each part `replace` answers swapped for the answer, or `None` when it
+    /// answers nowhere. Only the way to an answer is rebuilt, so other unions keep their shape.
+    fn rewrite(&self, replace: &dyn Fn(&Type) -> Option<Type>) -> Option<Type> {
+        if let Some(replaced) = replace(self) {
+            return Some(replaced);
+        }
+        match self {
+            // The result of a nested safe navigation names that navigation's own receiver.
+            Type::DeferredSafeNavigation(receiver, result) => receiver
+                .rewrite(replace)
+                .map(|receiver| Type::DeferredSafeNavigation(Box::new(receiver), result.clone())),
+            _ => {
+                let mut parts = Vec::new();
+                self.for_each_part(&mut |part| parts.push(part.rewrite(replace)));
+                if parts.iter().all(Option::is_none) {
+                    return None;
+                }
+                // `map_parts` visits the parts in the order of `for_each_part`.
+                let mut parts = parts.into_iter();
+                Some(
+                    self.map_parts(&mut |part| {
+                        parts.next().flatten().unwrap_or_else(|| part.clone())
+                    }),
+                )
+            }
+        }
+    }
+
+    fn for_each_part<'a>(&'a self, f: &mut dyn FnMut(&'a Type)) {
+        match self {
+            Type::Array(Some(inner))
+            | Type::PatternIndexRef(inner, _)
+            | Type::PatternRestRef(inner)
+            | Type::PatternTrailingRef(inner, _)
+            | Type::PatternKeyRef(inner, _)
+            | Type::PatternKeyRestRef(inner, _)
+            | Type::ReceiverMethodRef(inner, _)
+            | Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner)
+            | Type::SplatRef(inner) => f(inner),
+            Type::Hash(key, value) => {
+                for inner in [key, value].into_iter().flatten() {
+                    f(inner);
+                }
+            }
+            Type::Record(fields) => fields.iter().for_each(|field| f(&field.value)),
+            Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
+                parts.iter().for_each(f);
+            }
+            Type::Generic { args, .. } => args.iter().for_each(f),
+            Type::Proc(proc_type) => {
+                proc_type.params.iter().for_each(&mut *f);
+                f(&proc_type.return_type);
+            }
+            Type::DeferredSafeNavigation(receiver, result) => {
+                f(receiver);
+                f(result);
+            }
+            _ => {}
+        }
+    }
+
+    /// The type rebuilt with `f` applied to each direct part.
+    fn map_parts(&self, f: &mut dyn FnMut(&Type) -> Type) -> Type {
+        let mut boxed = |inner: &Type| Box::new(f(inner));
+        match self {
+            Type::Array(Some(inner)) => Type::Array(Some(boxed(inner))),
+            Type::PatternIndexRef(inner, index) => Type::PatternIndexRef(boxed(inner), *index),
+            Type::PatternRestRef(inner) => Type::PatternRestRef(boxed(inner)),
+            Type::PatternTrailingRef(inner, index) => {
+                Type::PatternTrailingRef(boxed(inner), *index)
+            }
+            Type::PatternKeyRef(inner, key) => Type::PatternKeyRef(boxed(inner), key.clone()),
+            Type::PatternKeyRestRef(inner, keys) => {
+                Type::PatternKeyRestRef(boxed(inner), keys.clone())
+            }
+            Type::ReceiverMethodRef(inner, method) => {
+                Type::ReceiverMethodRef(boxed(inner), *method)
+            }
+            Type::TruthyProjection(inner) => Type::TruthyProjection(boxed(inner)),
+            Type::FalsyProjection(inner) => Type::FalsyProjection(boxed(inner)),
+            Type::NonNilProjection(inner) => Type::NonNilProjection(boxed(inner)),
+            Type::SplatRef(inner) => Type::SplatRef(boxed(inner)),
+            Type::Union(parts) => {
+                Type::from_type_vec_preserve_untyped(parts.iter().map(f).collect())
+            }
+            Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(f))),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Type::DeferredSafeNavigation(boxed(receiver), boxed(result))
+            }
+            _ => self.map_children(f),
         }
     }
 }
@@ -492,6 +665,7 @@ impl PartialEq for Type {
             | (Type::Top, Type::Top)
             | (Type::Bot, Type::Bot)
             | (Type::BlockReturnRef, Type::BlockReturnRef)
+            | (Type::SafeNavigationReceiver, Type::SafeNavigationReceiver)
             | (Type::SelfType, Type::SelfType)
             | (Type::InstanceType, Type::InstanceType) => true,
             (Type::LiteralInteger(a), Type::LiteralInteger(b)) => a == b,
@@ -659,6 +833,7 @@ impl Type {
             Type::PatternKeyRestRef(_, _) => 29,
             Type::ReceiverMethodRef(_, _) => 30,
             Type::DeferredSafeNavigation(_, _) => 42,
+            Type::SafeNavigationReceiver => 45,
             Type::TruthyProjection(_) => 40,
             Type::FalsyProjection(_) => 41,
             Type::NonNilProjection(_) => 43,
@@ -1561,6 +1736,7 @@ impl Type {
                 | Type::PatternKeyRestRef(_, _)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
+                | Type::SafeNavigationReceiver
                 | Type::TruthyProjection(_)
                 | Type::FalsyProjection(_)
                 | Type::NonNilProjection(_)
@@ -1681,7 +1857,9 @@ impl fmt::Display for Type {
             Type::PatternKeyRef(_, _) => write!(f, "untyped"),
             Type::PatternKeyRestRef(_, _) => write!(f, "untyped"),
             Type::ReceiverMethodRef(_, _) => write!(f, "untyped"),
-            Type::DeferredSafeNavigation(_, _) => write!(f, "untyped"),
+            Type::DeferredSafeNavigation(_, _) | Type::SafeNavigationReceiver => {
+                write!(f, "untyped")
+            }
             Type::SplatRef(inner) => write!(f, "{}", Type::splat_fallback(inner)),
             Type::TruthyProjection(_) | Type::FalsyProjection(_) | Type::NonNilProjection(_) => {
                 write!(f, "untyped")
@@ -2072,7 +2250,7 @@ pub struct MethodAliasSig {
 
 #[cfg(test)]
 mod tests {
-    use super::{MethodOrigin, RecordKey, Type};
+    use super::{MethodOrigin, RecordKey, Sym, Type};
 
     /// Each origin keeps the meaning of the flag set it replaced:
     /// (rbs inline, sorbet sig, rbs file source, synthetic DSL source).
@@ -2210,6 +2388,97 @@ mod tests {
     fn from_type_vec_deduplicates_before_cardinality_cap() {
         let ty = Type::from_type_vec(vec![Type::String; Type::UNION_DEDUP_FLUSH_LIMIT + 1]);
         assert_eq!(ty, Type::String);
+    }
+
+    fn call(receiver: Type, method: &str) -> Type {
+        Type::ReceiverMethodRef(Box::new(receiver), Sym::new(method))
+    }
+
+    fn safe_navigation_chain(links: usize) -> Type {
+        (0..links).fold(Type::ParamRef(0), |receiver, _| {
+            let result = call(receiver.clone(), "name");
+            Type::deferred_safe_navigation(receiver, result)
+        })
+    }
+
+    fn resolve_param(ty: &Type, param: &Type) -> Type {
+        match ty {
+            Type::ParamRef(0) => param.clone(),
+            Type::ReceiverMethodRef(receiver, method) => {
+                call(resolve_param(receiver, param), method.as_str())
+            }
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Type::resolve_safe_navigation(receiver, result, |part| resolve_param(part, param))
+            }
+            other => other.clone(),
+        }
+    }
+
+    #[test]
+    fn deferred_safe_navigation_holds_its_receiver_once() {
+        assert_eq!(
+            safe_navigation_chain(1),
+            Type::DeferredSafeNavigation(
+                Box::new(Type::ParamRef(0)),
+                Box::new(call(Type::SafeNavigationReceiver, "name")),
+            )
+        );
+        assert_eq!(
+            safe_navigation_chain(64).deep_extra_bytes(),
+            safe_navigation_chain(8).deep_extra_bytes() * 8
+        );
+    }
+
+    #[test]
+    fn safe_navigation_resolves_on_the_non_nil_receiver() {
+        let item = Type::Class(Sym::new("Item"));
+        let nilable = Type::from_type_vec(vec![item.clone(), Type::Nil]);
+        let navigation = safe_navigation_chain(1);
+        assert_eq!(
+            resolve_param(&navigation, &item),
+            call(item.clone(), "name")
+        );
+        assert_eq!(
+            resolve_param(&navigation, &nilable),
+            Type::from_type_vec(vec![call(item, "name"), Type::Nil])
+        );
+        assert_eq!(resolve_param(&navigation, &Type::Nil), Type::Nil);
+    }
+
+    #[test]
+    fn safe_navigation_on_an_unknown_receiver_resolves_its_other_parts() {
+        let receiver = Type::IvarRef(Sym::new("@item"));
+        let result = Type::Tuple(vec![call(receiver.clone(), "name"), Type::ParamRef(0)]);
+        let navigation = Type::deferred_safe_navigation(receiver.clone(), result);
+        assert_eq!(
+            resolve_param(&navigation, &Type::Integer),
+            Type::DeferredSafeNavigation(
+                Box::new(receiver),
+                Box::new(Type::Tuple(vec![
+                    call(Type::SafeNavigationReceiver, "name"),
+                    Type::Integer
+                ])),
+            )
+        );
+    }
+
+    #[test]
+    fn nested_safe_navigation_result_names_its_own_receiver() {
+        let outer = safe_navigation_chain(2);
+        let Type::DeferredSafeNavigation(inner, result) = &outer else {
+            panic!("{outer:?}");
+        };
+        assert_eq!(**inner, safe_navigation_chain(1));
+        assert_eq!(
+            result.with_safe_navigation_receiver(&Type::String),
+            call(Type::String, "name")
+        );
+        // Writing the outer receiver back leaves the inner navigation's result alone.
+        let wrapped = Type::Tuple(vec![Type::SafeNavigationReceiver, (**inner).clone()]);
+        assert_eq!(
+            wrapped.with_safe_navigation_receiver(&Type::String),
+            Type::Tuple(vec![Type::String, (**inner).clone()])
+        );
     }
 
     #[test]

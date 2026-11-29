@@ -483,7 +483,8 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
         | Type::TruthyProjection(_)
         | Type::FalsyProjection(_)
         | Type::NonNilProjection(_)
-        | Type::DeferredSafeNavigation(..) => CoverageLevel::Untyped,
+        | Type::DeferredSafeNavigation(..)
+        | Type::SafeNavigationReceiver => CoverageLevel::Untyped,
         Type::ParamRef(_) | Type::KeywordParamRef(_) => {
             if method_context.is_some() {
                 CoverageLevel::Untyped

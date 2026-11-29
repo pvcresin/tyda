@@ -8763,6 +8763,9 @@ impl TypeRegistry {
             }
             Type::DeferredSafeNavigation(receiver, result) => {
                 self.collect_deferred_receiver_classes(receiver, classes);
+                result.for_each_safe_navigation_call(&mut |method| {
+                    self.collect_receiver_owner_classes(receiver, method.as_str(), classes);
+                });
                 self.collect_deferred_receiver_classes(result, classes);
             }
             Type::TruthyProjection(inner)
@@ -9181,13 +9184,10 @@ impl TypeRegistry {
                     Self::map_nominal_names(return_type, rename)
                 })))
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
-                let receiver = Self::map_nominal_names(receiver, rename);
-                Type::resolve_deferred_safe_navigation(
-                    receiver,
-                    Self::map_nominal_names(result, rename),
-                )
-            }
+            Type::DeferredSafeNavigation(receiver, result) => Type::DeferredSafeNavigation(
+                Box::new(Self::map_nominal_names(receiver, rename)),
+                Box::new(Self::map_nominal_names(result, rename)),
+            ),
             _ => ty.clone(),
         }
     }
@@ -9355,9 +9355,9 @@ impl TypeRegistry {
                 Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_subclass_refs_in_type(receiver_type);
-                let resolved_result = self.resolve_subclass_refs_in_type(result_type);
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_subclass_refs_in_type(part)
+                })
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
@@ -10285,26 +10285,13 @@ impl TypeRegistry {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_global_refs(
-                    context_class,
-                    receiver_type,
-                    visiting,
-                    memo,
-                    depth + 1,
-                    budget,
-                );
-                let resolved_result = self.resolve_global_refs(
-                    context_class,
-                    result_type,
-                    visiting,
-                    memo,
-                    depth + 1,
-                    budget,
-                );
+                let resolved = Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_global_refs(context_class, part, visiting, memo, depth + 1, budget)
+                });
                 if budget.is_exhausted() {
                     return Type::Untyped;
                 }
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                resolved
             }
             // a no-progress container is returned as-is without re-normalizing (avoids sort/dedup CPU cost dominating every round for blocked slots).
             Type::Union(parts) => {
@@ -10659,10 +10646,9 @@ impl TypeRegistry {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver =
-                    self.resolve_param_refs_from_resolved(receiver_type, params);
-                let resolved_result = self.resolve_param_refs_from_resolved(result_type, params);
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_param_refs_from_resolved(part, params)
+                })
             }
             Type::PatternIndexRef(subject, index) => {
                 let resolved_subject = self.resolve_param_refs_from_resolved(subject, params);
@@ -11155,23 +11141,16 @@ impl TypeRegistry {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_deferred_refs_depth(
-                    class_name,
-                    singleton_context,
-                    receiver_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                );
-                let resolved_result = self.resolve_deferred_refs_depth(
-                    class_name,
-                    singleton_context,
-                    result_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_deferred_refs_depth(
+                        class_name,
+                        singleton_context,
+                        part,
+                        depth + 1,
+                        memo,
+                        visiting,
+                    )
+                })
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
@@ -12260,17 +12239,9 @@ impl TypeRegistry {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_call_site_type_from_caller_context(
-                    call_site,
-                    receiver_type,
-                    visiting,
-                );
-                let resolved_result = self.resolve_call_site_type_from_caller_context(
-                    call_site,
-                    result_type,
-                    visiting,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_call_site_type_from_caller_context(call_site, part, visiting)
+                })
             }
             Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(|return_type| {
                 self.resolve_call_site_type_from_caller_context(call_site, return_type, visiting)
@@ -14997,9 +14968,7 @@ impl TypeRegistry {
                 Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
             }
             Type::DeferredSafeNavigation(receiver, result) => {
-                let resolved_receiver = recur(receiver);
-                let resolved_result = recur(result);
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver, result, recur)
             }
             Type::Proc(proc_type) => Type::Proc(Box::new(
                 proc_type.map_types(|return_type| recur(return_type)),

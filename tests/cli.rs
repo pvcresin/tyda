@@ -6225,7 +6225,7 @@ fn finishes_within(dir: &std::path::Path, limit: std::time::Duration) -> bool {
 }
 
 #[test]
-fn known_issue_mutual_recursion_through_safe_navigation_does_not_finish() {
+fn mutual_recursion_through_safe_navigation_finishes() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(dir.path().join("Gemfile"), "").expect("failed to write Gemfile");
     fs::write(
@@ -6244,14 +6244,11 @@ fn known_issue_mutual_recursion_through_safe_navigation_does_not_finish() {
         ),
     )
     .expect("failed to write source");
-    let finished = finishes_within(dir.path(), std::time::Duration::from_secs(5));
-    // Known issue: resolving the receiver classes of `s(t)&.x` follows each method return
-    // reference into the callee again without a memo, so this 10-line file does not finish
-    // (seen in steep `lib/steep/interface/builder.rb`). It should take milliseconds.
-    assert!(
-        !finished,
-        "known issue fixed; drop this check and assert the analysis finishes"
-    );
+    // The shape of steep `lib/steep/interface/builder.rb`.
+    assert!(finishes_within(
+        dir.path(),
+        std::time::Duration::from_secs(5)
+    ));
 }
 
 #[test]
