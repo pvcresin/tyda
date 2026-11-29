@@ -6341,6 +6341,21 @@ impl TypeRegistry {
         }
     }
 
+    pub fn pending_singleton_ivar_appends_for(&self, class_name: &str, ivar: &str) -> Vec<Type> {
+        let Some(cold) = self
+            .class_data
+            .get(class_name)
+            .and_then(|data| data.cold_opt())
+        else {
+            return Vec::new();
+        };
+        cold.pending_singleton_ivar_appends
+            .iter()
+            .filter(|append| append.ivar.as_str() == ivar)
+            .map(|append| append.appended.clone())
+            .collect()
+    }
+
     /// Applies the in-place changes files left on ivars they did not know. An ivar that holds
     /// no array once every file is merged (a String with `<<`) is left as it is.
     pub fn apply_pending_ivar_appends(&mut self) {

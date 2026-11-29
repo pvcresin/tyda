@@ -307,3 +307,38 @@ module Hooks
   def self.text: -> ""
 end
 ```
+
+## Singleton method append above the class body array ivar
+
+### update
+
+```ruby
+module Hooks
+  def self.add(&hook) = @hooks << hook
+
+  @hooks = []
+
+  class << self
+    attr_reader :hooks
+  end
+end
+
+class Runner
+  def run = Hooks.hooks.each { |hook| hook.call }
+  def count = Hooks.hooks.size
+end
+```
+
+### result
+
+```rbs
+module Hooks
+  def self.add: () ?{ (?) -> untyped } -> Array[Proc]
+  def self.hooks: -> Array[Proc]
+end
+
+class Runner
+  def run: -> Array[Proc]
+  def count: -> Integer
+end
+```

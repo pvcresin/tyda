@@ -209,7 +209,8 @@ workspace context を分ける。
    `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
    このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
    その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
-   tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。`--diagnostics` は message 生成が target の本文を再度
+   tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。同じファイルで後から
+   その ivar に書き込んだ場合（`@hooks = []` が特異メソッドより下にある）は、その時点で同じ規則を当てる。`--diagnostics` は message 生成が target の本文を再度
    使うため、targets のソースだけ保持する。
 5. diagnostics は targets にだけ出力する。
 6. RBS / coverage 出力の `Batch` resolution は、call site をそろえた後・戻り値を解決する前に

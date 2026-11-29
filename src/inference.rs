@@ -13556,14 +13556,34 @@ impl<'a> InferenceEngine<'a> {
         if !bucket.contains(&ty) {
             bucket.push(ty);
         }
+        // A singleton method above this write already changed the ivar in place, so later
+        // reads in this file see the array it may hold after that change.
+        let appended = self
+            .registry
+            .pending_singleton_ivar_appends_for(class_name, ivar_name);
+        if appended.is_empty() {
+            return;
+        }
+        let mut current = Type::from_type_vec_preserve_untyped(bucket.clone());
+        if !current.union_has_array_or_tuple() {
+            return;
+        }
+        for appended in &appended {
+            current = Type::array_after_changes_any_times(&current, appended);
+        }
+        *bucket = vec![current.clone()];
+        if Self::should_export_class_body_singleton_ivar(&current) {
+            self.registry
+                .replace_singleton_ivar_type(class_name, ivar_name, current);
+        }
     }
 
     fn record_class_body_singleton_ivar(&mut self, class_name: &str, ivar_name: &str, ty: Type) {
-        self.record_singleton_ivar(class_name, ivar_name, ty.clone());
         if Self::should_export_class_body_singleton_ivar(&ty) {
             self.registry
-                .add_singleton_ivar_type(class_name, ivar_name, ty);
+                .add_singleton_ivar_type(class_name, ivar_name, ty.clone());
         }
+        self.record_singleton_ivar(class_name, ivar_name, ty);
     }
 
     fn should_export_class_body_singleton_ivar(ty: &Type) -> bool {
