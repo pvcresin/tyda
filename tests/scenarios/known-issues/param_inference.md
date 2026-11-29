@@ -101,6 +101,121 @@ class UsersFinder
 end
 ```
 
+## A caller with an unknown argument gets other callers' arguments back within one file
+
+### update
+
+```ruby
+module Naming
+  def file_name(name)
+    name
+  end
+end
+
+class Pages
+  include Naming
+
+  def show
+    deliver(filename: file_name("page.pdf"))
+  end
+
+  def deliver(options = {})
+    nil
+  end
+end
+
+class Uploads
+  include Naming
+
+  def show
+    @upload = find_upload
+    deliver(filename: file_name(@upload.filename))
+  end
+
+  def deliver(options = {})
+    nil
+  end
+end
+```
+
+### result
+
+```rbs
+module Naming
+  def file_name: [N] (N name) -> N
+end
+
+class Pages
+  include Naming
+
+  def show: -> nil
+  def deliver: (?(Hash[untyped, untyped] | { filename: String }) options) -> nil
+end
+
+class Uploads
+  include Naming
+
+  def show: -> nil
+  def deliver: (?(Hash[untyped, untyped] | { filename: untyped }) options) -> nil
+end
+```
+
+## A caller with an unknown argument gets other files' arguments back in the display path
+
+### update
+
+### file: app/naming.rb
+
+```ruby
+module Naming
+  def file_name(name)
+    name
+  end
+end
+```
+
+### file: app/pages.rb
+
+```ruby
+class Pages
+  include Naming
+
+  def show
+    deliver(filename: file_name("page.pdf"))
+  end
+
+  def deliver(options = {})
+    nil
+  end
+end
+```
+
+```ruby
+class Uploads
+  include Naming
+
+  def show
+    @upload = find_upload
+    deliver(filename: file_name(@upload.filename))
+  end
+
+  def deliver(options = {})
+    nil
+  end
+end
+```
+
+### result
+
+```rbs
+class Uploads
+  include Naming
+
+  def show: -> nil
+  def deliver: (?(Hash[untyped, untyped] | { filename: untyped }) options) -> nil
+end
+```
+
 ## A call on the right of `&&` whose left is always nil adds nothing to the parameter
 
 ### update

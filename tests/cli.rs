@@ -92,6 +92,49 @@ fn batch_resolution_keeps_untyped_right_side_of_short_circuit() {
 }
 
 #[test]
+fn returned_argument_stays_untyped_for_a_caller_passing_an_unknown_value() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("naming.rb"),
+        "module Naming\n  def file_name(name)\n    name\n  end\nend\n",
+    )
+    .unwrap();
+    let caller = |class_name: &str, argument: &str| {
+        format!(
+            "class {class_name}\n  include Naming\n\n  def show\n    @upload = find_upload\n    \
+             deliver(filename: file_name({argument}))\n  end\n\n  \
+             def deliver(options = {{}})\n    nil\n  end\nend\n"
+        )
+    };
+    fs::write(dir.path().join("pages.rb"), caller("Pages", "\"page.pdf\"")).unwrap();
+    fs::write(
+        dir.path().join("uploads.rb"),
+        caller("Uploads", "@upload.filename"),
+    )
+    .unwrap();
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let deliver = |class_name: &str| {
+        stdout
+            .split(&format!("class {class_name}\n"))
+            .nth(1)
+            .and_then(|body| body.lines().find(|line| line.contains("def deliver")))
+            .unwrap_or_else(|| panic!("no {class_name}#deliver in: {stdout}"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        deliver("Pages"),
+        "def deliver: (?(Hash[untyped, untyped] | { filename: String }) options) -> nil"
+    );
+    assert_eq!(
+        deliver("Uploads"),
+        "def deliver: (?(Hash[untyped, untyped] | { filename: untyped }) options) -> nil"
+    );
+}
+
+#[test]
 fn analyze_single_file() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("a.rb");

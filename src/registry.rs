@@ -80,6 +80,12 @@ impl Drop for AttrReaderVisitGuard {
 }
 
 thread_local! {
+    // A caller argument read while checking a return can reach the same check again (`x = f(x)`).
+    static RETURNED_ARGUMENT_CHECKS: std::cell::RefCell<FxHashSet<(Sym, Sym)>> =
+        std::cell::RefCell::new(FxHashSet::default());
+}
+
+thread_local! {
     // ivar type inference from `initialize` also recurses mutually via a separate path, so cut it off via `visiting`.
     static ATTR_INIT_VISITING: std::cell::RefCell<HashSet<(String, String)>> =
         std::cell::RefCell::new(HashSet::new());
@@ -136,7 +142,12 @@ thread_local! {
     // deferred hop memo: shares recomputation for the same (class, singleton, type) (avoids branching explosion when evaluating hubs).
     static DEFERRED_HOP_MEMO: std::cell::RefCell<Option<DeferredHopMemo>> =
         const { std::cell::RefCell::new(None) };
+    // Lives with the hop memo: the parameters a caller class passes only unknown arguments for.
+    static RETURNED_ARGUMENT_MEMO: std::cell::RefCell<Option<ReturnedArgumentMemo>> =
+        const { std::cell::RefCell::new(None) };
 }
+
+type ReturnedArgumentMemo = FxHashMap<(Sym, Sym, Sym, bool), Vec<String>>;
 
 type DeferredHopMemo = FxHashMap<Arc<DeferredKey>, Type>;
 type DeferredMemo = FxHashMap<Arc<DeferredKey>, Type>;
@@ -214,6 +225,9 @@ impl ParamTableScope {
         DEFERRED_HOP_MEMO.with(|cell| {
             *cell.borrow_mut() = Some(FxHashMap::default());
         });
+        RETURNED_ARGUMENT_MEMO.with(|cell| {
+            *cell.borrow_mut() = Some(FxHashMap::default());
+        });
         Self
     }
 
@@ -234,6 +248,9 @@ impl Drop for ParamTableScope {
             *cell.borrow_mut() = None;
         });
         DEFERRED_HOP_MEMO.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        RETURNED_ARGUMENT_MEMO.with(|cell| {
             *cell.borrow_mut() = None;
         });
     }
@@ -270,6 +287,11 @@ impl DeferredHopMemoScope {
                 false
             }
         });
+        if installed {
+            RETURNED_ARGUMENT_MEMO.with(|cell| {
+                *cell.borrow_mut() = Some(FxHashMap::default());
+            });
+        }
         Self { installed }
     }
 }
@@ -278,6 +300,9 @@ impl Drop for DeferredHopMemoScope {
     fn drop(&mut self) {
         if self.installed {
             DEFERRED_HOP_MEMO.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+            RETURNED_ARGUMENT_MEMO.with(|cell| {
                 *cell.borrow_mut() = None;
             });
         }
@@ -2979,6 +3004,9 @@ pub struct TypeRegistry {
     generated_artifacts_present: bool,
     /// skip the dirty-synthesis path entirely for registries with no dirty patterns (avoids per-miss matching cost for non-Rails).
     has_dirty_patterns: bool,
+    /// Returns that read their own parameters, kept before the callers' merged argument types
+    /// replace those parameters, so a caller whose argument is unknown can read them again.
+    param_dependent_returns: FxHashMap<(Sym, Sym, bool), Type>,
     /// resolved-param cache: valid because the registry is immutable during resolution. Call `invalidate_resolve_cache` after mutation.
     resolve_params_cache: ParamCache,
     /// frozen param cache: write-locked to make parallel render deterministic. Inserting under the degraded guard would leak scheduling-dependent signatures.
@@ -3103,6 +3131,7 @@ impl Clone for TypeRegistry {
             source_declarations: self.source_declarations.clone(),
             generated_artifacts_present: self.generated_artifacts_present,
             has_dirty_patterns: self.has_dirty_patterns,
+            param_dependent_returns: self.param_dependent_returns.clone(),
             resolve_params_cache: ParamCache::default(),
             resolve_params_cache_frozen: std::sync::atomic::AtomicBool::new(false),
             owner_lookup_cache: OwnerLookupCache::default(),
@@ -4169,6 +4198,7 @@ impl TypeRegistry {
         file_path: Option<&str>,
     ) {
         self.invalidate_owner_walks();
+        self.forget_param_dependent_return(class_name, method.name, method.is_singleton);
         method.shrink_to_fit_after_collect();
         if Self::method_needs_mixin_hook_call_site(&method) {
             self.has_mixin_hook_methods = true;
@@ -4684,6 +4714,7 @@ impl TypeRegistry {
         method_name: &str,
         is_singleton: bool,
     ) {
+        self.forget_param_dependent_return(class_name, Sym::new(method_name), is_singleton);
         let mut removed = false;
         if let Some(data) = self.class_data.get_mut(class_name)
             && let Some(idx) = data.methods.iter().position(|method| {
@@ -4752,6 +4783,24 @@ impl TypeRegistry {
         if removed {
             self.refresh_mixin_hook_method_flag();
             self.mixin_hook_mixins_applied = false;
+            let mut returns = std::mem::take(&mut self.param_dependent_returns);
+            returns.retain(|(class_name, method_name, is_singleton), _| {
+                self.has_method_variant(class_name.as_str(), method_name, *is_singleton)
+            });
+            self.param_dependent_returns = returns;
+        }
+    }
+
+    /// The unmerged return belongs to one definition, so it goes when that definition changes.
+    fn forget_param_dependent_return(
+        &mut self,
+        class_name: &str,
+        method_name: Sym,
+        singleton: bool,
+    ) {
+        if !self.param_dependent_returns.is_empty() {
+            self.param_dependent_returns
+                .remove(&(Sym::new(class_name), method_name, singleton));
         }
     }
 
@@ -8427,6 +8476,13 @@ impl TypeRegistry {
                 })
                 .collect();
             for (method_name, is_singleton, resolved) in updates {
+                if let Some(method) = self.lookup_method_def(class_name, &method_name, is_singleton)
+                {
+                    let raw = method.raw_return_type.clone();
+                    self.param_dependent_returns
+                        .entry((*class_name, method_name, is_singleton))
+                        .or_insert(raw);
+                }
                 self.update_method_return_type_variant(
                     class_name,
                     &method_name,
@@ -11092,6 +11148,125 @@ impl TypeRegistry {
         resolved
     }
 
+    /// For a return merged over its callers' arguments: the unmerged return and the parameters
+    /// it reads that every self call from `caller_class` passes an unknown argument for. Those
+    /// calls add nothing to the merged type, so it does not describe what they get back.
+    fn returned_unknown_arguments<'a>(
+        &'a self,
+        caller_class: Sym,
+        owner: &str,
+        method: &'a MethodDef,
+    ) -> Option<(&'a Type, Vec<String>)> {
+        // A return the call-site pass already merged keeps its own reads here.
+        let raw = self
+            .param_dependent_returns
+            .get(&(Sym::new(owner), method.name, method.is_singleton))
+            .unwrap_or(&method.raw_return_type);
+        if !Self::type_contains_param_ref(raw) {
+            return None;
+        }
+        let data = self.class_data.get(caller_class.as_str())?;
+        let mut position = 0;
+        // (positional index or keyword, name, seen an unknown argument, seen a known one)
+        let mut returned: Vec<(Option<usize>, &str, bool, bool)> = method
+            .param_infos
+            .iter()
+            .filter_map(|param| {
+                let positional = matches!(
+                    param.kind,
+                    ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+                );
+                let index = positional.then(|| {
+                    position += 1;
+                    position - 1
+                });
+                let read = Self::type_contains_matching(raw, &|leaf| match leaf {
+                    Type::ParamRef(leaf_index) => Some(*leaf_index) == index,
+                    Type::KeywordParamRef(name) => {
+                        index.is_none() && name.as_str() == param.name.as_str()
+                    }
+                    _ => false,
+                });
+                read.then_some((index, param.name.as_str(), false, false))
+            })
+            .collect();
+        if returned.is_empty() {
+            return None;
+        }
+        let memo_key = (
+            caller_class,
+            Sym::new(owner),
+            method.name,
+            method.is_singleton,
+        );
+        let memoized = RETURNED_ARGUMENT_MEMO.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|memo| memo.get(&memo_key).cloned())
+        });
+        if let Some(unknown) = memoized {
+            return (!unknown.is_empty()).then_some((raw, unknown));
+        }
+        let key = (caller_class, method.name);
+        if !RETURNED_ARGUMENT_CHECKS.with(|cell| cell.borrow_mut().insert(key)) {
+            return None;
+        }
+        let is_unknown = |site: &CallSite, ty: &Type| {
+            // A self call without a recorded caller runs in the class it is called on.
+            let singleton = site
+                .caller_context
+                .as_deref()
+                .map_or(site.method_is_singleton, |ctx| ctx.method_is_singleton);
+            let resolved = self.resolve_call_site_type_from_caller_context(
+                site,
+                ty,
+                &mut FxHashSet::default(),
+            );
+            // A union with an unknown part may fold a known call with an unknown one.
+            self.resolve_deferred_refs_for_context(caller_class.as_str(), singleton, &resolved)
+                == Type::Untyped
+        };
+        let self_calls = data.call_sites.iter().filter(|site| {
+            site.method_name.as_ref() == method.name.as_str()
+                && site.method_is_singleton == method.is_singleton
+                && site
+                    .caller_context
+                    .as_deref()
+                    .map_or(site.self_call, |ctx| {
+                        ctx.class_name.as_ref() == caller_class.as_str()
+                    })
+        });
+        for site in self_calls {
+            let args = Self::synthesize_keyword_hash_arg(site, &method.param_infos);
+            for (index, name, unknown, known) in &mut returned {
+                if *known {
+                    continue;
+                }
+                let arg = match index {
+                    Some(index) if site.open_splat.is_none() => args.get(*index),
+                    Some(_) => None,
+                    None => site.keyword_arg_types.get(name),
+                };
+                match arg {
+                    Some(ty) if is_unknown(site, ty) => *unknown = true,
+                    _ => *known = true,
+                }
+            }
+        }
+        RETURNED_ARGUMENT_CHECKS.with(|cell| cell.borrow_mut().remove(&key));
+        let unknown: Vec<String> = returned
+            .into_iter()
+            .filter(|(_, _, unknown, known)| *unknown && !*known)
+            .map(|(_, name, _, _)| name.to_string())
+            .collect();
+        RETURNED_ARGUMENT_MEMO.with(|cell| {
+            if let Some(memo) = cell.borrow_mut().as_mut() {
+                memo.insert(memo_key, unknown.clone());
+            }
+        });
+        (!unknown.is_empty()).then_some((raw, unknown))
+    }
+
     fn resolve_deferred_ref_node(
         &self,
         class_name: &str,
@@ -11148,11 +11323,13 @@ impl TypeRegistry {
                         if Self::rbs_overload_returns_disagree(&method.rbs_method_types) {
                             return Type::Untyped;
                         }
-                        let raw_with_block = self.resolve_block_return_refs(
-                            owner.as_ref(),
-                            method,
-                            &method.raw_return_type,
-                        );
+                        let unknown_arguments =
+                            self.returned_unknown_arguments(*ref_class, owner.as_ref(), method);
+                        let raw_return = unknown_arguments
+                            .as_ref()
+                            .map_or(&method.raw_return_type, |(raw, _)| *raw);
+                        let raw_with_block =
+                            self.resolve_block_return_refs(owner.as_ref(), method, raw_return);
                         let raw = Self::without_return_position_self_ref(
                             self.resolve_deferred_refs_depth(
                                 owner.as_ref(),
@@ -11168,11 +11345,18 @@ impl TypeRegistry {
                         // `ParamRef`/`KeywordParamRef`, which is exactly what
                         // `type_contains_param_ref` detects, so resolving the owner's params is
                         // pure waste otherwise.
-                        let params = if Self::type_contains_param_ref(&raw) {
+                        let mut params = if Self::type_contains_param_ref(&raw) {
                             self.resolve_params(owner.as_ref(), method)
                         } else {
                             Vec::new()
                         };
+                        if let Some((_, unknown)) = &unknown_arguments {
+                            for param in &mut params {
+                                if unknown.contains(&param.name) {
+                                    param.param_type = Type::Untyped;
+                                }
+                            }
+                        }
                         let resolved = self.resolve_param_refs_from_resolved(&raw, &params);
                         if resolved != Type::Untyped {
                             return self
