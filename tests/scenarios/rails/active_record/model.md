@@ -1719,3 +1719,57 @@ class ApplicationRecord < ActiveRecord::Base
   def self.sharded: -> Array[ActiveRecord::ConnectionAdapters::ConnectionPool]
 end
 ```
+
+## connected_to returns its block's value
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+```ruby
+class ActiveRecord::Base; end
+
+class ApplicationRecord < ActiveRecord::Base
+end
+
+module ReplicaHelper
+  def with_replica(&block)
+    if ENV["REPLICA"]
+      ApplicationRecord.connected_to(role: :reading, &block)
+    else
+      yield
+    end
+  end
+end
+
+class Report
+  include ReplicaHelper
+
+  def eligible? = with_replica { [1, 2].all?(&:positive?) }
+
+  def label = ApplicationRecord.connected_to(role: :reading) { "label" }
+end
+```
+
+### result
+
+```rbs
+class ActiveRecord::Base
+end
+
+class ApplicationRecord < ActiveRecord::Base
+end
+
+module ReplicaHelper
+  def with_replica: () ?{ (?) -> untyped } -> untyped
+end
+
+class Report
+  include ReplicaHelper
+
+  def eligible?: -> bool
+  def label: -> "label"
+end
+```

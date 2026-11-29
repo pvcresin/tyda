@@ -210,6 +210,7 @@ routes、schema と、主要な gem plugin を扱う。対応 gem の正本は `
 - association の対象 class は Rails の `compute_type` と同じく owner の namespace から外側へ解決する。polymorphic `belongs_to` の `*_type` / `*_id` は schema の nullability に従う
 - `normalizes` の `with:` lambda を `normalize_value_for` の本体として扱い、`value` 引数の型から戻り値を推論する
 - ActiveRecord model の `reflections` / `base_class` と instance の `readonly!` は既知 API として扱い、返り値は未解決なら `untyped` にする
+- ActiveRecord model の `connected_to` は block の値を返す。literal block ならその block の値、メソッド自身の block を `&block` で渡すなら `yield` と同じ値になる
 - StateMachines は `state_machine` reader、`<attribute>_name`（`Symbol`）、state predicate、event method（`can_<event>?`、`<event>_transition` を含む）を追加する。machine descriptor の内部 API は `untyped` にする
 - Devise は `devise` に指定した module に対応する model instance method を追加し、`current_<scope>` はサインイン前に `nil` を返すため `Model?` にする。Paperclip は ActiveRecord model の `has_attached_file` から attachment reader を追加する。Rack::Attack が有効な場合、`Rack::Attack::Request` は `Rack::Request` の request method surface を継承する
 - `config/routes.rb` から `*_path` / `*_url` helper を生成する。ActionDispatch の命名規則に沿って `namespace` / `scope`（`as:`、動的 segment）/ `resources` / `resource`（`as:`、`only:` / `except:`、`shallow`）/ `member` / `collection` / `new` / `concern` / `concerns` / `direct` を合成し、除外された action の helper は生成しない。`config/routes/*.rb` の `draw` は未対応

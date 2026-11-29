@@ -35174,6 +35174,13 @@ impl<'a> InferenceEngine<'a> {
                             {
                                 break 'recv wrap(block_result);
                             }
+                            // `&block` forwarding the method's own block gives what `yield` gives.
+                            let own_block_return =
+                                if Self::forwards_current_block_param(&call_node, scope) {
+                                    Some(Type::BlockReturnRef)
+                                } else {
+                                    first_pass_block_return.clone()
+                                };
                             let outer_chain = self.block_pass_chain;
                             if block_uses_rbs_signature {
                                 if outer_chain == BlockPassChain::Unbound {
@@ -35199,6 +35206,7 @@ impl<'a> InferenceEngine<'a> {
                                 .synthetic_active_record_block_method_return(
                                     &safe_nav_receiver_type,
                                     &method_name,
+                                    own_block_return.as_ref(),
                                 )
                             {
                                 break 'recv wrap(batch_result);
@@ -54887,7 +54895,15 @@ impl<'a> InferenceEngine<'a> {
             call_kw_arg_types,
         ) {
             Some(context) => context,
-            None => return Type::Untyped,
+            None => {
+                return self
+                    .synthetic_active_record_block_method_return(
+                        receiver_type,
+                        method_name,
+                        Some(block_result_type),
+                    )
+                    .unwrap_or(Type::Untyped);
+            }
         };
         let rbs_mt = overload.method_type;
 

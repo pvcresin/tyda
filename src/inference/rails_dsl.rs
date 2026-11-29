@@ -2164,11 +2164,21 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    /// `block_return` is the value of the call's block: a literal block's, or what `yield`
+    /// gives when the call forwards the method's own block.
     pub(super) fn synthetic_active_record_block_method_return(
         &self,
         receiver_type: &Type,
         method_name: &str,
+        block_return: Option<&Type>,
     ) -> Option<Type> {
+        // `connected_to` runs its block on the chosen connection and returns the block's value.
+        if method_name == "connected_to"
+            && let Type::Singleton(name) = receiver_type
+            && self.is_active_record_model_class(name)
+        {
+            return block_return.cloned();
+        }
         if !matches!(method_name, "find_each" | "find_in_batches" | "in_batches") {
             return None;
         }
