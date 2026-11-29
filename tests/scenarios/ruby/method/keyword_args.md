@@ -812,3 +812,164 @@ class ExplicitKeywordRest
   def call: -> :done
 end
 ```
+
+## Merged hash splat passes each merged key its own value
+
+```ruby
+class MergedSplatAlert
+  def initialize(title: nil, dismissible: true, alert_options: {})
+    @dismissible = dismissible
+    @alert_options = alert_options
+  end
+end
+
+class MergedSplatDismissibleAlert < MergedSplatAlert
+  def initialize(args = {})
+    super(**args.merge(dismissible: true, alert_options: build(args[:alert_options])))
+  end
+
+  def build(options) = options&.dup || {}
+end
+
+MergedSplatAlert.new(dismissible: false, alert_options: { id: "x" })
+```
+
+### result
+
+```rbs
+class MergedSplatAlert
+  def initialize: (?title: nil, ?dismissible: bool, ?alert_options: (Hash[untyped, untyped] | { id: String })) -> void
+end
+
+class MergedSplatDismissibleAlert < MergedSplatAlert
+  def initialize: (?Hash[untyped, untyped] args) -> void
+  def build: (untyped options) -> untyped
+end
+```
+
+## Hash literal splat passes only its known keys
+
+```ruby
+class HashLiteralSplatTarget
+  def initialize(title: nil, count: 0, flag: false)
+  end
+end
+
+class HashLiteralSplatAfterUnknown < HashLiteralSplatTarget
+  def initialize(args = {})
+    super(**{ **args, count: 1.5, flag: "on" })
+  end
+end
+
+class HashLiteralSplatBeforeUnknown < HashLiteralSplatTarget
+  def initialize(args = {})
+    super(**{ title: :early, **args })
+  end
+end
+
+class HashLiteralSplatMergeOrder < HashLiteralSplatTarget
+  def initialize(args = {})
+    super(title: 1, **{ count: :base }.merge(args, { flag: nil }))
+  end
+end
+```
+
+### result
+
+```rbs
+class HashLiteralSplatAfterUnknown < HashLiteralSplatTarget
+  def initialize: (?Hash[untyped, untyped] args) -> void
+end
+
+class HashLiteralSplatBeforeUnknown < HashLiteralSplatTarget
+  def initialize: (?Hash[untyped, untyped] args) -> void
+end
+
+class HashLiteralSplatMergeOrder < HashLiteralSplatTarget
+  def initialize: (?Hash[untyped, untyped] args) -> void
+end
+
+class HashLiteralSplatTarget
+  def initialize: (?title: nil, ?count: (Integer | Float), ?flag: (String | bool)?) -> void
+end
+```
+
+## Record keyword splat keeps each key's value
+
+```ruby
+class RecordSplatTarget
+  def initialize(name: nil, size: 0, enabled: false)
+  end
+end
+
+class RecordSplatChild < RecordSplatTarget
+  def initialize
+    options = { name: "entry", size: 2.5 }
+    super(**options)
+  end
+end
+```
+
+### result
+
+```rbs
+class RecordSplatChild < RecordSplatTarget
+  def initialize: -> void
+end
+
+class RecordSplatTarget
+  def initialize: (?name: String?, ?size: (Integer | Float), ?enabled: bool) -> void
+end
+```
+
+## Merged keys reach a forwarded keyword rest
+
+```ruby
+class MergedSplatKeywordRest
+  def allowed?(subject, **opts) = opts[:scope]
+  def check(subject, **opts) = allowed?(subject, **opts.merge(checked: false))
+  def call = allowed?(:global, scope: :user)
+end
+```
+
+### result
+
+```rbs
+class MergedSplatKeywordRest
+  def allowed?: (Symbol subject, **(Symbol | bool) opts) -> :user?
+  def check: (untyped subject, **untyped opts) -> :user?
+  def call: -> :user?
+end
+```
+
+## Merged hash read from a local keeps its merged keys
+
+```yaml
+known_issue: true
+```
+
+```ruby
+class LocalMergedSplatTarget
+  def initialize(title: nil, count: 0)
+  end
+end
+
+class LocalMergedSplatChild < LocalMergedSplatTarget
+  def initialize(args = {})
+    options = args.merge(count: 1.5)
+    super(**options)
+  end
+end
+```
+
+### result
+
+```rbs
+class LocalMergedSplatChild < LocalMergedSplatTarget
+  def initialize: (?Hash[untyped, untyped] args) -> void
+end
+
+class LocalMergedSplatTarget
+  def initialize: (?title: nil, ?count: (Integer | Float)) -> void
+end
+```
