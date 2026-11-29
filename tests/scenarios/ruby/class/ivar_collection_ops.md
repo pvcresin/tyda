@@ -83,6 +83,121 @@ class Svc
 end
 ```
 
+## Pushing after a block keeps the elements the block appended
+
+### update
+
+```ruby
+class App
+  def default_task_name = "default"
+
+  def collect(args)
+    @tasks = []
+    args.each do |arg|
+      @tasks << arg unless arg.start_with?("-")
+    end
+    @tasks.push(default_task_name) if @tasks.empty?
+  end
+
+  def prepend_local(args)
+    names = []
+    args.each { |arg| names << arg }
+    names.unshift("first")
+  end
+
+  def concat_local(args)
+    names = []
+    args.each { |arg| names << arg }
+    names.concat(["last"])
+  end
+end
+
+App.new.collect(["a"])
+App.new.prepend_local(["a"])
+App.new.concat_local(["a"])
+```
+
+### result
+
+```rbs
+class App
+  def default_task_name: -> "default"
+  def collect: (Array[String] args) -> Array[String]?
+  def prepend_local: (Array[String] args) -> Array[String]
+  def concat_local: (Array[String] args) -> Array[String]
+end
+```
+
+## Pushing after a block keeps the elements of an array that had elements before
+
+### update
+
+```ruby
+class Seeded
+  def collect(args)
+    names = [3]
+    args.each { |arg| names << arg }
+    names.push(1)
+  end
+end
+
+Seeded.new.collect(["a"])
+```
+
+### result
+
+```rbs
+class Seeded
+  def collect: (Array[String] args) -> Array[String | 1 | 3]
+end
+```
+
+## The first element of an array a block filled holds the appended elements
+
+### update
+
+```ruby
+class Head
+  def first_name(args)
+    names = []
+    args.each { |arg| names << arg }
+    names.first
+  end
+end
+
+Head.new.first_name(["a"])
+```
+
+### result
+
+```rbs
+class Head
+  def first_name: (Array[String] args) -> String?
+end
+```
+
+## Pushing to an array of unknown elements keeps them unknown
+
+### update
+
+```ruby
+class Names
+  def collect(args)
+    names = []
+    args.each { |arg| names << arg }
+    names.push(1)
+  end
+end
+```
+
+### result
+
+```rbs
+class Names
+  def collect: (untyped args) -> Array[untyped]
+end
+```
+
 ## Instance variable mutating write returns the same type as a read
 
 ### update

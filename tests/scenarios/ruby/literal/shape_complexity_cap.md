@@ -1,6 +1,6 @@
 # Ruby / Literal / Shape Complexity Cap
 
-## Repeated `x << x` collapses to nested Array
+## Repeated `x << x` collapses to an Array of unknown elements
 
 ### update
 
@@ -42,7 +42,7 @@ end
 
 ```rbs
 class A
-  def f: -> Array[Array[Array[Array[Array[Array[Array[untyped]]]]]]]
+  def f: -> Array[untyped]
 end
 ```
 

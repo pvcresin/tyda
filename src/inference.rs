@@ -10837,11 +10837,24 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(elems)
             }
             Type::Array(Some(inner)) => {
-                let merged = inner.union_with(arg_ty);
+                let merged = Self::array_element_with(*inner, vec![arg_ty]);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(arg_ty))),
             other => other,
+        }
+    }
+
+    /// An array's element type once `added` elements join it. An `untyped` element stands for
+    /// elements not known yet, so it stays: dropping it would settle the array as holding only
+    /// the added ones.
+    fn array_element_with(inner: Type, added: Vec<Type>) -> Type {
+        if inner == Type::Untyped || inner.has_untyped_member() {
+            let mut parts = vec![inner];
+            parts.extend(added);
+            Type::from_type_vec_preserve_untyped(parts)
+        } else {
+            added.into_iter().fold(inner, Type::union_with)
         }
     }
 
@@ -10869,9 +10882,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(arg_types.into_iter().chain(elems).collect())
             }
             Type::Array(Some(inner)) => {
-                let merged = arg_types
-                    .into_iter()
-                    .fold(*inner, |acc, arg| acc.union_with(arg));
+                let merged = Self::array_element_with(*inner, arg_types);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(Self::cap_collection_growth_type(
@@ -10910,16 +10921,12 @@ impl<'a> InferenceEngine<'a> {
                     Type::from_type_vec(elem_types),
                 ))))
             }
-            (Type::Array(Some(inner)), Type::Tuple(args)) => {
-                let mut elem_types = args;
-                elem_types.push(*inner);
-                Type::Array(Some(Box::new(Self::cap_collection_growth_type(
-                    Type::from_type_vec(elem_types),
-                ))))
-            }
+            (Type::Array(Some(inner)), Type::Tuple(args)) => Type::Array(Some(Box::new(
+                Self::cap_collection_growth_type(Self::array_element_with(*inner, args)),
+            ))),
             (Type::Array(Some(inner)), Type::Array(Some(arg_inner))) => {
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(
-                    inner.union_with(*arg_inner),
+                    Self::array_element_with(*inner, vec![*arg_inner]),
                 ))))
             }
             (Type::Array(None), Type::Tuple(args)) => {
@@ -10961,7 +10968,7 @@ impl<'a> InferenceEngine<'a> {
                 ))))
             }
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(
-                Self::cap_collection_growth_type(inner.union_with(arg_elem)),
+                Self::cap_collection_growth_type(Self::array_element_with(*inner, vec![arg_elem])),
             ))),
             Type::Array(None) => Type::Array(Some(Box::new(arg_elem))),
             other => other,
@@ -11015,9 +11022,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(elems)
             }
             Type::Array(Some(inner)) => {
-                let merged = arg_types
-                    .into_iter()
-                    .fold(*inner, |acc, arg| acc.union_with(arg));
+                let merged = Self::array_element_with(*inner, arg_types);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(Self::cap_collection_growth_type(
