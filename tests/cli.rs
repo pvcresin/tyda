@@ -4373,6 +4373,59 @@ fn analyze_batch_resolves_param_receiver_calls_across_files() {
     }
 }
 
+#[test]
+fn analyze_keeps_a_parameter_untyped_when_part_of_an_argument_is_unknown() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("members.rb"),
+        concat!(
+            "class MembersHelper\n",
+            "  def data(members:, invited:)\n",
+            "    { user: list_data(members), invite: list_data(invited.nil? ? [] : invited) }\n",
+            "  end\n",
+            "\n",
+            "  def list_data(members) = members.size\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write members.rb");
+    fs::write(
+        dir.path().join("finder.rb"),
+        concat!(
+            "class Finder\n",
+            "  def initialize(cursor)\n",
+            "    decoded = decode(cursor)\n",
+            "    return unless decoded\n",
+            "    after(decoded, 1)\n",
+            "  end\n",
+            "\n",
+            "  def first_page(limit) = after(nil, limit)\n",
+            "  def after(cursor, limit) = cursor.nil?\n",
+            "  def decode(cursor) = Cursor.parse(cursor)\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write finder.rb");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `members` and `decoded` come from no known caller, so their calls are no reason to
+    // narrow the parameter to the other calls' `[]` or `nil`.
+    for expected in [
+        "def list_data: (untyped members) -> untyped",
+        "def after: (untyped cursor, Integer limit) -> untyped",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "expected `{expected}` in batch output, got: {stdout}"
+        );
+    }
+}
+
 fn diagnostic_method_names(stdout: &str) -> Vec<String> {
     stdout
         .lines()

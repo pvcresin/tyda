@@ -1,0 +1,126 @@
+# Known Issues / Parameter Inference
+
+## A guard on an unknown call result keeps the parameter untyped in the display path
+
+### update
+
+```ruby
+class Finder
+  def initialize(cursor)
+    decoded = decode(cursor)
+    return unless decoded
+    after(decoded, 1)
+  end
+
+  def first_page(limit) = after(nil, limit)
+
+  def after(cursor, limit) = first?(cursor)
+
+  def first?(cursor) = cursor.nil?
+
+  def decode(cursor) = Cursor.parse(cursor)
+end
+```
+
+### result
+
+```rbs
+class Finder
+  def initialize: (untyped cursor) -> void
+  def first_page: (untyped limit) -> untyped
+  def after: (untyped cursor, Integer limit) -> untyped
+  def first?: (untyped cursor) -> untyped
+  def decode: (untyped cursor) -> untyped
+end
+```
+
+## A method that returns its argument gives each caller the union of all arguments
+
+### update
+
+```ruby
+class Pipeline; end
+class Release; end
+class User; end
+
+module CreatedAtFilter
+  def by_created_at(items)
+    items = items.itself if @flag
+    items
+  end
+end
+
+class PipelinesFinder
+  include CreatedAtFilter
+  def execute = by_created_at(Pipeline.new)
+end
+
+class ReleasesFinder
+  include CreatedAtFilter
+  def execute = by_created_at(Release.new)
+end
+
+class UsersFinder
+  include CreatedAtFilter
+  def execute = by_created_at(User.new)
+end
+```
+
+### result
+
+```rbs
+module CreatedAtFilter
+  def by_created_at: ((Pipeline | Release | User) items) -> (Pipeline | Release | User)
+end
+
+class Pipeline
+end
+
+class PipelinesFinder
+  include CreatedAtFilter
+
+  def execute: -> Pipeline
+end
+
+class Release
+end
+
+class ReleasesFinder
+  include CreatedAtFilter
+
+  def execute: -> Release
+end
+
+class User
+end
+
+class UsersFinder
+  include CreatedAtFilter
+
+  def execute: -> User
+end
+```
+
+## A call on the right of `&&` whose left is always nil adds nothing to the parameter
+
+### update
+
+```ruby
+class UnreachableAndArgument
+  def run
+    value = nil
+    value && take(value)
+  end
+
+  def take(value) = value.size
+end
+```
+
+### result
+
+```rbs
+class UnreachableAndArgument
+  def run: -> nil
+  def take: (untyped value) -> untyped
+end
+```

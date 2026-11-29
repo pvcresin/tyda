@@ -12302,10 +12302,6 @@ impl TypeRegistry {
                 if Self::type_contains_param_ref(&resolved_inner)
                     || Self::type_needs_deferred_resolution(&resolved_inner)
                 {
-                    // A guard on a value that stays unknown says as little as the value itself.
-                    if self.call_site_value_is_unknown(call_site, &resolved_inner) {
-                        return Type::Untyped;
-                    }
                     match ty {
                         Type::TruthyProjection(_) => {
                             Type::TruthyProjection(Box::new(resolved_inner))
@@ -12328,83 +12324,6 @@ impl TypeRegistry {
             }
             _ => ty.clone(),
         }
-    }
-
-    /// An argument type resolved in its caller. Calls folded into one site keep an argument
-    /// known only later as a union part; when it turns out unknown, the known parts stay
-    /// evidence, as they do when an untyped argument is folded in.
-    fn resolve_call_site_argument(
-        &self,
-        callee_class: &str,
-        call_site: &CallSite,
-        ty: &Type,
-        visiting: &mut FxHashSet<(String, String, bool)>,
-    ) -> Type {
-        let mut resolve_part = |part: &Type| {
-            if self.self_call_guards_unknown_ivar(callee_class, call_site, part) {
-                return Type::Untyped;
-            }
-            self.resolve_call_site_type_from_caller_context(call_site, part, visiting)
-        };
-        let Type::Union(parts) = ty else {
-            return resolve_part(ty);
-        };
-        let mut known = Vec::with_capacity(parts.len());
-        let mut dropped_unknown = false;
-        for part in parts {
-            let resolved = resolve_part(part);
-            if resolved == Type::Untyped && *part != Type::Untyped {
-                dropped_unknown = true;
-            } else {
-                known.push(resolved);
-            }
-        }
-        if dropped_unknown
-            && (known.is_empty() || !known.iter().all(Self::is_concrete_for_global_resolve))
-        {
-            known.push(Type::Untyped);
-        }
-        Type::from_type_vec_preserve_untyped(known)
-    }
-
-    /// A self call records no caller, yet its ivars are those of the class it is called on.
-    fn self_call_guards_unknown_ivar(
-        &self,
-        callee_class: &str,
-        call_site: &CallSite,
-        ty: &Type,
-    ) -> bool {
-        if call_site.caller_context.is_some() || !call_site.self_call {
-            return false;
-        }
-        let (Type::TruthyProjection(inner)
-        | Type::FalsyProjection(inner)
-        | Type::NonNilProjection(inner)) = ty
-        else {
-            return false;
-        };
-        matches!(**inner, Type::IvarRef(_))
-            && !Self::is_concrete_for_global_resolve(&self.resolve_deferred_refs_for_context(
-                callee_class,
-                call_site.method_is_singleton,
-                inner,
-            ))
-    }
-
-    fn call_site_value_is_unknown(&self, call_site: &CallSite, ty: &Type) -> bool {
-        let resolved = match ty {
-            Type::MethodReturnRef(class_name, _) => {
-                self.resolve_deferred_refs_for_context(class_name, false, ty)
-            }
-            Type::IvarRef(_) => {
-                let Some(ctx) = call_site.caller_context.as_deref() else {
-                    return false;
-                };
-                self.resolve_deferred_refs_for_context(&ctx.class_name, ctx.method_is_singleton, ty)
-            }
-            _ => return false,
-        };
-        !Self::is_concrete_for_global_resolve(&resolved)
     }
 
     fn resolve_caller_positional_param_type(
@@ -12915,7 +12834,9 @@ impl TypeRegistry {
                             ) {
                                 return Type::Bot;
                             }
-                            self.resolve_call_site_argument(class_name, call_site, &ty, visiting)
+                            self.resolve_call_site_type_from_caller_context(
+                                call_site, &ty, visiting,
+                            )
                         })
                         .collect::<Vec<_>>();
                 let mut resolved_arg_types = resolved_arg_types;
@@ -13179,7 +13100,8 @@ impl TypeRegistry {
                 && call_site.method_is_singleton == method_is_singleton
                 && let Some(ty) = call_site.keyword_arg_types.get(kw_name)
             {
-                let resolved = self.resolve_call_site_argument(class_name, call_site, ty, visiting);
+                let resolved =
+                    self.resolve_call_site_type_from_caller_context(call_site, ty, visiting);
                 Type::append_argument_parts(&mut types, resolved);
             }
         }
