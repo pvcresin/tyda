@@ -950,6 +950,39 @@ fn push_after_a_block_keeps_the_elements_the_block_appended() {
 }
 
 #[test]
+fn concat_of_another_methods_return_keeps_its_elements() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("claims.rb"),
+        concat!(
+            "class Claims\n",
+            "  def compute(records)\n",
+            "    destroys = []\n",
+            "    _creates, removed = diff(records)\n",
+            "    destroys.concat(removed)\n",
+            "    destroys << :extra\n",
+            "  end\n",
+            "\n",
+            "  def diff(records) = [[records], [:stale]]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `diff` is not typed yet when `compute` is walked, so `removed` is a part of its return
+    // and its elements join `destroys` once the returns are known.
+    assert!(
+        stdout.contains("  def compute: (untyped records) -> Array[:extra | :stale]\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn known_issue_array_a_block_filled_drops_elements_typed_by_callers() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(

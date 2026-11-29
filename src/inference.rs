@@ -10933,13 +10933,31 @@ impl<'a> InferenceEngine<'a> {
                 Type::Array(Some(Box::new(Type::from_type_vec(args))))
             }
             (Type::Array(None), Type::Array(Some(inner))) => Type::Array(Some(inner)),
-            // An argument of unknown shape adds elements of unknown type.
+            // Another method's return adds its elements once the returns are known, as
+            // `push(*arg)` does; an argument of unknown shape adds elements of unknown type.
             (existing @ (Type::Tuple(_) | Type::Array(_)), arg_ty)
                 if !matches!(arg_ty, Type::Tuple(_) | Type::Array(_)) =>
             {
-                Self::apply_array_concat_element(existing, Type::Untyped)
+                let element = if Self::is_part_of_method_return(&arg_ty) {
+                    Type::SplatRef(Box::new(Type::Tuple(vec![arg_ty])))
+                } else {
+                    Type::Untyped
+                };
+                Self::apply_array_concat_element(existing, element)
             }
             (existing, _) => existing,
+        }
+    }
+
+    /// A method's return, or a part of it taken by destructuring, which resolves once every
+    /// return is known.
+    fn is_part_of_method_return(ty: &Type) -> bool {
+        match ty {
+            Type::MethodReturnRef(..) => true,
+            Type::PatternIndexRef(subject, _)
+            | Type::PatternRestRef(subject)
+            | Type::PatternTrailingRef(subject, _) => Self::is_part_of_method_return(subject),
+            _ => false,
         }
     }
 
@@ -58890,6 +58908,7 @@ impl<'a> InferenceEngine<'a> {
                 parts.iter().any(Self::type_waits_on_method_return)
             }
             Type::Array(Some(inner))
+            | Type::SplatRef(inner)
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner) => Self::type_waits_on_method_return(inner),
@@ -69148,8 +69167,12 @@ impl<'a> InferenceEngine<'a> {
             Type::Union(parts) | Type::Intersection(parts) => {
                 parts.iter().any(Self::type_needs_backward_propagation)
             }
-            Type::Array(Some(inner)) | Type::SplatRef(inner) => {
+            Type::Array(Some(inner)) => Self::type_needs_backward_propagation(inner),
+            // Elements taken from a part of another method's return wait on that return.
+            Type::SplatRef(inner) => {
                 Self::type_needs_backward_propagation(inner)
+                    || matches!(inner.as_ref(), Type::Tuple(parts)
+                        if parts.iter().any(Self::is_part_of_method_return))
             }
             Type::Hash(k, v) => {
                 k.as_deref()

@@ -425,3 +425,35 @@ class IndexWriteInPlace
   def run: -> Hash[:a, 1]
 end
 ```
+
+## Concatenating another method's return keeps its elements
+
+### update
+
+```ruby
+class Claims
+  def compute(records)
+    destroys = []
+    _creates, removed = diff(records)
+    destroys.concat(removed)
+    destroys << :extra
+  end
+
+  def names = [:a].concat(more_names)
+
+  def diff(records) = [[records], [:stale]]
+
+  def more_names = [:b]
+end
+```
+
+### result
+
+```rbs
+class Claims
+  def compute: (untyped records) -> [:stale, :extra]
+  def names: -> Array[:a | :b]
+  def diff: [R] (R records) -> [[R], [:stale]]
+  def more_names: -> [:b]
+end
+```
