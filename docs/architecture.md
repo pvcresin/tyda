@@ -206,7 +206,10 @@ workspace context を分ける。
 4. RBS 出力ではソースもファイルごとに読み、merge 後に破棄する。preload の並列読み込みは
    DSL 検出と、名前空間の下に宣言された class / module 名（`module Core; class Ctx` の `Core::Ctx`）の
    収集だけを行い本文を残さない。ファイル単位の解析は、他のファイルの宣言を読まずにこの名前で
-   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。`--diagnostics` は message 生成が target の本文を再度
+   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
+   このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
+   その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
+   tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。`--diagnostics` は message 生成が target の本文を再度
    使うため、targets のソースだけ保持する。
 5. diagnostics は targets にだけ出力する。
 6. RBS / coverage 出力の `Batch` resolution は、call site をそろえた後・戻り値を解決する前に

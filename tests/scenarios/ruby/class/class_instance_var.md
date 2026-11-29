@@ -280,6 +280,7 @@ end
 ```ruby
 module Hooks
   @done ||= []
+  @text = +""
 end
 ```
 
@@ -287,11 +288,12 @@ end
 module Hooks
   def self.add_done(&hook)
     @done << hook
+    @text << "x"
     nil
   end
 
   class << self
-    attr_reader :done
+    attr_reader :done, :text
   end
 end
 ```
@@ -302,5 +304,6 @@ end
 module Hooks
   def self.add_done: () ?{ (?) -> untyped } -> nil
   def self.done: -> Array[Proc]
+  def self.text: -> ""
 end
 ```

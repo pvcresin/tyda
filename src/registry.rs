@@ -2147,6 +2147,13 @@ pub enum DataConstructor {
     Known(Vec<String>),
 }
 
+#[derive(Debug, Clone, PartialEq, Hash)]
+pub struct PendingIvarAppend {
+    pub ivar: Sym,
+    /// The array the change would leave in an empty array (`[Proc]` for `<< hook`).
+    pub appended: Type,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ClassDataCold {
     // `included do` / `extended do` / `prepended do` mixins; rare, so boxed.
@@ -2157,6 +2164,10 @@ pub struct ClassDataCold {
     // visibility override (a cold map, so we don't touch the 130+ `MethodDef` construction sites).
     pub method_visibility: FxHashMap<(Sym, bool), Visibility>,
     pub singleton_ivars: FxHashMap<Sym, Vec<Type>>,
+    /// In-place changes (`@hooks << hook`) in singleton methods to ivars the changing file did
+    /// not know. They are applied once every file is merged, and only to an ivar that then holds
+    /// an array.
+    pub pending_singleton_ivar_appends: Vec<PendingIvarAppend>,
     pub class_variables: FxHashMap<Sym, Vec<Type>>,
     pub initialize_param_passthroughs: FxHashMap<SharedName, Vec<SharedName>>,
     // annotated params are keyed by (name, singleton) (prevents instance/singleton name collisions).
@@ -5640,6 +5651,7 @@ impl TypeRegistry {
     }
 
     pub fn apply_global_resolution(&mut self) {
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         self.expand_define_method_macro_call_sites();
         self.propagate_call_sites_for_hover();
@@ -5668,6 +5680,7 @@ impl TypeRegistry {
             }
             *stamp = std::time::Instant::now();
         };
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         report("apply_mixin_hook_mixins", &mut stamp);
         self.propagate_call_sites_for_target_classes(target_classes);
@@ -5715,6 +5728,7 @@ impl TypeRegistry {
             self.record_trace_bodies();
         }
         let mut report = cli_resolution_reporter();
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         self.expand_define_method_macro_call_sites();
         report("mixin-hooks");
@@ -6311,6 +6325,45 @@ impl TypeRegistry {
             .entry(Sym::new(ivar_name))
             .or_default();
         Type::merge_into_vec(types, ty);
+    }
+
+    pub fn add_pending_ivar_append(&mut self, class_name: &str, append: PendingIvarAppend) {
+        let pending = &mut self
+            .class_data_mut(class_name)
+            .cold_mut()
+            .pending_singleton_ivar_appends;
+        if !pending.contains(&append) {
+            pending.push(append);
+        }
+    }
+
+    /// Applies the in-place changes files left on ivars they did not know. An ivar that holds
+    /// no array once every file is merged (a String with `<<`) is left as it is.
+    pub fn apply_pending_ivar_appends(&mut self) {
+        for mut data in self.class_data.values_mut() {
+            if data
+                .cold_opt()
+                .is_none_or(|cold| cold.pending_singleton_ivar_appends.is_empty())
+            {
+                continue;
+            }
+            let data = data.write();
+            let cold = data.cold_mut();
+            let pending = cold.pending_singleton_ivar_appends.clone();
+            for append in pending {
+                let Some(types) = cold.singleton_ivars.get_mut(&append.ivar) else {
+                    continue;
+                };
+                let current = Type::from_type_vec(types.clone());
+                if !current.union_has_array_or_tuple() {
+                    continue;
+                }
+                *types = vec![Type::array_after_changes_any_times(
+                    &current,
+                    &append.appended,
+                )];
+            }
+        }
     }
 
     pub fn lookup_singleton_ivar_type(&self, class_name: &str, ivar_name: &str) -> Option<Type> {

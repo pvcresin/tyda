@@ -2340,4 +2340,47 @@ end
             shuffled_classes.len(),
         );
     }
+
+    #[test]
+    fn pending_ivar_append_follows_the_file_that_made_it() {
+        use crate::analysis::{AnalysisOptions, analyze_file_facts_with_deps};
+        use crate::types::Type;
+
+        fn upsert(db: &mut WorkspaceState, source: &str, path: &str) {
+            let (analysis, deps) = analyze_file_facts_with_deps(
+                source,
+                None,
+                None,
+                Some(path),
+                AnalysisOptions::default(),
+            );
+            db.upsert_file(path.into(), hash_content(source), analysis, deps);
+        }
+
+        let defaults_source = "module Hooks\n  @done ||= []\nend\n";
+        let hooks_source = "module Hooks\n  def self.add(&hook)\n    @done << hook\n  end\nend\n";
+        let empty_base = TypeRegistry::new();
+        let mut db = WorkspaceState::new();
+        upsert(&mut db, defaults_source, "defaults.rb");
+        upsert(&mut db, hooks_source, "hooks.rb");
+        let registry = db.workspace_registry(&empty_base);
+        assert!(matches!(
+            registry.lookup_singleton_ivar_type("Hooks", "@done"),
+            Some(Type::Array(Some(_)))
+        ));
+
+        db.remove_file("hooks.rb");
+        let registry = db.workspace_registry(&empty_base);
+        assert_eq!(
+            registry.lookup_singleton_ivar_type("Hooks", "@done"),
+            Some(Type::Tuple(Vec::new()))
+        );
+
+        upsert(&mut db, hooks_source, "hooks.rb");
+        let registry = db.workspace_registry(&empty_base);
+        assert!(matches!(
+            registry.lookup_singleton_ivar_type("Hooks", "@done"),
+            Some(Type::Array(Some(_)))
+        ));
+    }
 }

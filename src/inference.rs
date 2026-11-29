@@ -5373,17 +5373,10 @@ impl<'a> InferenceEngine<'a> {
         existing: &Type,
         changed: &Type,
     ) {
-        if !Self::union_members(changed)
-            .iter()
-            .all(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
-        {
+        if !changed.is_array_or_tuple() {
             return;
         }
-        // The method's block is not known where the ivar is read.
-        let changed = Self::substitute_block_return_ref(
-            Self::ivar_value_outside_initialize(scope, changed.clone()),
-            &Type::Untyped,
-        );
+        let changed = Self::value_stored_outside_method(scope, changed.clone());
         // Other writes (`@hooks = nil` elsewhere) stay in the value.
         let stored = self
             .singleton_ivars
@@ -5394,7 +5387,7 @@ impl<'a> InferenceEngine<'a> {
             Some(stored) => Type::from_type_vec_preserve_untyped(vec![stored, existing.clone()]),
             None => existing.clone(),
         };
-        let summary = Self::array_after_changes_any_times(&before, changed);
+        let summary = Type::array_after_changes_any_times(&before, &changed);
         self.singleton_ivars.insert(
             (class_name.to_string(), name.to_string()),
             vec![summary.clone()],
@@ -5408,35 +5401,46 @@ impl<'a> InferenceEngine<'a> {
             .replace_singleton_ivar_type(class_name, name, exported);
     }
 
-    fn union_members(ty: &Type) -> &[Type] {
-        match ty {
-            Type::Union(parts) => parts,
-            other => std::slice::from_ref(other),
+    /// `@x << v` in a singleton method on an ivar this file never gave a value: another file may
+    /// set it to an array, so the change waits for the merge
+    /// (`TypeRegistry::apply_pending_ivar_appends`).
+    fn record_pending_ivar_append(
+        &mut self,
+        class_name: &str,
+        ivar_read: &ruby_prism::InstanceVariableReadNode<'_>,
+        call_node: &ruby_prism::CallNode<'_>,
+        method_name: &str,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) {
+        let Some(appended) = self.mutating_receiver_type_for_call(
+            class_name,
+            &Type::Tuple(Vec::new()),
+            call_node,
+            method_name,
+            parse_result,
+            scope,
+        ) else {
+            return;
+        };
+        if !appended.is_array_or_tuple() || appended == Type::Tuple(Vec::new()) {
+            return;
         }
+        let appended = Self::value_stored_outside_method(scope, appended);
+        let ivar = Sym::new(String::from_utf8_lossy(ivar_read.name().as_slice()));
+        self.registry.add_pending_ivar_append(
+            class_name,
+            crate::registry::PendingIvarAppend { ivar, appended },
+        );
     }
 
-    /// `changed` is an array. Its elements and those of the arrays in `existing` make one
-    /// array; the other members of `existing` (`nil`) are kept.
-    fn array_after_changes_any_times(existing: &Type, changed: Type) -> Type {
-        let mut elements = Vec::new();
-        let mut others = Vec::new();
-        for part in Self::union_members(existing)
-            .iter()
-            .chain(Self::union_members(&changed))
-        {
-            match part {
-                Type::Tuple(items) => elements.extend(items.iter().cloned()),
-                Type::Array(Some(inner)) => elements.push(inner.as_ref().clone()),
-                other => others.push(other.clone()),
-            }
-        }
-        let array = if elements.is_empty() {
-            Type::Tuple(Vec::new())
-        } else {
-            Type::Array(Some(Box::new(Type::from_type_vec(elements))))
-        };
-        others.push(array);
-        Type::from_type_vec(others)
+    /// A value a method puts into an ivar, as other methods read it: they do not know this
+    /// method's parameters or block.
+    fn value_stored_outside_method(scope: &Scope, value: Type) -> Type {
+        Self::substitute_block_return_ref(
+            Self::ivar_value_outside_initialize(scope, value),
+            &Type::Untyped,
+        )
     }
 
     fn merge_exception_entries(
@@ -57244,6 +57248,19 @@ impl<'a> InferenceEngine<'a> {
                 return;
             };
             self.write_alias_target(class_name, scope, &target, &existing, new_type);
+            return;
+        }
+        if scope.singleton_dispatch
+            && let Some(ivar_read) = receiver.as_instance_variable_read_node()
+        {
+            self.record_pending_ivar_append(
+                class_name,
+                &ivar_read,
+                call_node,
+                &method_name,
+                parse_result,
+                scope,
+            );
             return;
         }
 

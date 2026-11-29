@@ -824,6 +824,12 @@ impl TypeRegistry {
                 }
             }
         }
+        for append in &rbs_data.cold().pending_singleton_ivar_appends {
+            let pending = &mut data.cold_mut().pending_singleton_ivar_appends;
+            if !pending.contains(append) {
+                pending.push(append.clone());
+            }
+        }
         for (var_name, rbs_types) in &rbs_data.cold().class_variables {
             let entry = data
                 .cold_mut()

@@ -440,11 +440,11 @@ end
 }
 
 #[test]
-fn known_issue_append_to_a_class_body_array_ivar_from_another_file_is_lost() {
+fn append_to_an_array_ivar_from_another_file_reaches_the_reader() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("defaults.rb"),
-        "module Hooks\n  @done ||= []\nend\n",
+        "module Hooks\n  @done ||= []\n  @text = +\"\"\nend\n",
     )
     .expect("failed to write");
     fs::write(
@@ -452,11 +452,12 @@ fn known_issue_append_to_a_class_body_array_ivar_from_another_file_is_lost() {
         r#"module Hooks
   def self.add_done(&hook)
     @done << hook
+    @text << "x"
     nil
   end
 
   class << self
-    attr_reader :done
+    attr_reader :done, :text
   end
 end
 "#,
@@ -469,11 +470,41 @@ end
         .expect("failed to run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Known issue: the file with `<<` does not know `@done`, so the append is not recorded and
-    // the reader keeps the empty tuple from the other file.
     assert!(
-        stdout.contains("  def self.done: -> [ ]\n"),
-        "known issue fixed; drop this check and expect Array[Proc]: {stdout}"
+        stdout.contains("  def self.done: -> Array[Proc]\n"),
+        "unexpected reader: {stdout}"
+    );
+    assert!(
+        !stdout.contains("def self.text: -> Array"),
+        "a String ivar must not become an array: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_append_to_an_initialize_array_ivar_from_another_file_is_lost() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("box.rb"),
+        "class Box\n  def initialize\n    @items = []\n  end\n\n  attr_reader :items\nend\n",
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("box_add.rb"),
+        "class Box\n  def add\n    @items << 1\n    nil\n  end\nend\n",
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the file with `<<` does not know `@items`, so the CLI keeps the empty tuple
+    // from `initialize`. The scenario runner, which reads the other file first, gives `[1]`.
+    assert!(
+        stdout.contains("  def items: -> [ ]\n"),
+        "known issue fixed; drop this check and expect what the scenario runner gives: {stdout}"
     );
 }
 
