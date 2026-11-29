@@ -39,6 +39,7 @@ impl WorkspaceState {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::BlockReturnRef => true,
             Type::Array(Some(inner)) | Type::PatternRestRef(inner) | Type::SplatRef(inner) => {

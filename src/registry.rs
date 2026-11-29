@@ -5564,12 +5564,16 @@ impl TypeRegistry {
                     | Type::KeywordParamRef(_)
                     | Type::IvarRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
             ) {
                 return Some(ivar_ty);
             } else if matches!(
                 ivar_ty,
-                Type::IvarRef(_) | Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+                Type::IvarRef(_)
+                    | Type::MethodReturnRef(..)
+                    | Type::BlockCallRef(..)
+                    | Type::ReceiverMethodRef(..)
             ) {
                 let resolved =
                     self.resolve_deferred_refs_for_context(class_name, is_singleton, &ivar_ty);
@@ -8849,6 +8853,10 @@ impl TypeRegistry {
             Type::Proc(proc_type) => {
                 self.collect_deferred_receiver_classes(&proc_type.return_type, classes);
             }
+            Type::BlockCallRef(call, block) => {
+                self.collect_deferred_receiver_classes(call, classes);
+                self.collect_deferred_receiver_classes(block, classes);
+            }
             Type::DeferredSafeNavigation(receiver, result) => {
                 self.collect_deferred_receiver_classes(receiver, classes);
                 result.for_each_safe_navigation_call(&mut |method| {
@@ -9125,6 +9133,9 @@ impl TypeRegistry {
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::DeferredSafeNavigation(Box::new(recur(receiver)), Box::new(recur(result)))
             }
+            Type::BlockCallRef(call, block) => {
+                Type::BlockCallRef(call.clone(), Box::new(recur(block)))
+            }
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(recur(inner)))),
             Type::Tuple(parts) => Type::Tuple(parts.iter().map(recur).collect()),
             _ => ty.clone(),
@@ -9170,9 +9181,8 @@ impl TypeRegistry {
             | Type::FalsyProjection(subject)
             | Type::NonNilProjection(subject)
             | Type::SplatRef(subject) => contains(subject),
-            Type::DeferredSafeNavigation(receiver, result) => {
-                contains(receiver) || contains(result)
-            }
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => contains(receiver) || contains(result),
             _ => false,
         }
     }
@@ -9276,6 +9286,10 @@ impl TypeRegistry {
                 Box::new(Self::map_nominal_names(receiver, rename)),
                 Box::new(Self::map_nominal_names(result, rename)),
             ),
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                Box::new(Self::map_nominal_names(call, rename)),
+                Box::new(Self::map_nominal_names(block, rename)),
+            ),
             _ => ty.clone(),
         }
     }
@@ -9308,7 +9322,8 @@ impl TypeRegistry {
                 parts.iter().any(Self::type_contains_scoped_nominal_ref)
             }
             Type::Proc(proc_type) => Self::type_contains_scoped_nominal_ref(&proc_type.return_type),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_scoped_nominal_ref(receiver)
                     || Self::type_contains_scoped_nominal_ref(result)
             }
@@ -9363,6 +9378,7 @@ impl TypeRegistry {
     fn type_contains_subclass_ref_candidate(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => {
@@ -9399,7 +9415,7 @@ impl TypeRegistry {
         match ty {
             Type::MethodReturnRef(class_name, method_name) => {
                 if let Some(ret) = self.subclass_return_for_self_call(class_name, method_name)
-                    && !matches!(ret, Type::MethodReturnRef(..))
+                    && !matches!(ret, Type::MethodReturnRef(..) | Type::BlockCallRef(..))
                     && !Self::type_contains_param_ref_static(&ret)
                 {
                     return ret;
@@ -9423,7 +9439,7 @@ impl TypeRegistry {
                                 prefer_singleton,
                             )
                             .is_some_and(MethodDef::has_untyped_rbs_return)
-                        && !matches!(ret, Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..))
+                        && !matches!(ret, Type::MethodReturnRef(..) | Type::BlockCallRef(..) | Type::ReceiverMethodRef(..))
                         && !Self::type_contains_callee_relative_ref(&ret)
                     {
                         // resolve `self` / `instance` returns to the receiver (prevents misattribution from baking in an unresolved owner).
@@ -9447,6 +9463,10 @@ impl TypeRegistry {
                     self.resolve_subclass_refs_in_type(part)
                 })
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_subclass_refs_in_type(block)),
+            ),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner) => {
@@ -9808,6 +9828,7 @@ impl TypeRegistry {
     fn global_type_contains_ref(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::IvarRef(..)
@@ -9845,6 +9866,7 @@ impl TypeRegistry {
             ty,
             Type::IvarRef(_)
                 | Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(..)
                 | Type::DeferredSafeNavigation(..)
                 | Type::ParamRef(_)
@@ -9906,6 +9928,7 @@ impl TypeRegistry {
         match ty {
             Type::IvarRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..) => true,
             Type::Union(parts) => parts.iter().any(Self::holds_deferred_ivar_value),
@@ -10035,7 +10058,8 @@ impl TypeRegistry {
             Type::Hash(key, value) => {
                 key.as_deref().is_some_and(reads) || value.as_deref().is_some_and(reads)
             }
-            Type::DeferredSafeNavigation(receiver, result) => reads(receiver) || reads(result),
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => reads(receiver) || reads(result),
             Type::Record(fields) => fields.iter().any(|field| reads(&field.value)),
             Type::Proc(proc_type) => reads(&proc_type.return_type),
             _ => false,
@@ -10136,7 +10160,10 @@ impl TypeRegistry {
         // A receiver call sits where its result goes; only its receiver is enclosed.
         let encloses = !matches!(
             ty,
-            Type::Union(_) | Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+            Type::Union(_)
+                | Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
+                | Type::ReceiverMethodRef(..)
         );
         if encloses {
             budget.nesting += 1;
@@ -10329,6 +10356,20 @@ impl TypeRegistry {
                     } else {
                         ty.clone()
                     }
+                }
+            }
+            // The callee's block return reads this call's own block, which the round-based
+            // resolution of method returns does not track.
+            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+                self.resolve_global_refs(context_class, call, visiting, memo, depth + 1, budget)
+            }
+            Type::BlockCallRef(..) => {
+                let singleton = budget.cycle_root_singleton.unwrap_or(false);
+                let resolved = self.resolve_deferred_refs_for_context(context_class, singleton, ty);
+                if Self::is_concrete_for_global_resolve(&resolved) {
+                    resolved
+                } else {
+                    ty.clone()
                 }
             }
             Type::ReceiverMethodRef(receiver_type, method_name) => {
@@ -10784,6 +10825,10 @@ impl TypeRegistry {
                     Type::Untyped
                 }
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_param_refs_from_resolved(block, params)),
+            ),
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_param_refs_from_resolved(part, params)
@@ -10915,6 +10960,7 @@ impl TypeRegistry {
             Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::PatternIndexRef(..)
@@ -11046,7 +11092,8 @@ impl TypeRegistry {
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::SplatRef(subject) => Self::type_is_memo_small(subject, budget),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_is_memo_small(receiver, budget)
                     && Self::type_is_memo_small(result, budget)
             }
@@ -11094,10 +11141,10 @@ impl TypeRegistry {
                 // A method-return cycle stays a reference: the enclosing resolution of the same
                 // method drops it in return position (see `without_return_position_self_ref`).
                 let method_return_cycle = match ty {
-                    Type::MethodReturnRef(..) => true,
-                    Type::Union(parts) => parts
-                        .iter()
-                        .any(|part| matches!(part, Type::MethodReturnRef(..))),
+                    Type::MethodReturnRef(..) | Type::BlockCallRef(..) => true,
+                    Type::Union(parts) => parts.iter().any(|part| {
+                        matches!(part, Type::MethodReturnRef(..) | Type::BlockCallRef(..))
+                    }),
                     _ => false,
                 };
                 return if method_return_cycle {
@@ -11253,6 +11300,146 @@ impl TypeRegistry {
         (!unknown.is_empty()).then_some((raw, unknown))
     }
 
+    /// Whether the callee of `call` returns its block's value, so the call's own block matters.
+    pub(crate) fn call_reads_own_block(&self, call: &Type) -> bool {
+        let Type::MethodReturnRef(ref_class, method_name) = call else {
+            return false;
+        };
+        [false, true].into_iter().any(|singleton| {
+            self.first_method_call_owner_cached(ref_class, method_name, singleton)
+                .and_then(|(owner, is_singleton)| {
+                    self.lookup_method_def(owner.as_ref(), method_name, is_singleton)
+                })
+                .is_some_and(|method| {
+                    Self::type_contains_matching(&method.raw_return_type, &|leaf| {
+                        matches!(leaf, Type::BlockReturnRef)
+                    })
+                })
+        })
+    }
+
+    /// The result of the call `ty` of `method_name` on `ref_class`. A call that passes its own
+    /// block reads that block's value where the callee returns its block's value; other calls
+    /// read the block values merged over the callers.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_method_return_ref(
+        &self,
+        class_name: &str,
+        ty: &Type,
+        (ref_class, method_name): (Sym, Sym),
+        own_block: Option<&Type>,
+        depth: usize,
+        memo: &mut DeferredMemo,
+        visiting: &mut DeferredVisiting,
+    ) -> Type {
+        let ref_class = &ref_class;
+        let method_name = &method_name;
+        let mut found_definition = false;
+        for singleton in [false, true] {
+            if let Some((owner, is_singleton)) =
+                self.first_method_call_owner_cached(ref_class, method_name, singleton)
+            {
+                let Some(data) = self.class_data.get(owner.as_ref()) else {
+                    continue;
+                };
+                let Some(method) =
+                    Self::method_for_lookup_kind(data, method_name, Some(is_singleton))
+                else {
+                    continue;
+                };
+                found_definition = true;
+                if Self::rbs_overload_returns_disagree(&method.rbs_method_types) {
+                    return Type::Untyped;
+                }
+                let unknown_arguments =
+                    self.returned_unknown_arguments(*ref_class, owner.as_ref(), method);
+                let raw_return = unknown_arguments
+                    .as_ref()
+                    .map_or(&method.raw_return_type, |(raw, _)| *raw);
+                // The call's own block is read once the callee's own references resolve, so the
+                // callee's parameters do not bind it.
+                let raw_with_block = match own_block {
+                    Some(_) => raw_return.clone(),
+                    None => self.resolve_block_return_refs(owner.as_ref(), method, raw_return),
+                };
+                let raw = Self::without_return_position_self_ref(
+                    self.resolve_deferred_refs_depth(
+                        owner.as_ref(),
+                        is_singleton,
+                        &raw_with_block,
+                        depth + 1,
+                        memo,
+                        visiting,
+                    ),
+                    ty,
+                );
+                // `resolve_param_refs_from_resolved` reads `params` only at a reachable
+                // `ParamRef`/`KeywordParamRef`, which is exactly what
+                // `type_contains_param_ref` detects, so resolving the owner's params is
+                // pure waste otherwise.
+                let mut params = if Self::type_contains_param_ref(&raw) {
+                    self.resolve_params(owner.as_ref(), method)
+                } else {
+                    Vec::new()
+                };
+                if let Some((_, unknown)) = &unknown_arguments {
+                    for param in &mut params {
+                        if unknown.contains(&param.name) {
+                            param.param_type = Type::Untyped;
+                        }
+                    }
+                }
+                let mut resolved = self.resolve_param_refs_from_resolved(&raw, &params);
+                if let Some(block) = own_block {
+                    resolved = Self::substitute_block_return_refs(&resolved, &|| block.clone());
+                }
+                if resolved != Type::Untyped {
+                    return self.bind_instance_outside_ref_class(class_name, ref_class, resolved);
+                }
+                if let Some(ivar_ty) =
+                    self.resolve_attr_reader_return_type(owner.as_ref(), method_name, is_singleton)
+                {
+                    return ivar_ty;
+                }
+                // An instance method that stays unknown is not answered by a same-named class-object method.
+                if !singleton && !is_singleton {
+                    break;
+                }
+            }
+        }
+        let subclass_return = self.lookup_method_return_type_in_subclasses(ref_class, method_name);
+        if let Some(ret) = &subclass_return
+            && !matches!(ret, Type::MethodReturnRef(..) | Type::BlockCallRef(..))
+        {
+            let resolved =
+                self.resolve_deferred_refs_depth(ref_class, false, ret, depth + 1, memo, visiting);
+            if resolved != Type::Untyped {
+                return resolved;
+            }
+        }
+        // A module's self call reaches the method through the classes that include it.
+        if !found_definition
+            && let Some(ret) =
+                self.lookup_method_return_type_via_including_classes(ref_class, method_name)
+        {
+            let resolved =
+                self.resolve_deferred_refs_depth(ref_class, false, &ret, depth + 1, memo, visiting);
+            if resolved != Type::Untyped {
+                return resolved;
+            }
+        }
+        if !found_definition
+            && subclass_return.is_none()
+            && self.is_inferring_method_body(*ref_class, *method_name)
+        {
+            // The body being inferred reaches itself through a callee (mutual
+            // recursion). It is not registered yet, so keep the reference for the
+            // global fixpoint instead of fixing it to `untyped`.
+            return ty.clone();
+        }
+        Type::Untyped
+    }
+
     fn resolve_deferred_ref_node(
         &self,
         class_name: &str,
@@ -11291,120 +11478,46 @@ impl TypeRegistry {
                 }
             }
             Type::KeywordParamRef(_) => ty.clone(),
-            Type::MethodReturnRef(ref_class, method_name) => {
-                let mut found_definition = false;
-                for singleton in [false, true] {
-                    if let Some((owner, is_singleton)) =
-                        self.first_method_call_owner_cached(ref_class, method_name, singleton)
-                    {
-                        let Some(data) = self.class_data.get(owner.as_ref()) else {
-                            continue;
-                        };
-                        let Some(method) =
-                            Self::method_for_lookup_kind(data, method_name, Some(is_singleton))
-                        else {
-                            continue;
-                        };
-                        found_definition = true;
-                        if Self::rbs_overload_returns_disagree(&method.rbs_method_types) {
-                            return Type::Untyped;
-                        }
-                        let unknown_arguments =
-                            self.returned_unknown_arguments(*ref_class, owner.as_ref(), method);
-                        let raw_return = unknown_arguments
-                            .as_ref()
-                            .map_or(&method.raw_return_type, |(raw, _)| *raw);
-                        let raw_with_block =
-                            self.resolve_block_return_refs(owner.as_ref(), method, raw_return);
-                        let raw = Self::without_return_position_self_ref(
-                            self.resolve_deferred_refs_depth(
-                                owner.as_ref(),
-                                is_singleton,
-                                &raw_with_block,
-                                depth + 1,
-                                memo,
-                                visiting,
-                            ),
-                            ty,
-                        );
-                        // `resolve_param_refs_from_resolved` reads `params` only at a reachable
-                        // `ParamRef`/`KeywordParamRef`, which is exactly what
-                        // `type_contains_param_ref` detects, so resolving the owner's params is
-                        // pure waste otherwise.
-                        let mut params = if Self::type_contains_param_ref(&raw) {
-                            self.resolve_params(owner.as_ref(), method)
-                        } else {
-                            Vec::new()
-                        };
-                        if let Some((_, unknown)) = &unknown_arguments {
-                            for param in &mut params {
-                                if unknown.contains(&param.name) {
-                                    param.param_type = Type::Untyped;
-                                }
-                            }
-                        }
-                        let resolved = self.resolve_param_refs_from_resolved(&raw, &params);
-                        if resolved != Type::Untyped {
-                            return self
-                                .bind_instance_outside_ref_class(class_name, ref_class, resolved);
-                        }
-                        if let Some(ivar_ty) = self.resolve_attr_reader_return_type(
-                            owner.as_ref(),
-                            method_name,
-                            is_singleton,
-                        ) {
-                            return ivar_ty;
-                        }
-                        // An instance method that stays unknown is not answered by a same-named class-object method.
-                        if !singleton && !is_singleton {
-                            break;
-                        }
-                    }
-                }
-                let subclass_return =
-                    self.lookup_method_return_type_in_subclasses(ref_class, method_name);
-                if let Some(ret) = &subclass_return
-                    && !matches!(ret, Type::MethodReturnRef(..))
-                {
-                    let resolved = self.resolve_deferred_refs_depth(
-                        ref_class,
-                        false,
-                        ret,
-                        depth + 1,
-                        memo,
-                        visiting,
-                    );
-                    if resolved != Type::Untyped {
-                        return resolved;
-                    }
-                }
-                // A module's self call reaches the method through the classes that include it.
-                if !found_definition
-                    && let Some(ret) =
-                        self.lookup_method_return_type_via_including_classes(ref_class, method_name)
-                {
-                    let resolved = self.resolve_deferred_refs_depth(
-                        ref_class,
-                        false,
-                        &ret,
-                        depth + 1,
-                        memo,
-                        visiting,
-                    );
-                    if resolved != Type::Untyped {
-                        return resolved;
-                    }
-                }
-                if !found_definition
-                    && subclass_return.is_none()
-                    && self.is_inferring_method_body(*ref_class, *method_name)
-                {
-                    // The body being inferred reaches itself through a callee (mutual
-                    // recursion). It is not registered yet, so keep the reference for the
-                    // global fixpoint instead of fixing it to `untyped`.
-                    return ty.clone();
-                }
-                Type::Untyped
+            Type::MethodReturnRef(ref_class, method_name) => self.resolve_method_return_ref(
+                class_name,
+                ty,
+                (*ref_class, *method_name),
+                None,
+                depth,
+                memo,
+                visiting,
+            ),
+            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => self
+                .resolve_deferred_refs_depth(
+                    class_name,
+                    singleton_context,
+                    call,
+                    depth + 1,
+                    memo,
+                    visiting,
+                ),
+            Type::BlockCallRef(call, block) => {
+                let Type::MethodReturnRef(ref_class, method_name) = &**call else {
+                    return Type::Untyped;
+                };
+                // The block's references belong to the caller.
+                let block = self.resolve_deferred_refs_depth(
+                    class_name,
+                    singleton_context,
+                    block,
+                    depth + 1,
+                    memo,
+                    visiting,
+                );
+                self.resolve_method_return_ref(
+                    class_name,
+                    call,
+                    (*ref_class, *method_name),
+                    Some(&block),
+                    depth,
+                    memo,
+                    visiting,
+                )
             }
             Type::ReceiverMethodRef(receiver_type, method_name) => {
                 let resolved_receiver = self.resolve_deferred_refs_depth(
@@ -12211,6 +12324,10 @@ impl TypeRegistry {
                 Box::new(Self::substitute_self_type(receiver, receiver_type)),
                 Box::new(Self::substitute_self_type(result, receiver_type)),
             ),
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(Self::substitute_self_type(block, receiver_type)),
+            ),
             Type::Record(fields) => Type::Record(
                 fields
                     .iter()
@@ -12238,7 +12355,8 @@ impl TypeRegistry {
             | Type::TruthyProjection(..)
             | Type::FalsyProjection(..)
             | Type::NonNilProjection(..)
-            | Type::DeferredSafeNavigation(..) => false,
+            | Type::DeferredSafeNavigation(..)
+            | Type::BlockCallRef(..) => false,
             Type::MethodReturnRef(..) => !resolve_method_return_refs,
             Type::Intersection(parts) | Type::Tuple(parts) => parts
                 .iter()
@@ -12278,7 +12396,8 @@ impl TypeRegistry {
                 *name == method_name
                     || Self::type_contains_receiver_method_ref(receiver, method_name)
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_receiver_method_ref(receiver, method_name)
                     || Self::type_contains_receiver_method_ref(result, method_name)
             }
@@ -12369,6 +12488,28 @@ impl TypeRegistry {
         visiting: &mut FxHashSet<(String, String, bool)>,
     ) -> Type {
         match ty {
+            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+                self.resolve_call_site_type_from_caller_context(call_site, call, visiting)
+            }
+            Type::BlockCallRef(call, block) => {
+                let Type::MethodReturnRef(class_name, method_name) = &**call else {
+                    return ty.clone();
+                };
+                let block =
+                    self.resolve_call_site_type_from_caller_context(call_site, block, visiting);
+                let walked = Type::BlockCallRef(call.clone(), Box::new(block));
+                let key = (class_name.to_string(), method_name.to_string(), false);
+                if !visiting.insert(key.clone()) {
+                    return walked;
+                }
+                let resolved = self.resolve_deferred_refs_for_context(class_name, false, &walked);
+                visiting.remove(&key);
+                if Self::is_concrete_for_global_resolve(&resolved) {
+                    resolved
+                } else {
+                    walked
+                }
+            }
             Type::MethodReturnRef(class_name, method_name) => {
                 let key = (class_name.to_string(), method_name.to_string(), false);
                 if !visiting.insert(key.clone()) {
@@ -13732,6 +13873,9 @@ impl TypeRegistry {
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::DeferredSafeNavigation(Box::new(recurse(receiver)), Box::new(recurse(result)))
             }
+            Type::BlockCallRef(call, block) => {
+                Type::BlockCallRef(Box::new(recurse(call)), Box::new(recurse(block)))
+            }
             Type::TruthyProjection(inner) => Type::TruthyProjection(Box::new(recurse(inner))),
             Type::FalsyProjection(inner) => Type::FalsyProjection(Box::new(recurse(inner))),
             Type::NonNilProjection(inner) => Type::NonNilProjection(Box::new(recurse(inner))),
@@ -14954,7 +15098,8 @@ impl TypeRegistry {
             Type::ReceiverMethodRef(receiver_type, _) => {
                 Self::type_contains_param_ref(receiver_type)
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_param_ref(receiver) || Self::type_contains_param_ref(result)
             }
             Type::TruthyProjection(inner) | Type::FalsyProjection(inner) => {
@@ -15269,6 +15414,9 @@ impl TypeRegistry {
             }
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::resolve_safe_navigation(receiver, result, recur)
+            }
+            Type::BlockCallRef(call, block) => {
+                Type::BlockCallRef(call.clone(), Box::new(recur(block)))
             }
             Type::Proc(proc_type) => Type::Proc(Box::new(
                 proc_type.map_types(|return_type| recur(return_type)),

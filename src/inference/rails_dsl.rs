@@ -2093,6 +2093,7 @@ impl<'a> InferenceEngine<'a> {
                     | Type::ParamRef(_)
                     | Type::KeywordParamRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
             ) {
                 return None;
@@ -3897,6 +3898,9 @@ impl<'a> InferenceEngine<'a> {
                 .registry
                 .lookup_method_return_type(class_name, method_name)
                 .unwrap_or_else(|| ty.clone()),
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => {
+                self.resolve_delegate_target_type(call)
+            }
             Type::Union(parts) => Type::from_type_vec(
                 parts
                     .iter()
@@ -3918,6 +3922,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => true,
             other => Self::contains_nil(&other),
         }
@@ -3930,6 +3935,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => false,
             Type::Union(parts) => parts.iter().any(|part| self.delegate_target_is_known(part)),
             _ => true,

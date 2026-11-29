@@ -2826,7 +2826,8 @@ impl<'a> InferenceEngine<'a> {
             Type::ReceiverMethodRef(receiver_type, _) => {
                 Self::type_contains_call_site_param_ref(receiver_type)
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_call_site_param_ref(receiver)
                     || Self::type_contains_call_site_param_ref(result)
             }
@@ -6876,6 +6877,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::IvarRef(_)
                 | Type::GlobalVariableRef(_)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
                 | Type::BlockReturnRef
@@ -22961,7 +22963,7 @@ impl<'a> InferenceEngine<'a> {
         if open_splat.is_none()
             && matches!(
                 inner,
-                Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+                Type::MethodReturnRef(..) | Type::BlockCallRef(..) | Type::ReceiverMethodRef(..)
             )
             && Type::splat_elements(inner, &mut |ty| self.splat_to_a(ty)).is_none()
         {
@@ -26360,7 +26362,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|field| Self::type_contains_block_return_ref(&field.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_block_return_ref(receiver)
                     || Self::type_contains_block_return_ref(result)
             }
@@ -26379,6 +26382,10 @@ impl<'a> InferenceEngine<'a> {
     fn substitute_block_return_ref(ty: Type, block_return_type: &Type) -> Type {
         match ty {
             Type::BlockReturnRef => block_return_type.clone(),
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call,
+                Box::new(Self::substitute_block_return_ref(*block, block_return_type)),
+            ),
             Type::Union(parts) => Type::from_type_vec_preserve_untyped(
                 parts
                     .into_iter()
@@ -30372,7 +30379,7 @@ impl<'a> InferenceEngine<'a> {
                     .and_then(|subject| self.resolve_subject_input_type(class_name, scope, subject))
                     .map(|ty| {
                         // A pure reader stays deferred only while other writers can still add types.
-                        if matches!(ty, Type::MethodReturnRef(..)) {
+                        if matches!(ty, Type::MethodReturnRef(..) | Type::BlockCallRef(..)) {
                             ty
                         } else {
                             self.resolve_receiver_method_refs(&ty)
@@ -32976,6 +32983,14 @@ impl<'a> InferenceEngine<'a> {
                                 block
                             })
                         };
+                        let own_block_return = block
+                            .as_ref()
+                            .filter(|_| {
+                                call_node
+                                    .block()
+                                    .is_some_and(|block| block.as_block_node().is_some())
+                            })
+                            .map(|block| block.return_type.clone());
                         let arg_types_for_resolve = arg_types.clone();
                         let kw_types_for_resolve = kw_types.clone();
                         let forwarded_block = (block.is_none()
@@ -33248,7 +33263,9 @@ impl<'a> InferenceEngine<'a> {
                                 && direct != Type::Untyped
                                 && !matches!(
                                     &direct,
-                                    Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+                                    Type::MethodReturnRef(..)
+                                        | Type::BlockCallRef(..)
+                                        | Type::ReceiverMethodRef(..)
                                 )
                                 && Self::is_concrete(&direct)
                             {
@@ -33267,7 +33284,12 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
 
-                        Type::MethodReturnRef(class_name.into(), method_name.clone().into())
+                        let call =
+                            Type::MethodReturnRef(class_name.into(), method_name.clone().into());
+                        match own_block_return {
+                            Some(block) => Type::BlockCallRef(Box::new(call), Box::new(block)),
+                            None => call,
+                        }
                     };
                     let result = Self::include_optional_control_type(result, &block_break_type);
                     let result = Self::override_result_with_self_fact(
@@ -36213,7 +36235,7 @@ impl<'a> InferenceEngine<'a> {
                     .and_then(|subject| self.resolve_subject_input_type(class_name, scope, subject))
                     .map(|ty| {
                         // A pure reader stays deferred only while other writers can still add types.
-                        if matches!(ty, Type::MethodReturnRef(..)) {
+                        if matches!(ty, Type::MethodReturnRef(..) | Type::BlockCallRef(..)) {
                             ty
                         } else {
                             self.resolve_receiver_method_refs(&ty)
@@ -42922,6 +42944,7 @@ impl<'a> InferenceEngine<'a> {
                                             | Type::ParamRef(_)
                                             | Type::KeywordParamRef(_)
                                             | Type::MethodReturnRef(..)
+                                            | Type::BlockCallRef(..)
                                             | Type::ReceiverMethodRef(..)
                                     )
                             )
@@ -53753,6 +53776,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::SplatRef(_) => true,
             // A flow projection of a deferred value is still unknown until the call site.
             Type::NonNilProjection(inner)
@@ -54633,7 +54657,9 @@ impl<'a> InferenceEngine<'a> {
         if sym_return_type != Type::Untyped
             && !matches!(
                 sym_return_type,
-                Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _)
+                Type::ReceiverMethodRef(_, _)
+                    | Type::MethodReturnRef(_, _)
+                    | Type::BlockCallRef(..)
             )
         {
             return sym_return_type;
@@ -55370,6 +55396,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::PatternIndexRef(_, _)
             | Type::PatternRestRef(_)
@@ -56027,6 +56054,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _) => true,
@@ -56492,7 +56520,10 @@ impl<'a> InferenceEngine<'a> {
         // cannot show that.
         if matches!(
             forwarded_receiver,
-            Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..) | Type::Untyped
+            Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
+                | Type::ReceiverMethodRef(..)
+                | Type::Untyped
         ) {
             return None;
         }
@@ -58615,6 +58646,9 @@ impl<'a> InferenceEngine<'a> {
                     Some(ty) => self.try_resolve_receiver_inline_depth(class_name, &ty, depth + 1),
                 }
             }
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => {
+                self.try_resolve_receiver_inline_depth(class_name, call, depth + 1)
+            }
             Type::MethodReturnRef(ref_class, method_name) => {
                 if let Some(ty) =
                     self.registry
@@ -58649,6 +58683,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::KeywordParamRef(_)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::PatternIndexRef(_, _)
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternRestRef(_)
@@ -58799,7 +58834,8 @@ impl<'a> InferenceEngine<'a> {
                 | Type::TruthyProjection(inner)
                 | Type::FalsyProjection(inner)
                 | Type::NonNilProjection(inner) => collect_params(inner, positional, keywords),
-                Type::DeferredSafeNavigation(receiver, result) => {
+                Type::DeferredSafeNavigation(receiver, result)
+                | Type::BlockCallRef(receiver, result) => {
                     collect_params(receiver, positional, keywords);
                     collect_params(result, positional, keywords);
                 }
@@ -58960,9 +58996,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields.iter().any(|field| contains(&field.value)),
             Type::Generic { args, .. } => args.iter().any(contains),
             Type::Proc(proc_type) => contains(&proc_type.return_type),
-            Type::DeferredSafeNavigation(receiver, result) => {
-                contains(receiver) || contains(result)
-            }
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => contains(receiver) || contains(result),
             _ => false,
         }
     }
@@ -58971,7 +59006,7 @@ impl<'a> InferenceEngine<'a> {
     /// A call on a parameter alone (`param.make`) waits for the callers instead.
     fn type_contains_method_reference(ty: &Type) -> bool {
         match ty {
-            Type::MethodReturnRef(..) => true,
+            Type::MethodReturnRef(..) | Type::BlockCallRef(..) => true,
             Type::ReceiverMethodRef(receiver, _) => match receiver.as_ref() {
                 Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::IvarRef(_) => false,
                 Type::ReceiverMethodRef(..) | Type::Union(_) => {
@@ -59458,6 +59493,7 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::ReceiverMethodRef(_, _)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::PatternIndexRef(_, _)
             | Type::PatternKeyRef(_, _)
             | Type::PatternRestRef(_)
@@ -59769,6 +59805,7 @@ impl<'a> InferenceEngine<'a> {
         match ty {
             Type::Union(parts) => parts.iter().any(Self::resolution_can_yield_unknown_arm),
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
@@ -59904,6 +59941,7 @@ impl<'a> InferenceEngine<'a> {
     fn receiver_resolution_is_identity(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
@@ -59959,6 +59997,7 @@ impl<'a> InferenceEngine<'a> {
         let key = matches!(
             ty,
             Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(..)
                 | Type::DeferredSafeNavigation(..)
         )
@@ -59972,6 +60011,14 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         let resolved = match ty {
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => self
+                .resolve_receiver_method_refs_depth(
+                    call,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    preserve_untyped,
+                ),
             Type::MethodReturnRef(class_name, method_name) => {
                 self.ensure_class_available(class_name);
                 let resolved = self
@@ -60062,6 +60109,16 @@ impl<'a> InferenceEngine<'a> {
                     Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
                 }
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_receiver_method_refs_depth(
+                    block,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    preserve_untyped,
+                )),
+            ),
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_receiver_method_refs_depth(
@@ -60328,6 +60385,13 @@ impl<'a> InferenceEngine<'a> {
             return ty.clone();
         }
         let resolved = match ty {
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => self
+                .resolve_receiver_method_refs_for_destructuring_depth(
+                    call,
+                    depth + 1,
+                    memo,
+                    visiting,
+                ),
             Type::MethodReturnRef(class_name, method_name) => {
                 self.ensure_class_available(class_name);
                 let resolved = self
@@ -60379,6 +60443,15 @@ impl<'a> InferenceEngine<'a> {
                     Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
                 }
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_receiver_method_refs_for_destructuring_depth(
+                    block,
+                    depth + 1,
+                    memo,
+                    visiting,
+                )),
+            ),
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_receiver_method_refs_for_destructuring_depth(
@@ -60576,6 +60649,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -60664,6 +60738,7 @@ impl<'a> InferenceEngine<'a> {
             Type::MethodReturnRef(class_name, method_name) => !self
                 .registry
                 .has_any_method_variant(class_name.as_str(), method_name.as_str()),
+            Type::BlockCallRef(call, _) => self.waits_on_later_definition(call),
             _ => false,
         }
     }
@@ -60671,6 +60746,7 @@ impl<'a> InferenceEngine<'a> {
     fn type_contains_receiver_resolution_ref(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => parts
@@ -60730,7 +60806,10 @@ impl<'a> InferenceEngine<'a> {
 
         let is_unresolved = matches!(
             return_type,
-            Type::Untyped | Type::MethodReturnRef(_, _) | Type::ReceiverMethodRef(_, _)
+            Type::Untyped
+                | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
+                | Type::ReceiverMethodRef(_, _)
         );
         if !is_unresolved {
             return false;
@@ -60790,6 +60869,7 @@ impl<'a> InferenceEngine<'a> {
                     || method == "authorize"
                     || method == "authorize!"
             }
+            Type::BlockCallRef(call, _) => self.return_type_is_controller_void(class_name, call),
             Type::Union(parts) => parts
                 .iter()
                 .all(|t| self.return_type_is_controller_void(class_name, t)),
@@ -63527,6 +63607,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::PatternIndexRef(_, _)
             | Type::PatternRestRef(_)
@@ -66932,6 +67013,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _) => out.push(ty.clone()),
@@ -66963,6 +67045,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -66990,6 +67073,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -69119,6 +69203,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::GlobalVariableRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::SplatRef(_) => None,
             other => Some(other.clone()),
         }
@@ -69239,7 +69324,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(..)
             | Type::GlobalVariableRef(_)
             | Type::IvarRef(_)
-            | Type::MethodReturnRef(..) => true,
+            | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => {
                 parts.iter().any(Self::type_needs_backward_propagation)
             }
@@ -69283,7 +69369,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|f| Self::type_contains_unresolved_pattern_ref(&f.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_unresolved_pattern_ref(receiver)
                     || Self::type_contains_unresolved_pattern_ref(result)
             }
@@ -69309,7 +69396,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|f| Self::type_contains_pattern_ref(&f.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_pattern_ref(receiver) || Self::type_contains_pattern_ref(result)
             }
             _ => false,
