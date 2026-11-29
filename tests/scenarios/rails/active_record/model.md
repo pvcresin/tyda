@@ -1773,3 +1773,42 @@ class Report
   def label: -> "label"
 end
 ```
+
+## Batch methods return nil with a block and an enumerator without one
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+```ruby
+class ActiveRecord::Base; end
+
+class Item < ActiveRecord::Base
+  def self.each_item = find_each { |item| item }
+
+  def self.each_open = where(open: true).find_each { |item| item }
+
+  def self.each_batch = where(open: true).find_in_batches { |batch| batch }
+
+  def self.each_relation = where(open: true).in_batches { |relation| relation }
+
+  def self.enumerator = where(open: true).find_each
+end
+```
+
+### result
+
+```rbs
+class ActiveRecord::Base
+end
+
+class Item < ActiveRecord::Base
+  def self.each_item: -> nil
+  def self.each_open: -> nil
+  def self.each_batch: -> nil
+  def self.each_relation: -> nil
+  def self.enumerator: -> Enumerator[Item]
+end
+```

@@ -2179,18 +2179,21 @@ impl<'a> InferenceEngine<'a> {
         {
             return block_return.cloned();
         }
-        if !matches!(method_name, "find_each" | "find_in_batches" | "in_batches") {
-            return None;
-        }
-        if Self::active_record_relation_element_type(receiver_type).is_some() {
-            return Some(Type::Untyped);
-        }
-        if let Type::Singleton(name) = receiver_type
-            && self.is_active_record_model_class(name)
-        {
-            return Some(Type::Untyped);
-        }
-        None
+        use crate::rails::relation_api;
+        // A model whose base class is in a later file is known by the methods its class body
+        // registered for the Active Record API.
+        let model_class = |name: &Sym| {
+            self.is_active_record_model_class(name)
+                || self
+                    .registry
+                    .registered_active_record_method(name.as_str(), method_name)
+        };
+        let receiver = match receiver_type {
+            Type::Singleton(name) if model_class(name) => relation_api::Receiver::Model,
+            _ => relation_api::Receiver::of_relation(receiver_type)?,
+        };
+        let method = relation_api::lookup(method_name, receiver)?;
+        (method.block == relation_api::BlockForm::Nil).then_some(Type::Nil)
     }
 
     pub(super) fn synthetic_active_record_method_sig(

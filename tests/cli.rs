@@ -280,6 +280,52 @@ fn include_synthetic_methods_renders_active_record_find_overloads() {
 }
 
 #[test]
+fn batch_methods_with_a_block_return_nil_across_files() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let root = dir.path();
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write file");
+    };
+    write(
+        "Gemfile.lock",
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    activerecord (8.0.4)\n    rails (8.0.4)\n\nDEPENDENCIES\n  rails\n",
+    );
+    // The caller sorts before the models, so the model class is known only after the merge.
+    write(
+        "app/lib/a_feeds.rb",
+        "class AFeeds\n  def each_list = List.where(x: 1).find_each { |list| list }\n  \
+         def each_model = List.find_each { |list| list }\n  \
+         def batches = List.in_batches { |batch| batch }\n  \
+         def enumerator = List.where(x: 1).find_each\nend\n",
+    );
+    write(
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+    );
+    write(
+        "app/models/list.rb",
+        "class List < ApplicationRecord\nend\n",
+    );
+
+    let output = tyda_bin().arg(root).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "def each_list: -> nil",
+        "def each_model: -> nil",
+        "def batches: -> nil",
+        "def enumerator: -> Enumerator[List]",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "expected `{expected}`, got: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn analyze_renders_struct_in_default_compact_scan() {
     // Regression: the default (non-verbose) CLI renders the workspace registry
     // built by the compact scan, whose `retain_file_facts` keeps a class only

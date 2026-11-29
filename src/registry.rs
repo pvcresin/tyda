@@ -10361,6 +10361,21 @@ impl TypeRegistry {
             // The callee's block return reads this call's own block, which the round-based
             // resolution of method returns does not track.
             Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+                if let Type::ReceiverMethodRef(receiver, method_name) = &**call {
+                    let receiver = self.resolve_global_refs(
+                        context_class,
+                        receiver,
+                        visiting,
+                        memo,
+                        depth + 1,
+                        budget,
+                    );
+                    if let Some(result) =
+                        self.active_record_block_call_return(&receiver, method_name.as_str())
+                    {
+                        return result;
+                    }
+                }
                 self.resolve_global_refs(context_class, call, visiting, memo, depth + 1, budget)
             }
             Type::BlockCallRef(..) => {
@@ -11487,15 +11502,31 @@ impl TypeRegistry {
                 memo,
                 visiting,
             ),
-            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => self
-                .resolve_deferred_refs_depth(
+            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+                if let Type::ReceiverMethodRef(receiver, method_name) = &**call {
+                    let receiver = self.resolve_deferred_refs_depth(
+                        class_name,
+                        singleton_context,
+                        receiver,
+                        depth + 1,
+                        memo,
+                        visiting,
+                    );
+                    if let Some(result) =
+                        self.active_record_block_call_return(&receiver, method_name.as_str())
+                    {
+                        return result;
+                    }
+                }
+                self.resolve_deferred_refs_depth(
                     class_name,
                     singleton_context,
                     call,
                     depth + 1,
                     memo,
                     visiting,
-                ),
+                )
+            }
             Type::BlockCallRef(call, block) => {
                 let Type::MethodReturnRef(ref_class, method_name) = &**call else {
                     return Type::Untyped;
@@ -12060,6 +12091,36 @@ impl TypeRegistry {
             model,
             || self.active_record_primary_key_type(model),
         ))
+    }
+
+    /// The block form of an Active Record method whose result differs with a block
+    /// (`find_each { }` is nil). A model class is known by the methods its class body
+    /// registered for the Active Record API.
+    fn active_record_block_call_return(&self, receiver: &Type, method_name: &str) -> Option<Type> {
+        use crate::rails::relation_api;
+        let kind = match receiver {
+            Type::Singleton(name) if self.registered_active_record_method(name, method_name) => {
+                relation_api::Receiver::Model
+            }
+            _ => relation_api::Receiver::of_relation(receiver)?,
+        };
+        let method = relation_api::lookup(method_name, kind)
+            .filter(|method| self.rails_at_least(method.since.0, method.since.1))?;
+        (method.block == relation_api::BlockForm::Nil).then_some(Type::Nil)
+    }
+
+    /// Whether the class object answers `method_name` with a method a class body registered
+    /// for the Active Record API, on the class itself or an ancestor.
+    pub(crate) fn registered_active_record_method(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> bool {
+        self.first_method_call_owner_cached(class_name, method_name, true)
+            .and_then(|(owner, is_singleton)| {
+                self.lookup_method_def(owner.as_ref(), method_name, is_singleton)
+            })
+            .is_some_and(|method| method.origin.is_synthetic_dsl())
     }
 
     fn rails_string_method_return(&self, receiver: &Type, method_name: &str) -> Option<Type> {

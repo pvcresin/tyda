@@ -33089,6 +33089,17 @@ impl<'a> InferenceEngine<'a> {
                         if let Some(block_result) = user_defined_block_call_result {
                             break 'no_recv block_result;
                         }
+                        if call_node.block().is_some()
+                            && !self_overridden
+                            && let Some(framework_result) = self
+                                .synthetic_active_record_block_method_return(
+                                    &implicit_self_type,
+                                    &method_name,
+                                    own_block_return.as_ref(),
+                                )
+                        {
+                            break 'no_recv framework_result;
+                        }
                         // A block call that reaches a declared core method resolves through its
                         // signature; a source method, or one defined later, has its own rules.
                         if call_node.block().is_some() {
@@ -35189,27 +35200,33 @@ impl<'a> InferenceEngine<'a> {
                                     self.block_pass_chain = BlockPassChain::Bound;
                                 }
                             }
-                            let generic_result = self.resolve_block_call_generic(
-                                class_name,
-                                &call_node,
-                                &safe_nav_receiver_type,
-                                &method_name,
-                                parse_result,
-                                scope,
-                            );
+                            // The block form of a framework method can differ from the blockless
+                            // signature the generic dispatch reads (`find_each { }` is nil).
+                            let framework_block_result = self
+                                .synthetic_active_record_block_method_return(
+                                    &safe_nav_receiver_type,
+                                    &method_name,
+                                    own_block_return.as_ref(),
+                                );
+                            let generic_result = if framework_block_result.is_some() {
+                                None
+                            } else {
+                                self.resolve_block_call_generic(
+                                    class_name,
+                                    &call_node,
+                                    &safe_nav_receiver_type,
+                                    &method_name,
+                                    parse_result,
+                                    scope,
+                                )
+                            };
                             self.block_pass_chain = outer_chain;
                             self.unbound_block_return = None;
                             if let Some(block_result) = generic_result {
                                 break 'recv wrap(block_result);
                             }
-                            if let Some(batch_result) = self
-                                .synthetic_active_record_block_method_return(
-                                    &safe_nav_receiver_type,
-                                    &method_name,
-                                    own_block_return.as_ref(),
-                                )
-                            {
-                                break 'recv wrap(batch_result);
+                            if let Some(framework_result) = framework_block_result {
+                                break 'recv wrap(framework_result);
                             }
                         } else {
                             if matches!(method_name.as_str(), "inject" | "reduce")
@@ -35894,10 +35911,19 @@ impl<'a> InferenceEngine<'a> {
                                 )
                             })
                         } else {
-                            Type::ReceiverMethodRef(
+                            let call = Type::ReceiverMethodRef(
                                 Box::new(safe_nav_receiver_type.clone()),
                                 Sym::new(&method_name),
-                            )
+                            );
+                            // The receiver may turn out to be a relation whose block form
+                            // differs from the blockless one (`find_each { }`).
+                            if call_node.block().is_some()
+                                && crate::rails::relation_api::returns_nil_with_block(&method_name)
+                            {
+                                Type::BlockCallRef(Box::new(call), Box::new(Type::Untyped))
+                            } else {
+                                call
+                            }
                         };
                         wrap(result)
                     };
