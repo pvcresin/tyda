@@ -13528,6 +13528,18 @@ impl TypeRegistry {
         &self.file_contribution_method_names
     }
 
+    /// Forgets the superclass an external declaration gave `class_name`, for a class another
+    /// declaration owns.
+    pub fn clear_superclass(&mut self, class_name: &str) {
+        if self
+            .class_data
+            .get(class_name)
+            .is_some_and(|data| data.superclass.is_some())
+        {
+            self.class_data_mut(class_name).superclass = None;
+        }
+    }
+
     pub fn set_superclass(&mut self, class_name: &str, superclass: &str) {
         self.set_superclass_with_absolute(class_name, superclass, superclass.starts_with("::"));
     }
