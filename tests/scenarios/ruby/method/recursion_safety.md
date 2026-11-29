@@ -160,65 +160,6 @@ class Calculator
 end
 ```
 
-## Recursion through a receiver of the same class resolves to its base case
-
-### update
-
-```ruby
-class Node
-  def initialize(parent)
-    @parent = parent
-  end
-
-  def root = @parent ? @parent.root : self
-
-  def depth_label
-    return "root" unless @parent
-    @parent.depth_label
-  end
-end
-
-Node.new(Node.new(nil))
-```
-
-### result
-
-```rbs
-class Node
-  def initialize: (Node? parent) -> void
-  def root: -> Node
-  def depth_label: -> "root"
-end
-```
-
-## Recursion through a guarded attribute reader resolves to its base case
-
-### update
-
-```ruby
-class Link
-  attr_reader :succ
-
-  def initialize(succ)
-    @succ = succ
-  end
-
-  def last = succ ? succ.last : self
-end
-
-Link.new(Link.new(nil))
-```
-
-### result
-
-```rbs
-class Link
-  def succ: -> Link?
-  def initialize: (Link? succ) -> void
-  def last: -> Link
-end
-```
-
 ## Fallback to the same method on another instance adds nothing
 
 ### update

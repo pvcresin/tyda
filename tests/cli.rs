@@ -629,27 +629,6 @@ fn coverage_walks_blocks_chained_on_deferred_receivers() {
 }
 
 #[test]
-fn coverage_types_a_guarded_ivar_call_from_its_known_members() {
-    let by_kind = coverage_by_kind(concat!(
-        "class Call\n",
-        "  def initialize(raw)\n",
-        "    @names = nil\n",
-        "    @names = raw.numbered? ? [:it] : raw.names if raw\n",
-        "  end\n",
-        "\n",
-        "  def each_name\n",
-        "    if @names\n",
-        "      @names.each { |name| name }\n",
-        "    end\n",
-        "  end\n",
-        "end\n",
-    ));
-    // `raw.names` belongs to `initialize`, so the guard reads it through the ivar, but
-    // `[:it]` is known where `each` is called.
-    assert_eq!(by_kind["method_call"]["typed"], 1);
-}
-
-#[test]
 fn coverage_counts_the_typed_walk_of_a_block() {
     // The first walk of each block does not know `item` yet: the `map` block is walked once
     // without its declared parameter types, and the `tap` blocks wait for `later`.

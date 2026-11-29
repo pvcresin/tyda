@@ -66492,34 +66492,11 @@ impl<'a> InferenceEngine<'a> {
             }
             // An ivar that later methods write reads as a deferred reference, which a guard
             // narrows like any value.
-            // A stored parameter reference belongs to the method that wrote the ivar.
             NarrowSubject::Ivar(name) => scope
                 .self_facts
                 .get(name)
                 .cloned()
-                .or_else(|| {
-                    let ty = self.current_ivar_type(class_name, scope, name)?;
-                    if scope.singleton_dispatch || !Self::type_contains_call_site_param_ref(&ty) {
-                        return Some(ty);
-                    }
-                    // The members that hold no such reference are known here; the others are
-                    // read through the ivar once its writer's callers are known.
-                    let Type::Union(parts) = ty else {
-                        return None;
-                    };
-                    let mut known: Vec<Type> = parts
-                        .into_iter()
-                        .filter(|part| !Self::type_contains_call_site_param_ref(part))
-                        .collect();
-                    if known
-                        .iter()
-                        .all(|part| matches!(part, Type::Nil | Type::Untyped))
-                    {
-                        return None;
-                    }
-                    known.push(Type::IvarRef(Sym::new(name)));
-                    Some(Type::from_type_vec_preserve_untyped(known))
-                })
+                .or_else(|| self.current_ivar_type(class_name, scope, name))
                 .or_else(|| (!scope.singleton_dispatch).then(|| Type::IvarRef(Sym::new(name)))),
             NarrowSubject::SelfMethod(name) => scope.self_facts.get(name).cloned().or_else(|| {
                 if scope.singleton_dispatch {
@@ -66530,12 +66507,10 @@ impl<'a> InferenceEngine<'a> {
                 if is_reader && !self.reader_writers_are_collected(class_name, name) {
                     return Some(deferred);
                 }
-                // `untyped` here means the writes are not resolved yet, not that they never will be.
                 if is_reader
                     && let Some(ty) = self
                         .registry
                         .resolve_attr_reader_return_type(class_name, name, false)
-                    && ty != Type::Untyped
                     && !Self::contains_unresolved_ref(&ty)
                 {
                     return Some(if self.reader_has_other_writers(class_name, name) {
@@ -66547,15 +66522,11 @@ impl<'a> InferenceEngine<'a> {
                 let Some(sig) = self.registry.lookup_method_sig(class_name, name) else {
                     return Some(deferred);
                 };
-                Some(
-                    if sig.return_type == Type::Untyped
-                        || Self::contains_unresolved_ref(&sig.return_type)
-                    {
-                        deferred
-                    } else {
-                        sig.return_type
-                    },
-                )
+                Some(if Self::contains_unresolved_ref(&sig.return_type) {
+                    deferred
+                } else {
+                    sig.return_type
+                })
             }),
             NarrowSubject::SourceRead(key) => scope.self_facts.get(key).cloned(),
             NarrowSubject::HashKey(..) => None,

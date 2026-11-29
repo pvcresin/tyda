@@ -124,3 +124,32 @@ class UnreachableAndArgument
   def take: (untyped value) -> untyped
 end
 ```
+
+## A guard on an ivar from a constructor argument does not bind another method's parameter
+
+### update
+
+```ruby
+class Installer
+  def initialize(options)
+    @format = options[:format]
+  end
+
+  def name_for(filename)
+    if @format
+      "formatted"
+    else
+      filename
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class Installer
+  def initialize: (untyped options) -> void
+  def name_for: [F] (F filename) -> ("formatted" | F)
+end
+```
