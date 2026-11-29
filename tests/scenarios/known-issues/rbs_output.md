@@ -487,3 +487,29 @@ class Probe
   def by_key: (untyped key) -> Array[2 | :a]
 end
 ```
+
+## Reader written back through a conversion keeps the converted type
+
+```ruby
+class Name
+  def initialize
+    @h = "a"
+  end
+
+  attr_reader :h
+
+  def to_symbol = @h = h.to_sym
+  def to_text = @h = h.to_s + "x"
+end
+```
+
+### result
+
+```rbs
+class Name
+  def initialize: -> void
+  def h: -> (String | Symbol)
+  def to_symbol: -> Symbol
+  def to_text: -> String
+end
+```

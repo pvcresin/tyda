@@ -327,3 +327,31 @@ class Link
   def initialize: (?String href) -> void
 end
 ```
+
+## Reader whose ivar is written back from the reader keeps every write
+
+```ruby
+class Holder
+  def initialize(h) = @h = h
+
+  attr_reader :h
+
+  def copy = @h = h.dup
+  def replace(y) = @h = y
+  def read = h
+end
+
+Holder.new("s").replace(1)
+```
+
+### result
+
+```rbs
+class Holder
+  def initialize: (String h) -> void
+  def h: -> untyped
+  def copy: -> untyped
+  def replace: (Integer y) -> Integer
+  def read: -> untyped
+end
+```
