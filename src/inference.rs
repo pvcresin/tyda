@@ -26163,9 +26163,9 @@ impl<'a> InferenceEngine<'a> {
                     .collect(),
             ),
             Type::DeferredSafeNavigation(receiver, result) => {
-                let receiver = Self::substitute_block_return_ref(*receiver, block_return_type);
-                let result = Self::substitute_block_return_ref(*result, block_return_type);
-                Type::resolve_deferred_safe_navigation(receiver, result)
+                Type::resolve_safe_navigation(&receiver, &result, |part| {
+                    Self::substitute_block_return_ref(part.clone(), block_return_type)
+                })
             }
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(
                 Self::substitute_block_return_ref(*inner, block_return_type),
@@ -33242,10 +33242,7 @@ impl<'a> InferenceEngine<'a> {
                         if safe_nav_adds_nil {
                             Type::from_type_vec_preserve_untyped(vec![ty, Type::Nil])
                         } else if defer_safe_navigation {
-                            Type::DeferredSafeNavigation(
-                                Box::new(receiver_type.clone()),
-                                Box::new(ty),
-                            )
+                            Type::deferred_safe_navigation(receiver_type.clone(), ty)
                         } else {
                             ty
                         }
@@ -59819,21 +59816,15 @@ impl<'a> InferenceEngine<'a> {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_receiver_method_refs_depth(
-                    receiver_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                    preserve_untyped,
-                );
-                let resolved_result = self.resolve_receiver_method_refs_depth(
-                    result_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                    preserve_untyped,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_receiver_method_refs_depth(
+                        part,
+                        depth + 1,
+                        memo,
+                        visiting,
+                        preserve_untyped,
+                    )
+                })
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
@@ -60141,19 +60132,14 @@ impl<'a> InferenceEngine<'a> {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_receiver_method_refs_for_destructuring_depth(
-                    receiver_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                );
-                let resolved_result = self.resolve_receiver_method_refs_for_destructuring_depth(
-                    result_type,
-                    depth + 1,
-                    memo,
-                    visiting,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_receiver_method_refs_for_destructuring_depth(
+                        part,
+                        depth + 1,
+                        memo,
+                        visiting,
+                    )
+                })
             }
             Type::Union(parts) => {
                 let resolved: Vec<Type> = parts
