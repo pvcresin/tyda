@@ -5348,6 +5348,8 @@ impl<'a> InferenceEngine<'a> {
                             .push((name.clone(), before, summary.clone()));
                     }
                     self.registry.replace_ivar_type(class_name, name, summary);
+                } else {
+                    self.write_singleton_ivar_after_change(class_name, scope, name, existing, &ty);
                 }
                 // A later read in the same method sees the value after the in-place change.
                 if scope.self_facts.contains_key(name) {
@@ -5359,6 +5361,82 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         self.sync_alias_views(scope, target, &ty);
+    }
+
+    /// A singleton method may run any number of times after the class body set the ivar, so an
+    /// array it changes in place holds the elements of every version, in any number.
+    fn write_singleton_ivar_after_change(
+        &mut self,
+        class_name: &str,
+        scope: &Scope,
+        name: &str,
+        existing: &Type,
+        changed: &Type,
+    ) {
+        if !Self::union_members(changed)
+            .iter()
+            .all(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
+        {
+            return;
+        }
+        // The method's block is not known where the ivar is read.
+        let changed = Self::substitute_block_return_ref(
+            Self::ivar_value_outside_initialize(scope, changed.clone()),
+            &Type::Untyped,
+        );
+        // Other writes (`@hooks = nil` elsewhere) stay in the value.
+        let stored = self
+            .singleton_ivars
+            .get(&(class_name.to_string(), name.to_string()))
+            .map(|types| Type::from_type_vec_preserve_untyped(types.clone()))
+            .or_else(|| self.registry.lookup_singleton_ivar_type(class_name, name));
+        let before = match stored {
+            Some(stored) => Type::from_type_vec_preserve_untyped(vec![stored, existing.clone()]),
+            None => existing.clone(),
+        };
+        let summary = Self::array_after_changes_any_times(&before, changed);
+        self.singleton_ivars.insert(
+            (class_name.to_string(), name.to_string()),
+            vec![summary.clone()],
+        );
+        let exported = if Self::type_complexity(&summary) <= Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            summary
+        } else {
+            Type::Untyped
+        };
+        self.registry
+            .replace_singleton_ivar_type(class_name, name, exported);
+    }
+
+    fn union_members(ty: &Type) -> &[Type] {
+        match ty {
+            Type::Union(parts) => parts,
+            other => std::slice::from_ref(other),
+        }
+    }
+
+    /// `changed` is an array. Its elements and those of the arrays in `existing` make one
+    /// array; the other members of `existing` (`nil`) are kept.
+    fn array_after_changes_any_times(existing: &Type, changed: Type) -> Type {
+        let mut elements = Vec::new();
+        let mut others = Vec::new();
+        for part in Self::union_members(existing)
+            .iter()
+            .chain(Self::union_members(&changed))
+        {
+            match part {
+                Type::Tuple(items) => elements.extend(items.iter().cloned()),
+                Type::Array(Some(inner)) => elements.push(inner.as_ref().clone()),
+                other => others.push(other.clone()),
+            }
+        }
+        let array = if elements.is_empty() {
+            Type::Tuple(Vec::new())
+        } else {
+            Type::Array(Some(Box::new(Type::from_type_vec(elements))))
+        };
+        others.push(array);
+        Type::from_type_vec(others)
     }
 
     fn merge_exception_entries(

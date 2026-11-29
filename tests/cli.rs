@@ -440,6 +440,44 @@ end
 }
 
 #[test]
+fn known_issue_append_to_a_class_body_array_ivar_from_another_file_is_lost() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("defaults.rb"),
+        "module Hooks\n  @done ||= []\nend\n",
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("hooks.rb"),
+        r#"module Hooks
+  def self.add_done(&hook)
+    @done << hook
+    nil
+  end
+
+  class << self
+    attr_reader :done
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the file with `<<` does not know `@done`, so the append is not recorded and
+    // the reader keeps the empty tuple from the other file.
+    assert!(
+        stdout.contains("  def self.done: -> [ ]\n"),
+        "known issue fixed; drop this check and expect Array[Proc]: {stdout}"
+    );
+}
+
+#[test]
 fn reopened_core_class_header_ignores_a_stdlib_declaration_extending_it() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(

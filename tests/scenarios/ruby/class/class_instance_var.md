@@ -229,3 +229,78 @@ class A
   def self.get_class: -> "class"
 end
 ```
+
+## Singleton method append makes class body array ivar an array
+
+### update
+
+```ruby
+module Hooks
+  @before ||= []
+  @names = nil
+
+  def self.add_before(&hook)
+    @before << hook
+  end
+
+  def self.add_name(value)
+    @names ||= []
+    @names << value.to_s
+  end
+
+  class << self
+    attr_reader :before, :names
+  end
+end
+
+def hooks = Hooks.before.each { |hook| hook.call }
+```
+
+### result
+
+```rbs
+module Hooks
+  def self.add_before: () ?{ (?) -> untyped } -> [Proc]
+  def self.add_name: (untyped value) -> [untyped]
+  def self.before: -> Array[Proc]
+  def self.names: -> Array[untyped]?
+end
+
+class Object < BasicObject
+  def hooks: -> Array[Proc]
+end
+```
+
+## Singleton method append reaches class body array ivar from another file
+
+### update
+
+### file: lib/hooks/defaults.rb
+
+```ruby
+module Hooks
+  @done ||= []
+end
+```
+
+```ruby
+module Hooks
+  def self.add_done(&hook)
+    @done << hook
+    nil
+  end
+
+  class << self
+    attr_reader :done
+  end
+end
+```
+
+### result
+
+```rbs
+module Hooks
+  def self.add_done: () ?{ (?) -> untyped } -> nil
+  def self.done: -> Array[Proc]
+end
+```
