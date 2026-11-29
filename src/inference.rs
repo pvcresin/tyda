@@ -46,6 +46,8 @@ use self_effects::{SelfFactEffect, SelfWriteSummaries, SelfWrites};
 mod deps;
 mod dsl_patterns;
 mod hash_key_flow;
+mod local_map;
+use local_map::LocalMap;
 pub(crate) mod hover;
 mod macro_forwarding;
 mod method_tables;
@@ -1892,7 +1894,7 @@ impl Default for InferenceEngine<'_> {
 
 #[derive(Debug, Default, Clone)]
 struct ExceptionEntry {
-    locals: HashMap<String, Type>,
+    locals: LocalMap<Type>,
     exception_type: Option<Type>,
     has_unknown_exception: bool,
 }
@@ -1902,7 +1904,14 @@ struct JumpTargets {
     break_types: Vec<Type>,
     next_locals: Option<Arc<HashMap<String, Type>>>,
     break_locals: Option<Arc<HashMap<String, Type>>>,
-    jump_entry_locals: Option<Arc<HashMap<String, Type>>>,
+    jump_entry_locals: Option<LocalMap<Type>>,
+}
+
+/// `return`, `next` and `break` values a scope has collected so far.
+struct ControlOutputs {
+    return_types: Vec<Type>,
+    next_types: Vec<Type>,
+    break_types: Vec<Type>,
 }
 
 #[derive(Clone, Copy)]
@@ -1919,9 +1928,9 @@ struct CaseWhenClassTarget {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Scope {
-    locals: Arc<HashMap<String, Type>>,
+    locals: LocalMap<Type>,
     aliases: Arc<HashMap<String, AliasTarget>>,
-    definitions: Arc<HashMap<String, SourceLocation>>,
+    definitions: LocalMap<SourceLocation>,
     return_types: Vec<Type>,
     next_types: Vec<Type>,
     break_types: Vec<Type>,
@@ -1943,7 +1952,7 @@ pub(crate) struct Scope {
     break_locals: Option<Arc<HashMap<String, Type>>>,
     /// Locals when the innermost loop or block was entered. A local still holding that value
     /// at a jump adds nothing the usual loop join does not already have.
-    jump_entry_locals: Option<Arc<HashMap<String, Type>>>,
+    jump_entry_locals: Option<LocalMap<Type>>,
     enumerator_yielder_names: Arc<HashSet<String>>,
     enumerator_yielded_types: Vec<Type>,
     loop_depth: usize,
@@ -2165,7 +2174,7 @@ type RbsRelationCache = HashMap<(usize, Type), bool>;
 fn union_jump_locals(
     left: Option<&Arc<HashMap<String, Type>>>,
     right: Option<&Arc<HashMap<String, Type>>>,
-    entry: Option<&Arc<HashMap<String, Type>>>,
+    entry: Option<&LocalMap<Type>>,
 ) -> Option<Arc<HashMap<String, Type>>> {
     let omitted = |name: &str, ty: &Type| match entry.and_then(|entry| entry.get(name)) {
         Some(before) => ty.clone().union_with(before.clone()),
@@ -2273,13 +2282,13 @@ impl Scope {
         has_unknown_exception: bool,
     ) {
         self.merge_exception_from_entry(&ExceptionEntry {
-            locals: self.locals.as_ref().clone(),
+            locals: self.locals.clone(),
             exception_type,
             has_unknown_exception,
         });
     }
 
-    fn merge_exception_from_map(&mut self, incoming: &HashMap<String, Type>) {
+    fn merge_exception_from_map(&mut self, incoming: &LocalMap<Type>) {
         self.merge_exception_from_entry(&ExceptionEntry {
             locals: incoming.clone(),
             ..ExceptionEntry::default()
@@ -2290,18 +2299,16 @@ impl Scope {
         match &self.exception_entry {
             None => self.exception_entry = Some(Arc::new(incoming.clone())),
             Some(existing) => {
-                let mut locals = existing.locals.clone();
-                for (name, ty) in &incoming.locals {
-                    match locals.get(name) {
-                        Some(prev) if prev != ty => {
-                            locals.insert(name.clone(), prev.clone().union_with(ty.clone()));
-                        }
-                        None => {
-                            locals.insert(name.clone(), ty.clone());
-                        }
-                        _ => {}
-                    }
-                }
+                let mut joined = Vec::new();
+                existing.locals.diff(&incoming.locals, |name, prev, ty| {
+                    let ty = match (prev, ty) {
+                        (Some(prev), Some(ty)) => prev.clone().union_with(ty.clone()),
+                        (Some(only), None) | (None, Some(only)) => only.clone(),
+                        (None, None) => return,
+                    };
+                    joined.push((name, ty));
+                });
+                let locals = LocalMap::with_updates(&[&existing.locals, &incoming.locals], joined);
                 let exception_type = match (&existing.exception_type, &incoming.exception_type) {
                     (Some(previous), Some(current)) => {
                         Some(previous.clone().union_with(current.clone()))
@@ -2324,7 +2331,7 @@ impl Scope {
         let Some(entry) = self.exception_entry.clone() else {
             return;
         };
-        for (name, ty) in &entry.locals {
+        for (name, ty) in entry.locals.iter() {
             self.set(name, ty.clone());
         }
     }
@@ -2416,7 +2423,7 @@ impl Scope {
     }
 
     fn write_correlated_view(&mut self, name: &str, ty: Type) {
-        Arc::make_mut(&mut self.locals).insert(name.to_string(), ty);
+        self.locals.insert(name, ty);
         Arc::make_mut(&mut self.aliases).remove(name);
     }
 
@@ -2468,7 +2475,7 @@ impl Scope {
 
     fn set(&mut self, name: &str, ty: Type) {
         self.assign_correlated_local(name, &ty);
-        Arc::make_mut(&mut self.locals).insert(name.to_string(), ty);
+        self.locals.insert(name, ty);
         Arc::make_mut(&mut self.aliases).remove(name);
         if self.respond_to_guards.contains_key(name) {
             Arc::make_mut(&mut self.respond_to_guards).remove(name);
@@ -2480,7 +2487,7 @@ impl Scope {
     }
 
     fn narrow(&mut self, name: &str, ty: Type) {
-        Arc::make_mut(&mut self.locals).insert(name.to_string(), ty);
+        self.locals.insert(name, ty);
         Arc::make_mut(&mut self.aliases).remove(name);
         self.invalidate_exclusive_local_alts(name);
     }
@@ -2559,7 +2566,7 @@ impl Scope {
     }
 
     fn set_alias(&mut self, name: &str, target: AliasTarget, ty: Type) {
-        Arc::make_mut(&mut self.locals).insert(name.to_string(), ty);
+        self.locals.insert(name, ty);
         Arc::make_mut(&mut self.aliases).insert(name.to_string(), target);
         Arc::make_mut(&mut self.runtime_facts).remove(name);
         Arc::make_mut(&mut self.local_singleton_methods).remove(name);
@@ -2578,7 +2585,7 @@ impl Scope {
     }
 
     fn set_definition(&mut self, name: &str, loc: SourceLocation) {
-        Arc::make_mut(&mut self.definitions).insert(name.to_string(), loc);
+        self.definitions.insert(name, loc);
     }
 
     fn definition_location(&self, name: &str) -> Option<SourceLocation> {
@@ -2604,7 +2611,7 @@ impl Scope {
         self.return_types.push(ty);
     }
 
-    fn add_next_type(&mut self, ty: Type, locals: &Arc<HashMap<String, Type>>) {
+    fn add_next_type(&mut self, ty: Type, locals: &LocalMap<Type>) {
         self.next_types.push(ty);
         if let Some(changed) = self.locals_changed_since_jump_entry(locals) {
             self.next_locals = union_jump_locals(
@@ -2615,7 +2622,7 @@ impl Scope {
         }
     }
 
-    fn add_break_type(&mut self, ty: Type, locals: &Arc<HashMap<String, Type>>) {
+    fn add_break_type(&mut self, ty: Type, locals: &LocalMap<Type>) {
         self.break_types.push(ty);
         if let Some(changed) = self.locals_changed_since_jump_entry(locals) {
             self.break_locals = union_jump_locals(
@@ -2629,19 +2636,22 @@ impl Scope {
     /// The locals at a jump that differ from the loop or block entry, or `None` if none do.
     fn locals_changed_since_jump_entry(
         &self,
-        locals: &Arc<HashMap<String, Type>>,
+        locals: &LocalMap<Type>,
     ) -> Option<Arc<HashMap<String, Type>>> {
         let Some(entry) = &self.jump_entry_locals else {
-            return Some(locals.clone());
+            return Some(Arc::new(
+                locals
+                    .iter()
+                    .map(|(name, ty)| (name.to_string(), ty.clone()))
+                    .collect(),
+            ));
         };
-        if Arc::ptr_eq(entry, locals) {
-            return None;
-        }
-        let changed: HashMap<String, Type> = locals
-            .iter()
-            .filter(|(name, ty)| entry.get(*name) != Some(*ty))
-            .map(|(name, ty)| (name.clone(), ty.clone()))
-            .collect();
+        let mut changed = HashMap::new();
+        entry.diff(locals, |name, _, ty| {
+            if let Some(ty) = ty {
+                changed.insert(name.to_string(), ty.clone());
+            }
+        });
         (!changed.is_empty()).then(|| Arc::new(changed))
     }
 
@@ -2652,6 +2662,22 @@ impl Scope {
         self.next_locals = None;
         self.break_locals = None;
         self.jump_entry_locals = Some(self.locals.clone());
+    }
+
+    /// Sets the collected outputs aside while a construct joins its branches, so that each
+    /// join counts them once. `prepend_control_outputs` puts them back.
+    fn take_control_outputs(&mut self) -> ControlOutputs {
+        ControlOutputs {
+            return_types: std::mem::take(&mut self.return_types),
+            next_types: std::mem::take(&mut self.next_types),
+            break_types: std::mem::take(&mut self.break_types),
+        }
+    }
+
+    fn prepend_control_outputs(&mut self, prior: ControlOutputs) {
+        self.return_types.splice(0..0, prior.return_types);
+        self.next_types.splice(0..0, prior.next_types);
+        self.break_types.splice(0..0, prior.break_types);
     }
 
     fn take_jump_targets(&mut self) -> JumpTargets {
@@ -2714,9 +2740,8 @@ impl Scope {
         for name in names {
             self.invalidate_exclusive_local_alts(name);
         }
-        let locals = Arc::make_mut(&mut self.locals);
         for name in names {
-            locals.remove(name);
+            self.locals.remove(name);
         }
         let aliases = Arc::make_mut(&mut self.aliases);
         for name in names {
@@ -2731,9 +2756,8 @@ impl Scope {
                 respond_to_guards.remove(name);
             }
         }
-        let definitions = Arc::make_mut(&mut self.definitions);
         for name in names {
-            definitions.remove(name);
+            self.definitions.remove(name);
         }
         let yielder_names = Arc::make_mut(&mut self.enumerator_yielder_names);
         for name in names {
@@ -5266,7 +5290,7 @@ impl<'a> InferenceEngine<'a> {
             .cloned()
             .collect();
         for name in aliases {
-            Arc::make_mut(&mut scope.locals).insert(name.clone(), ty.clone());
+            scope.locals.insert(&name, ty.clone());
             scope.invalidate_exclusive_local_alts(&name);
         }
     }
@@ -5342,34 +5366,43 @@ impl<'a> InferenceEngine<'a> {
         then_scope: Option<&ExceptionEntry>,
         else_scope: Option<&ExceptionEntry>,
     ) -> Option<Arc<ExceptionEntry>> {
-        let mut names: HashSet<String> = HashSet::new();
         let entries: Vec<&ExceptionEntry> = [base, then_scope, else_scope]
             .into_iter()
             .flatten()
             .collect();
-        for entry in &entries {
-            names.extend(entry.locals.keys().cloned());
-        }
         let exception_type = entries
             .iter()
             .filter_map(|entry| entry.exception_type.clone())
             .reduce(Type::union_with);
         let has_unknown_exception = entries.iter().any(|entry| entry.has_unknown_exception);
-        if names.is_empty() && exception_type.is_none() && !has_unknown_exception {
+        if entries.iter().all(|entry| entry.locals.is_empty())
+            && exception_type.is_none()
+            && !has_unknown_exception
+        {
             return None;
         }
-        let mut merged = HashMap::with_capacity(names.len());
-        for name in names {
-            let mut types = Vec::new();
-            for entry in &entries {
-                if let Some(ty) = entry.locals.get(&name) {
-                    types.push(ty.clone());
-                }
-            }
-            if !types.is_empty() {
-                merged.insert(name, Type::from_type_vec(types));
-            }
+        // Only the locals the entries disagree on need a join.
+        let (first, rest) = entries.split_first()?;
+        let mut differing: Vec<&str> = Vec::new();
+        for entry in rest {
+            first
+                .locals
+                .diff(&entry.locals, |name, _, _| differing.push(name));
         }
+        differing.sort_unstable();
+        differing.dedup();
+        let joined: Vec<(&str, Type)> = differing
+            .into_iter()
+            .map(|name| {
+                let types: Vec<Type> = entries
+                    .iter()
+                    .filter_map(|entry| entry.locals.get(name).cloned())
+                    .collect();
+                (name, Type::from_type_vec(types))
+            })
+            .collect();
+        let versions: Vec<&LocalMap<Type>> = entries.iter().map(|entry| &entry.locals).collect();
+        let merged = LocalMap::with_updates(&versions, joined);
         Some(Arc::new(ExceptionEntry {
             locals: merged,
             exception_type,
@@ -5516,9 +5549,9 @@ impl<'a> InferenceEngine<'a> {
         else_scope: &Scope,
         missing_local_is_nil: bool,
     ) -> Scope {
-        let mut names: HashSet<String> = base.locals.keys().cloned().collect();
-        names.extend(then_scope.locals.keys().cloned());
-        names.extend(else_scope.locals.keys().cloned());
+        let mut names: HashSet<String> = base.locals.keys().map(str::to_string).collect();
+        names.extend(then_scope.locals.keys().map(str::to_string));
+        names.extend(else_scope.locals.keys().map(str::to_string));
         if names.len() > Self::MAX_PRECISE_SCOPE_MERGE_LOCALS {
             let mut merged = base.clone();
             let mut return_types = Vec::with_capacity(
@@ -5591,9 +5624,9 @@ impl<'a> InferenceEngine<'a> {
             return merged;
         }
         let mut merged = Scope {
-            locals: Arc::new(HashMap::with_capacity(names.len())),
+            locals: LocalMap::default(),
             aliases: base.aliases.clone(),
-            definitions: Arc::new(HashMap::new()),
+            definitions: LocalMap::default(),
             return_types: Vec::with_capacity(
                 base.return_types.len()
                     + then_scope.return_types.len()
@@ -6013,17 +6046,37 @@ impl<'a> InferenceEngine<'a> {
         merged
     }
 
+    /// `loop_scope` continues from `base`, so its collected outputs already hold the ones of
+    /// `base`.
     fn merge_loop_scope_locals(&self, base: &Scope, loop_scope: &Scope) -> Scope {
-        let mut names: HashSet<String> = base.locals.keys().cloned().collect();
-        names.extend(loop_scope.locals.keys().cloned());
+        // Only the locals the body changed need a join; the rest stay shared with `base`.
+        let mut locals = base.locals.clone();
+        base.locals
+            .diff(&loop_scope.locals, |name, base_ty, loop_ty| {
+                match (base_ty, loop_ty) {
+                    (Some(lhs), Some(rhs)) => {
+                        let rhs = Self::widen_self_nesting(rhs, lhs).unwrap_or_else(|| rhs.clone());
+                        locals.insert(name, Self::widen_loop_local_type(lhs.clone(), rhs))
+                    }
+                    (None, Some(rhs)) => locals.insert(name, rhs.clone().union_with(Type::Nil)),
+                    (_, None) => {}
+                }
+            });
+        let mut definitions = base.definitions.clone();
+        base.definitions
+            .diff(&loop_scope.definitions, |name, base_def, _| {
+                if base_def.is_some() {
+                    definitions.remove(name);
+                }
+            });
 
         let mut merged = Scope {
-            locals: Arc::new(HashMap::with_capacity(names.len())),
+            locals,
             aliases: Arc::new(HashMap::new()),
-            definitions: Arc::new(HashMap::new()),
-            return_types: base.return_types.clone(),
-            next_types: base.next_types.clone(),
-            break_types: base.break_types.clone(),
+            definitions,
+            return_types: loop_scope.return_types.clone(),
+            next_types: loop_scope.next_types.clone(),
+            break_types: loop_scope.break_types.clone(),
             method_name: base.method_name.clone(),
             singleton_dispatch: base.singleton_dispatch,
             class_body_self: base.class_body_self,
@@ -6050,7 +6103,7 @@ impl<'a> InferenceEngine<'a> {
             ),
             jump_entry_locals: base.jump_entry_locals.clone(),
             enumerator_yielder_names: base.enumerator_yielder_names.clone(),
-            enumerator_yielded_types: base.enumerator_yielded_types.clone(),
+            enumerator_yielded_types: loop_scope.enumerator_yielded_types.clone(),
             loop_depth: base.loop_depth,
             self_override: Self::merge_loop_self_override(base, loop_scope),
             self_facts: Arc::default(),
@@ -6077,37 +6130,6 @@ impl<'a> InferenceEngine<'a> {
             exclusive_local_alts: None,
         };
 
-        for name in names {
-            let base_ty = base.get(&name).cloned();
-            let loop_ty = loop_scope.get(&name).cloned();
-            let base_def = base.definition_location(&name);
-            let loop_def = loop_scope.definition_location(&name);
-            match (base_ty, loop_ty) {
-                (Some(lhs), Some(rhs)) if lhs == rhs => merged.set(&name, lhs),
-                (Some(lhs), Some(rhs)) => merged.set(&name, Self::widen_loop_local_type(lhs, rhs)),
-                (Some(lhs), None) => merged.set(&name, lhs),
-                (None, Some(rhs)) => merged.set(&name, rhs.union_with(Type::Nil)),
-                (None, None) => {}
-            }
-            if let Some(definition_loc) = base_def
-                && Some(definition_loc) == loop_def
-            {
-                merged.set_definition(&name, definition_loc);
-            }
-        }
-
-        merged
-            .return_types
-            .extend(loop_scope.return_types.iter().cloned());
-        merged
-            .next_types
-            .extend(loop_scope.next_types.iter().cloned());
-        merged
-            .break_types
-            .extend(loop_scope.break_types.iter().cloned());
-        merged
-            .enumerator_yielded_types
-            .extend(loop_scope.enumerator_yielded_types.iter().cloned());
         merged.enumerator_yielder_names = base.enumerator_yielder_names.clone();
         merged.runtime_facts =
             merge_identical_scope_maps(&base.runtime_facts, &loop_scope.runtime_facts);
@@ -6127,6 +6149,53 @@ impl<'a> InferenceEngine<'a> {
             .extend(loop_scope.callback_mutated_record_locals.iter().cloned());
         merged.callback_mutated_record_locals = Arc::new(callback_mutated_record_locals);
         merged
+    }
+
+    /// A loop local whose new value nests its whole value from before the pass, such as
+    /// `r = [r, *items]`, grows on every pass. Its limit is a recursive type, which RBS cannot
+    /// write, so the nested previous value becomes `untyped` and the loop reaches a fixpoint.
+    /// Returns `None` when nothing is nested. A previous value without parts, such as `nil`,
+    /// is skipped: it is too common to tell a nested copy from an unrelated value.
+    fn widen_self_nesting(ty: &Type, previous: &Type) -> Option<Type> {
+        fn has_parts(ty: &Type) -> bool {
+            match ty {
+                Type::Union(members) => members.iter().any(has_parts),
+                Type::Array(Some(_))
+                | Type::Hash(..)
+                | Type::Record(_)
+                | Type::Tuple(_)
+                | Type::SplatRef(_)
+                | Type::Generic { .. } => true,
+                _ => false,
+            }
+        }
+        fn replace(ty: &Type, previous: &Type, nested: bool, found: &mut bool) -> Type {
+            if nested && ty == previous {
+                *found = true;
+                return Type::Untyped;
+            }
+            match ty {
+                Type::Union(members) => Type::from_type_vec_preserve_untyped(
+                    members
+                        .iter()
+                        .map(|member| replace(member, previous, nested, found))
+                        .collect(),
+                ),
+                Type::Array(Some(inner)) => {
+                    Type::Array(Some(Box::new(replace(inner, previous, true, found))))
+                }
+                Type::SplatRef(inner) => {
+                    Type::SplatRef(Box::new(replace(inner, previous, true, found)))
+                }
+                _ => ty.map_children(|part| replace(part, previous, true, found)),
+            }
+        }
+        if !has_parts(previous) {
+            return None;
+        }
+        let mut found = false;
+        let widened = replace(ty, previous, false, &mut found);
+        found.then_some(widened)
     }
 
     fn widen_loop_local_type(lhs: Type, rhs: Type) -> Type {
@@ -6209,13 +6278,7 @@ impl<'a> InferenceEngine<'a> {
     }
 
     fn loop_locals_stable(before: &Scope, after: &Scope) -> bool {
-        if before.locals.len() != after.locals.len() {
-            return false;
-        }
-        before
-            .locals
-            .iter()
-            .all(|(name, ty)| after.locals.get(name).is_some_and(|other| other == ty))
+        before.locals.same_entries(&after.locals)
     }
 
     fn merge_branch_self_facts(
@@ -9145,6 +9208,21 @@ impl<'a> InferenceEngine<'a> {
                 &merged,
             );
             if Self::loop_locals_stable(&loop_scope, entry.as_ref().unwrap_or(&merged)) {
+                // The body value of a local that nests its value at the loop head grows again
+                // after the loop; widen it as the fixpoint did.
+                let mut widened = Vec::new();
+                loop_scope
+                    .locals
+                    .diff(&body_scope.locals, |name, head, body| {
+                        if let (Some(head), Some(body)) = (head, body)
+                            && let Some(ty) = Self::widen_self_nesting(body, head)
+                        {
+                            widened.push((name.to_string(), ty));
+                        }
+                    });
+                for (name, ty) in widened {
+                    body_scope.set(&name, ty);
+                }
                 loop_scope = body_scope;
                 loop_scope.return_types = merged.return_types;
                 loop_scope.next_types = merged.next_types;
@@ -30084,6 +30162,7 @@ impl<'a> InferenceEngine<'a> {
                     .filter(|ty| Self::is_closed_case_subject_type(ty))
                     .cloned();
 
+                let prior_outputs = scope.take_control_outputs();
                 let mut branch_types: Vec<Type> = Vec::new();
                 let mut merged_scope: Option<Scope> = None;
                 let mut terminating_scope: Option<Scope> = None;
@@ -30314,6 +30393,7 @@ impl<'a> InferenceEngine<'a> {
                 } else if let Some(terminating_scope) = terminating_scope {
                     continuation_scope = terminating_scope;
                 };
+                continuation_scope.prepend_control_outputs(prior_outputs);
                 *scope = continuation_scope;
                 Self::merge_reachable_types(branch_types)
             }
@@ -30334,6 +30414,7 @@ impl<'a> InferenceEngine<'a> {
                     self.infer_node_type(class_name, &predicate, parse_result, scope)
                 });
 
+                let prior_outputs = scope.take_control_outputs();
                 let mut branch_types: Vec<Type> = Vec::new();
                 let mut merged_scope: Option<Scope> = None;
                 let mut terminating_scope: Option<Scope> = None;
@@ -30543,6 +30624,7 @@ impl<'a> InferenceEngine<'a> {
                 } else if let Some(terminating_scope) = terminating_scope {
                     *scope = terminating_scope;
                 }
+                scope.prepend_control_outputs(prior_outputs);
                 Self::merge_reachable_types(branch_types)
             }
             Node::ElseNode { .. } => {
@@ -41040,7 +41122,7 @@ impl<'a> InferenceEngine<'a> {
                     .locals
                     .keys()
                     .filter(|alias| scope.resolve_alias_target(alias) == target)
-                    .cloned()
+                    .map(str::to_string)
                     .chain(std::iter::once(name));
                 Arc::make_mut(&mut block_scope.callback_mutated_record_locals).extend(alias_names);
             }
@@ -65488,12 +65570,12 @@ impl<'a> InferenceEngine<'a> {
         let previous_locals = scope.locals.clone();
         let mut matched_scope = scope.clone();
         self.bind_pattern_locals(pattern, matched_type, &mut matched_scope);
-        let changed_names: Vec<String> = matched_scope
-            .locals
-            .iter()
-            .filter(|(name, ty)| previous_locals.get(*name) != Some(*ty))
-            .map(|(name, _)| name.clone())
-            .collect();
+        let mut changed_names: Vec<String> = Vec::new();
+        previous_locals.diff(&matched_scope.locals, |name, _, matched| {
+            if matched.is_some() {
+                changed_names.push(name.to_string());
+            }
+        });
 
         for name in changed_names {
             let Some(matched_type) = matched_scope.get(&name).cloned() else {

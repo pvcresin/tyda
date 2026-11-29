@@ -275,6 +275,13 @@ impl Drop for DeferredHopMemoScope {
     }
 }
 
+/// The one parameter of a caller that a call-site argument reads.
+#[derive(Clone, Copy)]
+enum ParamSelector<'a> {
+    Positional(usize),
+    Keyword(&'a str),
+}
+
 type CallerCtxMemoKey = (SharedName, SharedName, bool, Type);
 
 thread_local! {
@@ -5464,9 +5471,14 @@ impl TypeRegistry {
                 if resolved != Type::Untyped && Self::is_resolved_attr_return_type(&resolved) {
                     return Some(resolved);
                 }
+                // `@h = h.dup` makes the value `X | f(h)`. Handing that out for `h` puts the
+                // whole value inside the next write, and each writer nests it once more. Such
+                // a value has no finite expansion, so the reader stays a reference.
+                if self.ivar_value_nests_own_reader(class_name, is_singleton, &ivar, &ivar_ty) {
+                    return None;
+                }
                 return Some(ivar_ty);
-            }
-            if !matches!(
+            } else if !matches!(
                 ivar_ty,
                 Type::Untyped
                     | Type::ParamRef(_)
@@ -5476,8 +5488,7 @@ impl TypeRegistry {
                     | Type::ReceiverMethodRef(..)
             ) {
                 return Some(ivar_ty);
-            }
-            if matches!(
+            } else if matches!(
                 ivar_ty,
                 Type::IvarRef(_) | Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
             ) {
@@ -9904,6 +9915,90 @@ impl TypeRegistry {
                 == Some(ivar)
     }
 
+    /// Whether `ty` is a read of `ivar` itself: the ivar, or a self call of its reader.
+    fn is_own_ivar_read(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        ty: &Type,
+    ) -> bool {
+        match ty {
+            Type::IvarRef(name) => name.as_str() == ivar,
+            Type::MethodReturnRef(owner, method) => {
+                (owner.as_str() == class_name
+                    || self.resolve_method_call_owner_ref(owner, method, is_singleton)
+                        == self.resolve_method_call_owner_ref(class_name, method, is_singleton))
+                    && self
+                        .attr_ivar_name_through_ancestors(owner, method.as_str(), is_singleton)
+                        .as_deref()
+                        == Some(ivar)
+            }
+            Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => {
+                self.is_own_ivar_read(class_name, is_singleton, ivar, inner)
+            }
+            _ => false,
+        }
+    }
+
+    fn type_reads_own_ivar(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        ty: &Type,
+    ) -> bool {
+        if self.is_own_ivar_read(class_name, is_singleton, ivar, ty) {
+            return true;
+        }
+        let reads = |inner: &Type| self.type_reads_own_ivar(class_name, is_singleton, ivar, inner);
+        match ty {
+            Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
+                parts.iter().any(reads)
+            }
+            Type::Generic { args, .. } => args.iter().any(reads),
+            Type::Array(Some(inner))
+            | Type::ReceiverMethodRef(inner, _)
+            | Type::PatternIndexRef(inner, _)
+            | Type::PatternRestRef(inner)
+            | Type::PatternTrailingRef(inner, _)
+            | Type::PatternKeyRef(inner, _)
+            | Type::PatternKeyRestRef(inner, _)
+            | Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner)
+            | Type::SplatRef(inner) => reads(inner),
+            Type::Hash(key, value) => {
+                key.as_deref().is_some_and(reads) || value.as_deref().is_some_and(reads)
+            }
+            Type::DeferredSafeNavigation(receiver, result) => reads(receiver) || reads(result),
+            Type::Record(fields) => fields.iter().any(|field| reads(&field.value)),
+            Type::Proc(proc_type) => reads(&proc_type.return_type),
+            _ => false,
+        }
+    }
+
+    /// Whether a member of the stored value of `ivar` reads the ivar again below the union
+    /// level (`@h = h.dup`). A read at the union level (`@h = h || {}`) adds nothing instead.
+    fn ivar_value_nests_own_reader(
+        &self,
+        class_name: &str,
+        is_singleton: bool,
+        ivar: &str,
+        value: &Type,
+    ) -> bool {
+        let nests = |part: &Type| {
+            !self.is_own_ivar_read(class_name, is_singleton, ivar, part)
+                && self.type_reads_own_ivar(class_name, is_singleton, ivar, part)
+        };
+        match value {
+            Type::Union(parts) => parts.iter().any(nests),
+            other => nests(other),
+        }
+    }
+
     fn is_known_ivar_value(ty: &Type) -> bool {
         let unknown = match ty {
             Type::Untyped | Type::Bot => true,
@@ -12253,6 +12348,7 @@ impl TypeRegistry {
             context.class_name.as_ref(),
             context.method_name.as_ref(),
             context.method_is_singleton,
+            ParamSelector::Positional(index),
             visiting,
         )?;
         params
@@ -12278,6 +12374,7 @@ impl TypeRegistry {
             context.class_name.as_ref(),
             context.method_name.as_ref(),
             context.method_is_singleton,
+            ParamSelector::Keyword(name),
             visiting,
         )?;
         params
@@ -12292,11 +12389,14 @@ impl TypeRegistry {
             .map(|param| param.param_type)
     }
 
+    /// The parameters of a caller, of which the call site reads only `selector`. Outside the
+    /// table and the frozen cache the others come back `untyped` without being resolved.
     fn resolve_method_params_with_caller_context(
         &self,
         class_name: &str,
         method_name: &str,
         is_singleton: bool,
+        selector: ParamSelector<'_>,
         visiting: &mut FxHashSet<(String, String, bool)>,
     ) -> Option<Vec<Param>> {
         let _guard = ResolveDepthGuard::enter()?;
@@ -12326,7 +12426,9 @@ impl TypeRegistry {
         }
         let params = self
             .lookup_method_def(class_name, method_name, is_singleton)
-            .map(|method| self.resolve_params_inner(class_name, method, visiting));
+            .map(|method| {
+                self.resolve_selected_params(class_name, method, Some(selector), visiting)
+            });
         visiting.remove(&key);
         params
     }
@@ -12640,75 +12742,44 @@ impl TypeRegistry {
         method: &MethodDef,
         visiting: &mut FxHashSet<(String, String, bool)>,
     ) -> Vec<Param> {
-        if method.param_infos.is_empty() {
-            return Vec::new();
-        }
+        self.resolve_selected_params(class_name, method, None, visiting)
+    }
 
-        let Some(data) = self.class_data.get(class_name) else {
-            return method
-                .param_infos
-                .iter()
-                .map(|pi| Param {
-                    name: pi.name.clone(),
-                    param_type: pi.default_type.clone().unwrap_or(Type::Untyped),
-                    kind: pi.kind,
-                })
-                .collect();
-        };
-
-        if method.has_annotation() {
-            let param_names = method.effective_param_names();
-            return method
-                .param_infos
+    /// The index in `param_infos` of the parameter `selector` reads.
+    fn selected_param_index(
+        param_infos: &[ParamInfo],
+        selector: ParamSelector<'_>,
+    ) -> Option<usize> {
+        match selector {
+            ParamSelector::Positional(position) => param_infos
                 .iter()
                 .enumerate()
-                .map(|(i, param_info)| {
-                    let mut ty = data
-                        .cold()
-                        .annotated_params
-                        .get(&(method.name, method.is_singleton))
-                        .and_then(|params| params.get(&i))
-                        .cloned()
-                        .unwrap_or(Type::Untyped);
-                    if ty == Type::Untyped
-                        && let Some(default_ty) = method
-                            .param_infos
-                            .get(i)
-                            .and_then(|pi| pi.default_type.clone())
-                    {
-                        // Struct/Data synthesized `initialize`/`with`: resolve `default_type`'s ivar deferred ref symmetrically to the reader.
-                        ty = if Self::type_is_deferred_ref(&default_ty) {
-                            let resolved = self.resolve_deferred_refs_for_context(
-                                class_name,
-                                method.is_singleton,
-                                &default_ty,
-                            );
-                            if Self::is_concrete_for_global_resolve(&resolved) {
-                                resolved
-                            } else {
-                                Type::Untyped
-                            }
-                        } else {
-                            default_ty
-                        };
-                    }
-                    let kind = method
-                        .param_infos
-                        .get(i)
-                        .map(|pi| pi.kind)
-                        .unwrap_or(ParamKind::Required);
-                    Param {
-                        name: param_names
-                            .get(i)
-                            .cloned()
-                            .unwrap_or_else(|| param_info.name.clone()),
-                        param_type: ty,
-                        kind,
-                    }
+                .filter(|(_, pi)| {
+                    matches!(
+                        pi.kind,
+                        ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+                    )
                 })
-                .collect();
+                .nth(position)
+                .map(|(index, _)| index),
+            ParamSelector::Keyword(name) => param_infos.iter().position(|pi| {
+                pi.name == name
+                    && matches!(
+                        pi.kind,
+                        ParamKind::KeywordRequired | ParamKind::KeywordOptional
+                    )
+            }),
         }
+    }
 
+    /// The argument types each positional parameter of `method` receives from its call sites.
+    fn positional_arg_types(
+        &self,
+        class_name: &str,
+        data: &ClassData,
+        method: &MethodDef,
+        visiting: &mut FxHashSet<(String, String, bool)>,
+    ) -> Vec<Vec<Type>> {
         let positional_count = Self::positional_param_count(&method.param_infos);
         let mut param_types: Vec<Vec<Type>> = vec![Vec::new(); positional_count];
         let site_iter = self
@@ -12777,13 +12848,142 @@ impl TypeRegistry {
         for types in &mut param_types {
             types.retain(|ty| *ty != Type::Bot);
         }
+        param_types
+    }
+
+    /// Resolves the parameters of `method`. With a `selector` the caller reads one parameter
+    /// only, and the others stay `untyped`: resolving them too would follow every reader and
+    /// call site they depend on, and each of those asks for one parameter of this method again.
+    fn resolve_selected_params(
+        &self,
+        class_name: &str,
+        method: &MethodDef,
+        selector: Option<ParamSelector<'_>>,
+        visiting: &mut FxHashSet<(String, String, bool)>,
+    ) -> Vec<Param> {
+        if method.param_infos.is_empty() {
+            return Vec::new();
+        }
+        let lone = match selector {
+            None => None,
+            Some(selector) => {
+                let Some(index) = Self::selected_param_index(&method.param_infos, selector) else {
+                    return Vec::new();
+                };
+                // A default that reads another parameter needs the positional ones before it.
+                method.param_infos[index]
+                    .default_type
+                    .as_ref()
+                    .is_none_or(|default| !Self::type_contains_param_ref(default))
+                    .then_some(index)
+            }
+        };
+        let skipped = |index: usize| lone.is_some_and(|lone| lone != index);
+        let unresolved = |pi: &ParamInfo| Param {
+            name: pi.name.clone(),
+            param_type: Type::Untyped,
+            kind: pi.kind,
+        };
+
+        let Some(data) = self.class_data.get(class_name) else {
+            return method
+                .param_infos
+                .iter()
+                .map(|pi| Param {
+                    name: pi.name.clone(),
+                    param_type: pi.default_type.clone().unwrap_or(Type::Untyped),
+                    kind: pi.kind,
+                })
+                .collect();
+        };
+
+        if method.has_annotation() {
+            let param_names = method.effective_param_names();
+            return method
+                .param_infos
+                .iter()
+                .enumerate()
+                .map(|(i, param_info)| {
+                    if skipped(i) {
+                        return unresolved(param_info);
+                    }
+                    let mut ty = data
+                        .cold()
+                        .annotated_params
+                        .get(&(method.name, method.is_singleton))
+                        .and_then(|params| params.get(&i))
+                        .cloned()
+                        .unwrap_or(Type::Untyped);
+                    if ty == Type::Untyped
+                        && let Some(default_ty) = method
+                            .param_infos
+                            .get(i)
+                            .and_then(|pi| pi.default_type.clone())
+                    {
+                        // Struct/Data synthesized `initialize`/`with`: resolve `default_type`'s ivar deferred ref symmetrically to the reader.
+                        ty = if Self::type_is_deferred_ref(&default_ty) {
+                            let resolved = self.resolve_deferred_refs_for_context(
+                                class_name,
+                                method.is_singleton,
+                                &default_ty,
+                            );
+                            if Self::is_concrete_for_global_resolve(&resolved) {
+                                resolved
+                            } else {
+                                Type::Untyped
+                            }
+                        } else {
+                            default_ty
+                        };
+                    }
+                    let kind = method
+                        .param_infos
+                        .get(i)
+                        .map(|pi| pi.kind)
+                        .unwrap_or(ParamKind::Required);
+                    Param {
+                        name: param_names
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| param_info.name.clone()),
+                        param_type: ty,
+                        kind,
+                    }
+                })
+                .collect();
+        }
+
+        // A lone keyword parameter takes nothing from the positional arguments.
+        let reads_positional_args = lone.is_none_or(|lone| {
+            matches!(
+                method.param_infos[lone].kind,
+                ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+            )
+        });
+        let positional_count = Self::positional_param_count(&method.param_infos);
+        let param_types = if reads_positional_args {
+            self.positional_arg_types(class_name, data, method, visiting)
+        } else {
+            vec![Vec::new(); positional_count]
+        };
 
         let mut positional_idx = 0;
         let mut resolved_positional_types = Vec::new();
         method
             .param_infos
             .iter()
-            .map(|pi| {
+            .enumerate()
+            .map(|(index, pi)| {
+                if skipped(index) {
+                    if matches!(
+                        pi.kind,
+                        ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+                    ) {
+                        positional_idx += 1;
+                        resolved_positional_types.push(Type::Untyped);
+                    }
+                    return unresolved(pi);
+                }
                 let passthrough_type = (method.name == "initialize" && !method.is_singleton)
                     .then(|| self.resolve_initialize_param_passthrough_type(class_name, &pi.name))
                     .flatten();
