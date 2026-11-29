@@ -1615,9 +1615,9 @@ impl TypeRegistry {
                 self.resolve_block_return_type(owner_class, &method.name, method.is_singleton)
             }
             Type::DeferredSafeNavigation(receiver, result) => {
-                let receiver = self.resolve_block_return_refs(owner_class, method, receiver);
-                let result = self.resolve_block_return_refs(owner_class, method, result);
-                Type::resolve_deferred_safe_navigation(receiver, result)
+                Type::resolve_safe_navigation(receiver, result, |part| {
+                    self.resolve_block_return_refs(owner_class, method, part)
+                })
             }
             Type::Union(parts) => {
                 let resolved: Vec<Type> = parts

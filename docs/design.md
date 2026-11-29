@@ -57,6 +57,9 @@ source の annotation を更新・削除した場合は snapshot と fingerprint
 相関を捨てて既存のunionを維持する。分岐の連続でworldは積で増えるため、病的入力への安全弁として
 32 world を超えたら相関を捨てる（値はunionのままで健全）。
 遅延参照をtruthy/falsy projectionの内側で解決するときは、union中の `untyped` を保持し、不明な分岐の到達可能性を失わない。
+receiverが未確定の `x&.m` は、receiverと「非nilのreceiverに対する結果」の組で遅延する。結果はreceiverを複製せず、
+receiver自身を指す印（`SafeNavigationReceiver`）で書くため、`a&.b&.c...` の連鎖は長さに比例する大きさに収まる。
+receiverが確定したら、nilを除いたreceiverで結果を解決し、receiverがnilを含むときだけ結果に `nil` を足す。
 
 メソッド戻り値の再帰は最小不動点で解く。`x = C | x` のように union の直下（truthy/falsy projection を含む）で
 自分へ戻る辺は何も足さないので `C` になる。`[x]` のように入れ子の中で戻る辺は無限の型になるため `untyped` にし、

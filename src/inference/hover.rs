@@ -3638,7 +3638,9 @@ impl<'a> InferenceEngine<'a> {
                 };
                 Some(format!("{owner}#{method}"))
             }
-            Type::DeferredSafeNavigation(_, result) => Self::describe_unresolved_ref(result),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Self::describe_unresolved_ref(&result.with_safe_navigation_receiver(receiver))
+            }
             _ => None,
         }
     }
@@ -3977,21 +3979,15 @@ impl<'a> InferenceEngine<'a> {
                 }
             }
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
-                let resolved_receiver = self.resolve_type_for_hover_with_context(
-                    receiver_type,
-                    class_context,
-                    method_context,
-                    singleton_dispatch,
-                    method_context_singleton_dispatch,
-                );
-                let resolved_result = self.resolve_type_for_hover_with_context(
-                    result_type,
-                    class_context,
-                    method_context,
-                    singleton_dispatch,
-                    method_context_singleton_dispatch,
-                );
-                Type::resolve_deferred_safe_navigation(resolved_receiver, resolved_result)
+                Type::resolve_safe_navigation(receiver_type, result_type, |part| {
+                    self.resolve_type_for_hover_with_context(
+                        part,
+                        class_context,
+                        method_context,
+                        singleton_dispatch,
+                        method_context_singleton_dispatch,
+                    )
+                })
             }
             Type::Union(parts) => {
                 let resolved: Vec<Type> = parts
@@ -4257,9 +4253,10 @@ impl<'a> InferenceEngine<'a> {
                 self.resolve_hover_method_return_opt(&receiver_class, method, prefer_singleton)
                     .is_some()
             }
-            Type::DeferredSafeNavigation(_, result) => {
-                self.method_call_is_discoverable(result, singleton_dispatch)
-            }
+            Type::DeferredSafeNavigation(receiver, result) => self.method_call_is_discoverable(
+                &result.with_safe_navigation_receiver(receiver),
+                singleton_dispatch,
+            ),
             _ => false,
         }
     }
