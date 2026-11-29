@@ -1838,3 +1838,24 @@ class NumberPattern
   def number: -> (Integer | Float)
 end
 ```
+
+## case in keeps an earlier return
+
+```ruby
+class EarlyReturnCaseIn
+  def run(x)
+    return "s" if x
+    case x
+    in Integer then 2
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class EarlyReturnCaseIn
+  def run: (untyped x) -> (2 | "s")
+end
+```

@@ -339,6 +339,8 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
   block 内の local 代入も、次の pass の値を読むため推論し直す。
 - block 付き呼び出しの文は、値を求める走査と外側の scope への効果を求める走査で block を 2 回走査し、入れ子の
   block ではこれが段ごとに重なる（`tests/pathological_inputs.rs` の `known_issue_nested_block_calls_grow_exponentially`）。
+- loop の fixpoint は、local の型が前の周回の型を入れ子に含んで育つ場合に入れ子の部分を `untyped` へ widening して収束させる。周回数の上限だけに頼らない。
+- scope の local は永続 map（`inference/local_map.rs`）で分岐・周回・block の間で共有し、join は変わった local だけを見る。`return` / `next` / `break` の値は join ごとに一度だけ数える。
 - 名前だけから戻り値を補う恒久テーブルは少数箇所に集約し、追加前に RBS / plugin で表現できないか確認する。
 - framework DSL は中央の巨大な if-chain ではなく plugin registry に追加する。
 - 個別リポジトリの動的 DSL 登録を解析コアへ持ち込まない。

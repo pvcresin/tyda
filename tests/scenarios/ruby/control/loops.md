@@ -1626,3 +1626,67 @@ class Walker
   def run: -> nil
 end
 ```
+
+## break before a case in a loop body
+
+```ruby
+class BreakBeforeCase
+  def run(x)
+    while x
+      break "s" if x
+      case x
+      when 1 then 2
+      else raise "no"
+      end
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class BreakBeforeCase
+  def run: (untyped x) -> "s"?
+end
+```
+
+## Loop local that nests its own value
+
+```ruby
+class SelfNestingLoop
+  def wrap(c)
+    x = nil
+    while c
+      x = [x]
+    end
+    x
+  end
+
+  def wrap_after_one(c)
+    x = 1
+    while c
+      x = [x]
+    end
+    x
+  end
+
+  def chain(c)
+    h = {}
+    while c
+      h = { k: h }
+    end
+    h
+  end
+end
+```
+
+### result
+
+```rbs
+class SelfNestingLoop
+  def wrap: (untyped c) -> [untyped]?
+  def wrap_after_one: (untyped c) -> (1 | [untyped])
+  def chain: (untyped c) -> (Hash[untyped, untyped] | { k: untyped })
+end
+```
