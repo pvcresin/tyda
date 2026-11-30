@@ -164,6 +164,7 @@ impl Type {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::BlockReturnRef

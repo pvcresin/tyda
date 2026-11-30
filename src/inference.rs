@@ -1018,6 +1018,7 @@ impl InferNodeGuard {
                     .with(|fuel| fuel.set(INFER_NODE_FUEL_BUDGET.with(std::cell::Cell::get)));
             }
             if current >= MAX_INFER_NODE_DEPTH {
+                crate::guard_stats::hit(crate::guard_stats::Guard::InferNodeDepth);
                 return false;
             }
             depth.set(current + 1);
@@ -1036,6 +1037,7 @@ impl InferNodeGuard {
             }
         });
         if !fuel_ok {
+            crate::guard_stats::hit(crate::guard_stats::Guard::InferNodeFuel);
             INFER_NODE_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
             return None;
         }
@@ -2836,7 +2838,8 @@ impl<'a> InferenceEngine<'a> {
             Type::ReceiverMethodRef(receiver_type, _) => {
                 Self::type_contains_call_site_param_ref(receiver_type)
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_call_site_param_ref(receiver)
                     || Self::type_contains_call_site_param_ref(result)
             }
@@ -5689,6 +5692,7 @@ impl<'a> InferenceEngine<'a> {
         names.extend(then_scope.locals.keys().map(str::to_string));
         names.extend(else_scope.locals.keys().map(str::to_string));
         if names.len() > Self::MAX_PRECISE_SCOPE_MERGE_LOCALS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::ScopeMergeLocals);
             let mut merged = base.clone();
             let mut return_types = Vec::with_capacity(
                 base.return_types.len()
@@ -6068,6 +6072,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         if names.len() > Self::MAX_PRECISE_SCOPE_MERGE_LOCALS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::CorrelationLocals);
             return None;
         }
         let mut worlds = Vec::new();
@@ -6094,6 +6099,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         if worlds.len() > Self::MAX_CORRELATED_WORLDS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::CorrelatedWorlds);
             return None;
         }
         CorrelatedWorlds { names, worlds }
@@ -7010,6 +7016,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::IvarRef(_)
                 | Type::GlobalVariableRef(_)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
                 | Type::BlockReturnRef
@@ -9367,6 +9374,9 @@ impl<'a> InferenceEngine<'a> {
                 loop_scope.regexp_required_captures = merged.regexp_required_captures;
                 break;
             }
+            if iteration + 1 == LOOP_FIXPOINT_LIMIT {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LoopFixpoint);
+            }
             loop_scope = match entry {
                 Some(entry) if iteration + 1 < LOOP_FIXPOINT_LIMIT => entry,
                 _ => merged,
@@ -10921,6 +10931,7 @@ impl<'a> InferenceEngine<'a> {
                     + Self::type_complexity(&arg_ty)
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     elems.push(arg_ty);
                     let merged = Type::from_type_vec(elems);
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
@@ -10968,6 +10979,7 @@ impl<'a> InferenceEngine<'a> {
                     .sum::<usize>()
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let merged = Type::from_type_vec(arg_types.into_iter().chain(elems).collect());
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
                 }
@@ -11000,6 +11012,7 @@ impl<'a> InferenceEngine<'a> {
                 elems.extend(args);
                 let projected_complexity = elems.iter().map(Self::type_complexity).sum::<usize>();
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let merged = Type::from_type_vec(elems);
                     Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
                 } else {
@@ -11147,6 +11160,7 @@ impl<'a> InferenceEngine<'a> {
                     .sum::<usize>()
                     + 1;
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     elems.splice(index..index, arg_types);
                     let merged = Type::from_type_vec(elems);
                     return Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))));
@@ -11226,6 +11240,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn cap_collection_growth_type(ty: Type) -> Type {
         if Self::type_complexity(&ty) > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
             Type::Untyped
         } else {
             ty
@@ -11238,6 +11253,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn type_complexity_inner(ty: &Type, depth: usize) -> usize {
         if depth > Self::TYPE_COMPLEXITY_DEPTH_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexityDepth);
             return Self::TUPLE_PUSH_COMPLEXITY_LIMIT + 1;
         }
         match ty {
@@ -11355,6 +11371,7 @@ impl<'a> InferenceEngine<'a> {
                     .map(|f| Self::type_complexity(&f.value))
                     .sum::<usize>();
                 if projected_complexity > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
                     let key_ty = Type::from_type_vec(
                         fields
                             .iter()
@@ -11734,6 +11751,7 @@ impl<'a> InferenceEngine<'a> {
     fn ensure_class_available_with_ancestors(&mut self, class_name: &str, depth: usize) {
         const MAX_DEPTH: usize = 16;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::AncestorLoadDepth);
             return;
         }
         let generation = self.registry.class_generation();
@@ -11954,6 +11972,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_bool_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11973,6 +11992,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_string_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -11992,6 +12012,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_integer_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12033,6 +12054,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::literal_integer_convertible_variants(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12113,6 +12135,7 @@ impl<'a> InferenceEngine<'a> {
                 separator,
             )?);
             if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 return None;
             }
         }
@@ -12137,6 +12160,7 @@ impl<'a> InferenceEngine<'a> {
             let elem_values = Self::array_join_element_values(elem, separator)?;
             let next_len = values.len().checked_mul(elem_values.len())?;
             if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 return None;
             }
             let mut next = Vec::with_capacity(next_len);
@@ -12179,6 +12203,7 @@ impl<'a> InferenceEngine<'a> {
         values.sort();
         values.dedup();
         if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             None
         } else {
             Some(values)
@@ -12516,6 +12541,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     results.push(Self::resolve_literal_no_arg_method(part, method_name)?);
                     if results.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12612,6 +12638,7 @@ impl<'a> InferenceEngine<'a> {
         let args = Self::literal_integer_variants(arg_type)?;
         let next_len = receivers.len().checked_mul(args.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12654,6 +12681,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12672,6 +12700,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12691,6 +12720,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut values = Vec::with_capacity(next_len);
@@ -12710,6 +12740,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 Some(Type::from_type_vec(
@@ -12733,6 +12764,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut tuples = Vec::with_capacity(next_len);
@@ -12777,6 +12809,7 @@ impl<'a> InferenceEngine<'a> {
                 let args = Self::literal_string_variants(arg_type)?;
                 let next_len = receivers.len().checked_mul(args.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 let mut tuples = Vec::with_capacity(next_len);
@@ -12794,6 +12827,7 @@ impl<'a> InferenceEngine<'a> {
                             parts.pop();
                         }
                         if parts.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                             return None;
                         }
                         tuples.push(Type::Tuple(
@@ -12811,6 +12845,7 @@ impl<'a> InferenceEngine<'a> {
         let counts = Self::literal_integer_convertible_variants(arg_type)?;
         let next_len = receivers.len().checked_mul(counts.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12823,6 +12858,7 @@ impl<'a> InferenceEngine<'a> {
                 let count = usize::try_from(*count).ok()?;
                 let byte_len = receiver.len().checked_mul(count)?;
                 if byte_len > Self::MAX_EXACT_LITERAL_STRING_BYTES {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralStringBytes);
                     return None;
                 }
                 values.push(receiver.repeat(count));
@@ -12835,6 +12871,7 @@ impl<'a> InferenceEngine<'a> {
         let arg_lists = Self::literal_string_format_arg_lists(arg_type)?;
         let next_len = receivers.len().checked_mul(arg_lists.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -12843,6 +12880,7 @@ impl<'a> InferenceEngine<'a> {
             for args in &arg_lists {
                 let value = Self::format_literal_string(receiver, args)?;
                 if value.len() > Self::MAX_EXACT_LITERAL_STRING_BYTES {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralStringBytes);
                     return None;
                 }
                 values.push(value);
@@ -12862,6 +12900,7 @@ impl<'a> InferenceEngine<'a> {
                     }
                     lists.push(vec![part.clone()]);
                     if lists.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -12972,6 +13011,7 @@ impl<'a> InferenceEngine<'a> {
                 let bases = Self::literal_integer_convertible_variants(base)?;
                 let next_len = strings.len().checked_mul(bases.len())?;
                 if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
 
@@ -13004,6 +13044,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.push(Self::kernel_integer_literal_value(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -13127,6 +13168,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(separators.len())?
             .checked_mul(chomp_values.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -13136,6 +13178,7 @@ impl<'a> InferenceEngine<'a> {
                 for chomp in chomp_values {
                     let items = Self::literal_string_line_items(receiver, separator, *chomp)?;
                     if items.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                     tuples.push(Type::Tuple(items));
@@ -13155,6 +13198,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(separators.len())?
             .checked_mul(chomp_values.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
 
@@ -13242,6 +13286,7 @@ impl<'a> InferenceEngine<'a> {
                     _ => 1,
                 };
                 if result_variant_count > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                     return None;
                 }
                 results.push(result);
@@ -13367,6 +13412,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_string_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13384,6 +13430,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_string_pattern_results(receivers: &[String], needles: &[String]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(needles.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13412,6 +13459,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(starts.len())?
             .checked_mul(lengths.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13435,6 +13483,7 @@ impl<'a> InferenceEngine<'a> {
         exclude_end: bool,
     ) -> Option<Type> {
         if receivers.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13450,6 +13499,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_byteslice_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13467,6 +13517,7 @@ impl<'a> InferenceEngine<'a> {
     fn literal_getbyte_index_results(receivers: &[String], indices: &[i64]) -> Option<Type> {
         let next_len = receivers.len().checked_mul(indices.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13491,6 +13542,7 @@ impl<'a> InferenceEngine<'a> {
             .checked_mul(starts.len())?
             .checked_mul(lengths.len())?;
         if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -13514,6 +13566,7 @@ impl<'a> InferenceEngine<'a> {
         exclude_end: bool,
     ) -> Option<Type> {
         if receivers.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             return None;
         }
         Some(Type::from_type_vec(
@@ -23147,7 +23200,7 @@ impl<'a> InferenceEngine<'a> {
         if open_splat.is_none()
             && matches!(
                 inner,
-                Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+                Type::MethodReturnRef(..) | Type::BlockCallRef(..) | Type::ReceiverMethodRef(..)
             )
             && Type::splat_elements(inner, &mut |ty| self.splat_to_a(ty)).is_none()
         {
@@ -23470,7 +23523,13 @@ impl<'a> InferenceEngine<'a> {
                         shape_supported = false;
                         continue;
                     };
-                    let Some(splat_fields) = Self::keyword_fields_from_splat_type(&value_type)
+                    // Only a record says which value each key holds; a `Hash[K, V]` mixes the
+                    // values of all keys, so it is no evidence for a single keyword.
+                    let splat_variants = Self::keyword_record_variants_from_type(&value_type);
+                    let splat_fields = splat_variants
+                        .as_ref()
+                        .and_then(|_| Self::keyword_fields_from_splat_type(&value_type));
+                    let (Some(splat_variants), Some(splat_fields)) = (splat_variants, splat_fields)
                     else {
                         if capture_shape
                             && matches!(&value_type, Type::ParamRef(_) | Type::KeywordParamRef(_))
@@ -23492,17 +23551,21 @@ impl<'a> InferenceEngine<'a> {
                         } else {
                             kw_types.clear();
                             shape_supported = false;
+                            let (known_fields, _) = self.keyword_splat_known_fields(
+                                class_name,
+                                &value_node,
+                                parse_result,
+                                scope,
+                            );
+                            for field in known_fields {
+                                if let RecordKey::Symbol(name) = field.key {
+                                    kw_types.insert(name, field.value);
+                                }
+                            }
                         }
                         continue;
                     };
                     if capture_shape {
-                        let Some(splat_variants) =
-                            Self::keyword_record_variants_from_type(&value_type)
-                        else {
-                            kw_types.clear();
-                            shape_supported = false;
-                            continue;
-                        };
                         saw_concrete_splat = true;
                         if let Some(shape_variants) = shape_variants.as_mut() {
                             shape_supported &= Self::merge_keyword_record_variants(
@@ -23546,6 +23609,7 @@ impl<'a> InferenceEngine<'a> {
             return false;
         };
         if variant_count > Type::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return false;
         }
         let mut merged = Vec::with_capacity(variant_count);
@@ -23720,6 +23784,178 @@ impl<'a> InferenceEngine<'a> {
                 Some(self.resolve_receiver_method_refs(&ty))
             }
         }
+    }
+
+    /// The symbol keys that `**node` is known to pass with their own value types, and
+    /// whether it may pass other keys too. Keys from an unknown part (such as `args` in
+    /// `{ **args, k: v }` or `args.merge(k: v)`) are not listed; a later explicit key is,
+    /// because it overrides whatever the unknown part held.
+    fn keyword_splat_known_fields(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Vec<RecordField>, bool) {
+        let unknown = (Vec::new(), true);
+        match node {
+            Node::ParenthesesNode { .. } => {
+                let Some(body) = node.as_parentheses_node().and_then(|paren| paren.body()) else {
+                    return unknown;
+                };
+                let Some(statements) = body.as_statements_node() else {
+                    return self.keyword_splat_known_fields(class_name, &body, parse_result, scope);
+                };
+                let mut statements = statements.body().iter();
+                match (statements.next(), statements.next()) {
+                    (Some(only), None) => {
+                        self.keyword_splat_known_fields(class_name, &only, parse_result, scope)
+                    }
+                    _ => unknown,
+                }
+            }
+            Node::HashNode { .. } => {
+                let hash = node.as_hash_node().expect("must be HashNode");
+                self.keyword_splat_known_fields_from_elements(
+                    class_name,
+                    hash.elements().iter(),
+                    parse_result,
+                    scope,
+                )
+            }
+            Node::CallNode { .. } if Self::is_plain_hash_merge_call(node) => {
+                // A Hash result shows this is `Hash#merge`, whose later arguments win.
+                let merged = self.infer_node_type(class_name, node, parse_result, scope);
+                if !Self::type_is_hash_like(&self.resolve_receiver_method_refs(&merged)) {
+                    return unknown;
+                }
+                let call = node.as_call_node().expect("must be CallNode");
+                let Some(receiver) = call.receiver() else {
+                    return unknown;
+                };
+                let (mut fields, mut open) =
+                    self.keyword_splat_known_fields(class_name, &receiver, parse_result, scope);
+                for arg in call
+                    .arguments()
+                    .iter()
+                    .flat_map(|args| args.arguments().iter())
+                {
+                    let (arg_fields, arg_open) = match arg.as_keyword_hash_node() {
+                        Some(hash) => self.keyword_splat_known_fields_from_elements(
+                            class_name,
+                            hash.elements().iter(),
+                            parse_result,
+                            scope,
+                        ),
+                        None => {
+                            self.keyword_splat_known_fields(class_name, &arg, parse_result, scope)
+                        }
+                    };
+                    Self::overlay_keyword_splat_fields(
+                        &mut fields,
+                        &mut open,
+                        arg_fields,
+                        arg_open,
+                    );
+                }
+                (fields, open)
+            }
+            Node::NilNode { .. } => (Vec::new(), false),
+            _ => {
+                let ty = self.infer_node_type(class_name, node, parse_result, scope);
+                let ty = self.resolve_receiver_method_refs(&ty);
+                match Self::keyword_record_variants_from_type(&ty)
+                    .and_then(|_| Self::keyword_fields_from_splat_type(&ty))
+                {
+                    Some(fields) => (fields, false),
+                    None => unknown,
+                }
+            }
+        }
+    }
+
+    fn keyword_splat_known_fields_from_elements<'n>(
+        &mut self,
+        class_name: &str,
+        elements: impl Iterator<Item = Node<'n>>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Vec<RecordField>, bool) {
+        let mut fields = Vec::new();
+        let mut open = false;
+        for elem in elements {
+            let (elem_fields, elem_open) = match &elem {
+                Node::AssocNode { .. } => {
+                    let assoc = elem.as_assoc_node().expect("must be AssocNode");
+                    match Self::record_key_from_node(&assoc.key()) {
+                        Some(RecordKey::Symbol(name)) => {
+                            let value = self.infer_node_type(
+                                class_name,
+                                &assoc.value(),
+                                parse_result,
+                                scope,
+                            );
+                            let field = RecordField {
+                                key: RecordKey::Symbol(name),
+                                value,
+                                optional: false,
+                            };
+                            (vec![field], false)
+                        }
+                        // A string key never matches a keyword parameter.
+                        Some(RecordKey::String(_)) => (Vec::new(), false),
+                        None => (Vec::new(), true),
+                    }
+                }
+                Node::AssocSplatNode { .. } => {
+                    let assoc = elem.as_assoc_splat_node().expect("must be AssocSplatNode");
+                    match assoc.value() {
+                        Some(value) => {
+                            self.keyword_splat_known_fields(class_name, &value, parse_result, scope)
+                        }
+                        None => (Vec::new(), true),
+                    }
+                }
+                _ => (Vec::new(), true),
+            };
+            Self::overlay_keyword_splat_fields(&mut fields, &mut open, elem_fields, elem_open);
+        }
+        (fields, open)
+    }
+
+    fn overlay_keyword_splat_fields(
+        fields: &mut Vec<RecordField>,
+        open: &mut bool,
+        additions: Vec<RecordField>,
+        additions_open: bool,
+    ) {
+        if additions_open {
+            // The unknown keys may override any key known so far.
+            fields.clear();
+            *open = true;
+        }
+        for field in additions {
+            match fields.iter_mut().find(|known| known.key == field.key) {
+                Some(existing) if field.optional => {
+                    existing.value = existing.value.clone().union_with(field.value);
+                }
+                Some(existing) => *existing = field,
+                None => fields.push(field),
+            }
+        }
+    }
+
+    fn is_plain_hash_merge_call(node: &Node<'_>) -> bool {
+        node.as_call_node().is_some_and(|call| {
+            call.name().as_slice() == b"merge"
+                && call.receiver().is_some()
+                && call.block().is_none()
+                && call.arguments().is_none_or(|args| {
+                    args.arguments()
+                        .iter()
+                        .all(|arg| !matches!(arg, Node::SplatNode { .. }))
+                })
+        })
     }
 
     fn call_has_keyword_splat(call_node: &ruby_prism::CallNode<'_>) -> bool {
@@ -25687,6 +25923,7 @@ impl<'a> InferenceEngine<'a> {
         depth: usize,
     ) -> Option<Vec<Type>> {
         if depth > 8 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::BlockParamDepth);
             return None;
         }
         let (dispatch_owner, method_is_singleton) =
@@ -26368,7 +26605,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|field| Self::type_contains_block_return_ref(&field.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_block_return_ref(receiver)
                     || Self::type_contains_block_return_ref(result)
             }
@@ -26387,6 +26625,10 @@ impl<'a> InferenceEngine<'a> {
     fn substitute_block_return_ref(ty: Type, block_return_type: &Type) -> Type {
         match ty {
             Type::BlockReturnRef => block_return_type.clone(),
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call,
+                Box::new(Self::substitute_block_return_ref(*block, block_return_type)),
+            ),
             Type::Union(parts) => Type::from_type_vec_preserve_untyped(
                 parts
                     .into_iter()
@@ -26555,6 +26797,7 @@ impl<'a> InferenceEngine<'a> {
         depth: usize,
     ) -> Option<Type> {
         if depth > 8 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::BlockSelfDepth);
             return None;
         }
         let method =
@@ -30390,7 +30633,7 @@ impl<'a> InferenceEngine<'a> {
                     .and_then(|subject| self.resolve_subject_input_type(class_name, scope, subject))
                     .map(|ty| {
                         // A pure reader stays deferred only while other writers can still add types.
-                        if matches!(ty, Type::MethodReturnRef(..)) {
+                        if matches!(ty, Type::MethodReturnRef(..) | Type::BlockCallRef(..)) {
                             ty
                         } else {
                             self.resolve_receiver_method_refs(&ty)
@@ -31175,6 +31418,7 @@ impl<'a> InferenceEngine<'a> {
 
         let projected = elem_types.iter().map(Self::type_complexity).sum::<usize>() + 1;
         if projected > Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::TypeComplexity);
             let merged = Type::from_type_vec(elem_types);
             Some(Type::Array(Some(Box::new(merged))))
         } else {
@@ -31671,6 +31915,9 @@ impl<'a> InferenceEngine<'a> {
 
         let mut all_static_keys = true;
         let preserve_record_shape = elements.len() <= Self::MAX_PRECISE_RECORD_LITERAL_FIELDS;
+        if !preserve_record_shape {
+            crate::guard_stats::hit(crate::guard_stats::Guard::RecordLiteralFields);
+        }
         let mut record_fields = Vec::new();
         let mut key_types = Vec::new();
         let mut value_types = Vec::new();
@@ -32993,6 +33240,14 @@ impl<'a> InferenceEngine<'a> {
                                 block
                             })
                         };
+                        let own_block_return = block
+                            .as_ref()
+                            .filter(|_| {
+                                call_node
+                                    .block()
+                                    .is_some_and(|block| block.as_block_node().is_some())
+                            })
+                            .map(|block| block.return_type.clone());
                         let arg_types_for_resolve = arg_types.clone();
                         let kw_types_for_resolve = kw_types.clone();
                         let forwarded_block = (block.is_none()
@@ -33090,6 +33345,17 @@ impl<'a> InferenceEngine<'a> {
                         }
                         if let Some(block_result) = user_defined_block_call_result {
                             break 'no_recv block_result;
+                        }
+                        if call_node.block().is_some()
+                            && !self_overridden
+                            && let Some(framework_result) = self
+                                .synthetic_active_record_block_method_return(
+                                    &implicit_self_type,
+                                    &method_name,
+                                    own_block_return.as_ref(),
+                                )
+                        {
+                            break 'no_recv framework_result;
                         }
                         // A block call that reaches a declared core method resolves through its
                         // signature; a source method, or one defined later, has its own rules.
@@ -33269,7 +33535,9 @@ impl<'a> InferenceEngine<'a> {
                                 && direct != Type::Untyped
                                 && !matches!(
                                     &direct,
-                                    Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..)
+                                    Type::MethodReturnRef(..)
+                                        | Type::BlockCallRef(..)
+                                        | Type::ReceiverMethodRef(..)
                                 )
                                 && Self::is_concrete(&direct)
                             {
@@ -33288,7 +33556,12 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
 
-                        Type::MethodReturnRef(class_name.into(), method_name.clone().into())
+                        let call =
+                            Type::MethodReturnRef(class_name.into(), method_name.clone().into());
+                        match own_block_return {
+                            Some(block) => Type::BlockCallRef(Box::new(call), Box::new(block)),
+                            None => call,
+                        }
                     };
                     let result = Self::include_optional_control_type(result, &block_break_type);
                     let result = Self::override_result_with_self_fact(
@@ -35177,6 +35450,13 @@ impl<'a> InferenceEngine<'a> {
                             {
                                 break 'recv wrap(block_result);
                             }
+                            // `&block` forwarding the method's own block gives what `yield` gives.
+                            let own_block_return =
+                                if Self::forwards_current_block_param(&call_node, scope) {
+                                    Some(Type::BlockReturnRef)
+                                } else {
+                                    first_pass_block_return.clone()
+                                };
                             let outer_chain = self.block_pass_chain;
                             if block_uses_rbs_signature {
                                 if outer_chain == BlockPassChain::Unbound {
@@ -35185,26 +35465,33 @@ impl<'a> InferenceEngine<'a> {
                                     self.block_pass_chain = BlockPassChain::Bound;
                                 }
                             }
-                            let generic_result = self.resolve_block_call_generic(
-                                class_name,
-                                &call_node,
-                                &safe_nav_receiver_type,
-                                &method_name,
-                                parse_result,
-                                scope,
-                            );
+                            // The block form of a framework method can differ from the blockless
+                            // signature the generic dispatch reads (`find_each { }` is nil).
+                            let framework_block_result = self
+                                .synthetic_active_record_block_method_return(
+                                    &safe_nav_receiver_type,
+                                    &method_name,
+                                    own_block_return.as_ref(),
+                                );
+                            let generic_result = if framework_block_result.is_some() {
+                                None
+                            } else {
+                                self.resolve_block_call_generic(
+                                    class_name,
+                                    &call_node,
+                                    &safe_nav_receiver_type,
+                                    &method_name,
+                                    parse_result,
+                                    scope,
+                                )
+                            };
                             self.block_pass_chain = outer_chain;
                             self.unbound_block_return = None;
                             if let Some(block_result) = generic_result {
                                 break 'recv wrap(block_result);
                             }
-                            if let Some(batch_result) = self
-                                .synthetic_active_record_block_method_return(
-                                    &safe_nav_receiver_type,
-                                    &method_name,
-                                )
-                            {
-                                break 'recv wrap(batch_result);
+                            if let Some(framework_result) = framework_block_result {
+                                break 'recv wrap(framework_result);
                             }
                         } else {
                             if matches!(method_name.as_str(), "inject" | "reduce")
@@ -35894,10 +36181,19 @@ impl<'a> InferenceEngine<'a> {
                                 )
                             })
                         } else {
-                            Type::ReceiverMethodRef(
+                            let call = Type::ReceiverMethodRef(
                                 Box::new(safe_nav_receiver_type.clone()),
                                 Sym::new(&method_name),
-                            )
+                            );
+                            // The receiver may turn out to be a relation whose block form
+                            // differs from the blockless one (`find_each { }`).
+                            if call_node.block().is_some()
+                                && crate::rails::relation_api::returns_nil_with_block(&method_name)
+                            {
+                                Type::BlockCallRef(Box::new(call), Box::new(Type::Untyped))
+                            } else {
+                                call
+                            }
                         };
                         wrap(result)
                     };
@@ -36243,7 +36539,7 @@ impl<'a> InferenceEngine<'a> {
                     .and_then(|subject| self.resolve_subject_input_type(class_name, scope, subject))
                     .map(|ty| {
                         // A pure reader stays deferred only while other writers can still add types.
-                        if matches!(ty, Type::MethodReturnRef(..)) {
+                        if matches!(ty, Type::MethodReturnRef(..) | Type::BlockCallRef(..)) {
                             ty
                         } else {
                             self.resolve_receiver_method_refs(&ty)
@@ -37554,6 +37850,9 @@ impl<'a> InferenceEngine<'a> {
 
         let mut all_static_keys = true;
         let preserve_record_shape = elements.len() <= Self::MAX_PRECISE_RECORD_LITERAL_FIELDS;
+        if !preserve_record_shape {
+            crate::guard_stats::hit(crate::guard_stats::Guard::RecordLiteralFields);
+        }
         let mut record_fields: Vec<RecordField> = Vec::new();
         let mut key_types = Vec::new();
         let mut value_types = Vec::new();
@@ -37755,6 +38054,7 @@ impl<'a> InferenceEngine<'a> {
                 continue;
             };
             if next_len > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                 variants = None;
                 continue;
             }
@@ -37828,6 +38128,7 @@ impl<'a> InferenceEngine<'a> {
                 for part in parts {
                     values.extend(Self::interpolation_string_values(part)?);
                     if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+                        crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
                         return None;
                     }
                 }
@@ -37838,6 +38139,7 @@ impl<'a> InferenceEngine<'a> {
         values.sort();
         values.dedup();
         if values.len() > Self::MAX_INTERPOLATED_LITERAL_VARIANTS {
+            crate::guard_stats::hit(crate::guard_stats::Guard::LiteralVariants);
             None
         } else {
             Some(values)
@@ -42946,6 +43248,7 @@ impl<'a> InferenceEngine<'a> {
                                             | Type::ParamRef(_)
                                             | Type::KeywordParamRef(_)
                                             | Type::MethodReturnRef(..)
+                                            | Type::BlockCallRef(..)
                                             | Type::ReceiverMethodRef(..)
                                     )
                             )
@@ -53793,6 +54096,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::SplatRef(_) => true,
             // A flow projection of a deferred value is still unknown until the call site.
             Type::NonNilProjection(inner)
@@ -54673,7 +54977,7 @@ impl<'a> InferenceEngine<'a> {
         let sym_return_type = self.resolve_receiver_method_refs(&sym_return_type);
         let waits_on_method_return = matches!(
             sym_return_type,
-            Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _)
+            Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _) | Type::BlockCallRef(..)
         );
         if sym_return_type != Type::Untyped && !waits_on_method_return {
             return sym_return_type;
@@ -54920,7 +55224,15 @@ impl<'a> InferenceEngine<'a> {
             call_kw_arg_types,
         ) {
             Some(context) => context,
-            None => return Type::Untyped,
+            None => {
+                return self
+                    .synthetic_active_record_block_method_return(
+                        receiver_type,
+                        method_name,
+                        Some(block_result_type),
+                    )
+                    .unwrap_or(Type::Untyped);
+            }
         };
         let rbs_mt = overload.method_type;
 
@@ -55429,6 +55741,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::PatternIndexRef(_, _)
             | Type::PatternRestRef(_)
@@ -56086,6 +56399,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _) => true,
@@ -56551,7 +56865,10 @@ impl<'a> InferenceEngine<'a> {
         // cannot show that.
         if matches!(
             forwarded_receiver,
-            Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..) | Type::Untyped
+            Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
+                | Type::ReceiverMethodRef(..)
+                | Type::Untyped
         ) {
             return None;
         }
@@ -58708,6 +59025,9 @@ impl<'a> InferenceEngine<'a> {
                     Some(ty) => self.try_resolve_receiver_inline_depth(class_name, &ty, depth + 1),
                 }
             }
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => {
+                self.try_resolve_receiver_inline_depth(class_name, call, depth + 1)
+            }
             Type::MethodReturnRef(ref_class, method_name) => {
                 if let Some(ty) =
                     self.registry
@@ -58742,6 +59062,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::KeywordParamRef(_)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::PatternIndexRef(_, _)
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternRestRef(_)
@@ -58892,7 +59213,8 @@ impl<'a> InferenceEngine<'a> {
                 | Type::TruthyProjection(inner)
                 | Type::FalsyProjection(inner)
                 | Type::NonNilProjection(inner) => collect_params(inner, positional, keywords),
-                Type::DeferredSafeNavigation(receiver, result) => {
+                Type::DeferredSafeNavigation(receiver, result)
+                | Type::BlockCallRef(receiver, result) => {
                     collect_params(receiver, positional, keywords);
                     collect_params(result, positional, keywords);
                 }
@@ -59053,9 +59375,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields.iter().any(|field| contains(&field.value)),
             Type::Generic { args, .. } => args.iter().any(contains),
             Type::Proc(proc_type) => contains(&proc_type.return_type),
-            Type::DeferredSafeNavigation(receiver, result) => {
-                contains(receiver) || contains(result)
-            }
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => contains(receiver) || contains(result),
             _ => false,
         }
     }
@@ -59064,7 +59385,7 @@ impl<'a> InferenceEngine<'a> {
     /// A call on a parameter alone (`param.make`) waits for the callers instead.
     fn type_contains_method_reference(ty: &Type) -> bool {
         match ty {
-            Type::MethodReturnRef(..) => true,
+            Type::MethodReturnRef(..) | Type::BlockCallRef(..) => true,
             Type::ReceiverMethodRef(receiver, _) => match receiver.as_ref() {
                 Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::IvarRef(_) => false,
                 Type::ReceiverMethodRef(..) | Type::Union(_) => {
@@ -59588,6 +59909,7 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::ReceiverMethodRef(_, _)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::PatternIndexRef(_, _)
             | Type::PatternKeyRef(_, _)
             | Type::PatternRestRef(_)
@@ -59899,6 +60221,7 @@ impl<'a> InferenceEngine<'a> {
         match ty {
             Type::Union(parts) => parts.iter().any(Self::resolution_can_yield_unknown_arm),
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
@@ -60034,6 +60357,7 @@ impl<'a> InferenceEngine<'a> {
     fn receiver_resolution_is_identity(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
@@ -60078,6 +60402,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> Type {
         const MAX_DEPTH: usize = 32;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::ReceiverRefDepth);
             return ty.clone();
         }
         if Self::is_unknown_receiver_chain(ty) || Self::receiver_resolution_is_identity(ty) {
@@ -60088,6 +60413,7 @@ impl<'a> InferenceEngine<'a> {
         let key = matches!(
             ty,
             Type::MethodReturnRef(..)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(..)
                 | Type::DeferredSafeNavigation(..)
         )
@@ -60101,6 +60427,14 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         let resolved = match ty {
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => self
+                .resolve_receiver_method_refs_depth(
+                    call,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    preserve_untyped,
+                ),
             Type::MethodReturnRef(class_name, method_name) => {
                 self.ensure_class_available(class_name);
                 let resolved = self
@@ -60191,6 +60525,16 @@ impl<'a> InferenceEngine<'a> {
                     Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
                 }
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_receiver_method_refs_depth(
+                    block,
+                    depth + 1,
+                    memo,
+                    visiting,
+                    preserve_untyped,
+                )),
+            ),
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_receiver_method_refs_depth(
@@ -60446,6 +60790,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> Type {
         const MAX_DEPTH: usize = 32;
         if depth >= MAX_DEPTH {
+            crate::guard_stats::hit(crate::guard_stats::Guard::DestructureRefDepth);
             return ty.clone();
         }
         let key = (ty.clone(), false);
@@ -60456,6 +60801,13 @@ impl<'a> InferenceEngine<'a> {
             return ty.clone();
         }
         let resolved = match ty {
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => self
+                .resolve_receiver_method_refs_for_destructuring_depth(
+                    call,
+                    depth + 1,
+                    memo,
+                    visiting,
+                ),
             Type::MethodReturnRef(class_name, method_name) => {
                 self.ensure_class_available(class_name);
                 let resolved = self
@@ -60507,6 +60859,15 @@ impl<'a> InferenceEngine<'a> {
                     Type::ReceiverMethodRef(Box::new(resolved_receiver), *method_name)
                 }
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(self.resolve_receiver_method_refs_for_destructuring_depth(
+                    block,
+                    depth + 1,
+                    memo,
+                    visiting,
+                )),
+            ),
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_receiver_method_refs_for_destructuring_depth(
@@ -60704,6 +61065,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -60792,6 +61154,7 @@ impl<'a> InferenceEngine<'a> {
             Type::MethodReturnRef(class_name, method_name) => !self
                 .registry
                 .has_any_method_variant(class_name.as_str(), method_name.as_str()),
+            Type::BlockCallRef(call, _) => self.waits_on_later_definition(call),
             _ => false,
         }
     }
@@ -60799,6 +61162,7 @@ impl<'a> InferenceEngine<'a> {
     fn type_contains_receiver_resolution_ref(ty: &Type) -> bool {
         match ty {
             Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => parts
@@ -60858,7 +61222,10 @@ impl<'a> InferenceEngine<'a> {
 
         let is_unresolved = matches!(
             return_type,
-            Type::Untyped | Type::MethodReturnRef(_, _) | Type::ReceiverMethodRef(_, _)
+            Type::Untyped
+                | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
+                | Type::ReceiverMethodRef(_, _)
         );
         if !is_unresolved {
             return false;
@@ -60918,6 +61285,7 @@ impl<'a> InferenceEngine<'a> {
                     || method == "authorize"
                     || method == "authorize!"
             }
+            Type::BlockCallRef(call, _) => self.return_type_is_controller_void(class_name, call),
             Type::Union(parts) => parts
                 .iter()
                 .all(|t| self.return_type_is_controller_void(class_name, t)),
@@ -63655,6 +64023,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::PatternIndexRef(_, _)
             | Type::PatternRestRef(_)
@@ -67060,6 +67429,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _) => out.push(ty.clone()),
@@ -67091,6 +67461,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -67118,6 +67489,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
@@ -68702,7 +69074,7 @@ impl<'a> InferenceEngine<'a> {
             .cloned()
             .map(|ctx| self.enter_method_body_context(ctx));
 
-        let (raw_param_types, has_keyword_sites) = {
+        let (raw_param_types, has_keyword_sites, has_call_site) = {
             let call_sites = self.registry.get_call_sites(class_name);
             let method_call_sites: Vec<&CallSite> = call_sites
                 .iter()
@@ -68712,6 +69084,7 @@ impl<'a> InferenceEngine<'a> {
                 })
                 .chain(&includer_call_sites)
                 .collect();
+            let has_call_site = !method_call_sites.is_empty();
             let has_keyword_sites = method_call_sites.iter().any(|site| {
                 !site.keyword_arg_types.is_empty() || site.keyword_rest_shape.is_some()
             });
@@ -68737,7 +69110,17 @@ impl<'a> InferenceEngine<'a> {
                     &method_call_sites,
                 ),
                 has_keyword_sites,
+                has_call_site,
             )
+        };
+        // A call that leaves an optional parameter out gives it the default's own value. With
+        // no caller known, one may pass another value: the default widens as an argument does.
+        let default_value = |default_ty: Type| {
+            if has_call_site {
+                default_ty
+            } else {
+                default_ty.widen_arg_for_param()
+            }
         };
         let resolved_param_types: Vec<Type> = raw_param_types
             .iter()
@@ -68848,7 +69231,7 @@ impl<'a> InferenceEngine<'a> {
                                 }
                             }
                             ty = if ty == Type::Untyped {
-                                default_ty
+                                default_value(default_ty)
                             } else {
                                 ty.union_with(default_ty)
                             };
@@ -68896,7 +69279,7 @@ impl<'a> InferenceEngine<'a> {
                         let ty = if pi.kind == ParamKind::KeywordOptional {
                             if let Some(default_ty) = pi.default_type.clone() {
                                 if matches!(ty, Type::Untyped | Type::KeywordParamRef(_)) {
-                                    default_ty
+                                    default_value(default_ty)
                                 } else {
                                     ty.union_with(default_ty)
                                 }
@@ -69240,6 +69623,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::GlobalVariableRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::SplatRef(_) => None,
             other => Some(other.clone()),
         }
@@ -69360,7 +69744,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(..)
             | Type::GlobalVariableRef(_)
             | Type::IvarRef(_)
-            | Type::MethodReturnRef(..) => true,
+            | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => {
                 parts.iter().any(Self::type_needs_backward_propagation)
             }
@@ -69408,7 +69793,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|f| Self::type_contains_unresolved_pattern_ref(&f.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_unresolved_pattern_ref(receiver)
                     || Self::type_contains_unresolved_pattern_ref(result)
             }
@@ -69434,7 +69820,8 @@ impl<'a> InferenceEngine<'a> {
             Type::Record(fields) => fields
                 .iter()
                 .any(|f| Self::type_contains_pattern_ref(&f.value)),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 Self::type_contains_pattern_ref(receiver) || Self::type_contains_pattern_ref(result)
             }
             _ => false,

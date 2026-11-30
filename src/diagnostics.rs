@@ -721,7 +721,7 @@ fn reason_from_type(ty: &Type, annotated: bool) -> TypeHoleReason {
     match ty {
         Type::Untyped | Type::Todo => TypeHoleReason::Unknown,
         Type::ParamRef(_) | Type::KeywordParamRef(_) => TypeHoleReason::MissingCallSite,
-        Type::MethodReturnRef(_, _) | Type::ReceiverMethodRef(_, _) => {
+        Type::MethodReturnRef(_, _) | Type::BlockCallRef(..) | Type::ReceiverMethodRef(_, _) => {
             TypeHoleReason::MissingMethod
         }
         Type::IvarRef(_) => TypeHoleReason::MissingInstanceVariable,
@@ -769,6 +769,7 @@ fn type_contains_hole(ty: &Type) -> bool {
         | Type::KeywordParamRef(_)
         | Type::IvarRef(_)
         | Type::MethodReturnRef(_, _)
+        | Type::BlockCallRef(..)
         | Type::ReceiverMethodRef(_, _)
         | Type::DeferredSafeNavigation(_, _) => true,
         Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {

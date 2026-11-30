@@ -1212,6 +1212,7 @@ impl TypeRegistry {
                 Some(
                     ref deferred @ (Type::IvarRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
                     | Type::DeferredSafeNavigation(..)),
                 ) => {
@@ -1237,6 +1238,7 @@ impl TypeRegistry {
                                         resolved,
                                         Type::IvarRef(_)
                                             | Type::MethodReturnRef(..)
+                                            | Type::BlockCallRef(..)
                                             | Type::ReceiverMethodRef(..)
                                             | Type::DeferredSafeNavigation(..)
                                     )
@@ -1502,7 +1504,10 @@ impl TypeRegistry {
         {
             let block_return_type =
                 self.resolve_block_return_type(owner_class, &method.name, method.is_singleton);
-            let block_return_type = if matches!(block_return_type, Type::MethodReturnRef(..)) {
+            let block_return_type = if matches!(
+                block_return_type,
+                Type::MethodReturnRef(..) | Type::BlockCallRef(..)
+            ) {
                 self.resolve_deferred_refs_for_context(
                     owner_class,
                     method.is_singleton,
@@ -1574,7 +1579,7 @@ impl TypeRegistry {
         })
     }
 
-    fn resolve_block_return_type(
+    pub(super) fn resolve_block_return_type(
         &self,
         class_name: &str,
         method_name: &str,
@@ -1610,19 +1615,28 @@ impl TypeRegistry {
         method: &MethodDef,
         ty: &Type,
     ) -> Type {
+        Self::substitute_block_return_refs(ty, &|| {
+            self.resolve_block_return_type(owner_class, &method.name, method.is_singleton)
+        })
+    }
+
+    pub(super) fn substitute_block_return_refs(ty: &Type, block_return: &dyn Fn() -> Type) -> Type {
         match ty {
-            Type::BlockReturnRef => {
-                self.resolve_block_return_type(owner_class, &method.name, method.is_singleton)
-            }
+            Type::BlockReturnRef => block_return(),
+            // The block of a nested call is written where this method's block is in scope.
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(Self::substitute_block_return_refs(block, block_return)),
+            ),
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::resolve_safe_navigation(receiver, result, |part| {
-                    self.resolve_block_return_refs(owner_class, method, part)
+                    Self::substitute_block_return_refs(part, block_return)
                 })
             }
             Type::Union(parts) => {
                 let resolved: Vec<Type> = parts
                     .iter()
-                    .map(|part| self.resolve_block_return_refs(owner_class, method, part))
+                    .map(|part| Self::substitute_block_return_refs(part, block_return))
                     .collect();
                 if Type::is_short_circuit_array_shape_union(ty) {
                     Type::from_type_vec_preserve_short_circuit_array_shape(resolved)
@@ -1633,38 +1647,34 @@ impl TypeRegistry {
             Type::Intersection(parts) => Type::Intersection(
                 parts
                     .iter()
-                    .map(|part| self.resolve_block_return_refs(owner_class, method, part))
+                    .map(|part| Self::substitute_block_return_refs(part, block_return))
                     .collect(),
             ),
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(
-                self.resolve_block_return_refs(owner_class, method, inner),
+                Self::substitute_block_return_refs(inner, block_return),
             ))),
             Type::Hash(Some(key), Some(value)) => Type::Hash(
-                Some(Box::new(self.resolve_block_return_refs(
-                    owner_class,
-                    method,
+                Some(Box::new(Self::substitute_block_return_refs(
                     key,
+                    block_return,
                 ))),
-                Some(Box::new(self.resolve_block_return_refs(
-                    owner_class,
-                    method,
+                Some(Box::new(Self::substitute_block_return_refs(
                     value,
+                    block_return,
                 ))),
             ),
             Type::Hash(Some(key), None) => Type::Hash(
-                Some(Box::new(self.resolve_block_return_refs(
-                    owner_class,
-                    method,
+                Some(Box::new(Self::substitute_block_return_refs(
                     key,
+                    block_return,
                 ))),
                 None,
             ),
             Type::Hash(None, Some(value)) => Type::Hash(
                 None,
-                Some(Box::new(self.resolve_block_return_refs(
-                    owner_class,
-                    method,
+                Some(Box::new(Self::substitute_block_return_refs(
                     value,
+                    block_return,
                 ))),
             ),
             Type::Record(fields) => Type::Record(
@@ -1672,7 +1682,7 @@ impl TypeRegistry {
                     .iter()
                     .map(|field| RecordField {
                         key: field.key.clone(),
-                        value: self.resolve_block_return_refs(owner_class, method, &field.value),
+                        value: Self::substitute_block_return_refs(&field.value, block_return),
                         optional: field.optional,
                     })
                     .collect(),
@@ -1680,11 +1690,11 @@ impl TypeRegistry {
             Type::Tuple(elems) => Type::Tuple(
                 elems
                     .iter()
-                    .map(|elem| self.resolve_block_return_refs(owner_class, method, elem))
+                    .map(|elem| Self::substitute_block_return_refs(elem, block_return))
                     .collect(),
             ),
             Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(|return_type| {
-                self.resolve_block_return_refs(owner_class, method, return_type)
+                Self::substitute_block_return_refs(return_type, block_return)
             }))),
             _ => ty.clone(),
         }

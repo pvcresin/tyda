@@ -159,3 +159,27 @@ class Calculator
   def run: -> Integer
 end
 ```
+
+## Fallback to the same method on another instance adds nothing
+
+### update
+
+```ruby
+class Config
+  def initialize
+    @fallback = Config.new
+    @name = "x"
+  end
+
+  def name = @name || @fallback.name
+end
+```
+
+### result
+
+```rbs
+class Config
+  def initialize: -> void
+  def name: -> "x"
+end
+```
