@@ -238,7 +238,7 @@ pub(in crate::inference) fn synthetic_method_return(
         "tag" => Type::Class(Sym::new(TAG_BUILDER)),
         "content_tag" | "link_to" | "button_to" | "image_tag" | "safe_join" | "asset_path"
         | "asset_url" | "image_path" | "time_ago_in_words" | "pluralize" | "simple_format"
-        | "dom_id" | "dom_class" => Type::String,
+        | "dom_id" | "dom_class" | "h" | "html_escape" => Type::String,
         // These return nil for nil input.
         "truncate"
         | "number_to_human"
