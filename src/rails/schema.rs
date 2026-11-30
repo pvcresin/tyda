@@ -13,31 +13,34 @@ use crate::registry::{MethodDef, ParamInfo, TypeRegistry};
 use crate::types::{ParamKind, Type};
 
 #[derive(Clone)]
-struct ColumnDef {
-    name: String,
-    col_type: Type,
-    nullable: bool,
+pub(super) struct ColumnDef {
+    pub(super) name: String,
+    pub(super) col_type: Type,
+    pub(super) nullable: bool,
 }
 
 #[derive(Clone)]
-struct AssociationDef {
+pub(super) struct AssociationDef {
     name: String,
     target_class: String,
     nullable: bool,
 }
 
-struct TableDef {
-    table_name: String,
-    class_name: String,
-    columns: Vec<ColumnDef>,
-    associations: Vec<AssociationDef>,
+pub(super) struct TableDef {
+    pub(super) table_name: String,
+    pub(super) class_name: String,
+    pub(super) columns: Vec<ColumnDef>,
+    pub(super) associations: Vec<AssociationDef>,
+    /// The table may have columns that are not in `columns`.
+    pub(super) open: bool,
 }
 
 pub fn load_schema(root: &Path, registry: &mut TypeRegistry) {
     let preload_timing = std::env::var_os("TYDA_PRELOAD_TIMING").is_some();
     let schema_path = root.join("db").join("schema.rb");
     let structure_path = root.join("db").join("structure.sql");
-    if !schema_path.exists() && !structure_path.exists() {
+    let migrate_path = root.join("db").join("migrate");
+    if !schema_path.exists() && !structure_path.exists() && !migrate_path.is_dir() {
         return;
     }
     let t = std::time::Instant::now();
@@ -55,7 +58,7 @@ pub fn load_schema(root: &Path, registry: &mut TypeRegistry) {
         };
         parse_structure_sql(&source, root, &overrides)
     } else {
-        return;
+        super::migrations::replay_migrations(root)
     };
     let parse_tables_ms = t.elapsed().as_secs_f64() * 1000.0;
     let t = std::time::Instant::now();
@@ -119,6 +122,7 @@ fn parse_structure_sql(
                 class_name,
                 columns: std::mem::take(&mut current_columns),
                 associations: Vec::new(),
+                open: false,
             });
             continue;
         }
@@ -222,6 +226,7 @@ fn parse_create_table(
         class_name,
         columns,
         associations,
+        open: false,
     })
 }
 
@@ -286,7 +291,7 @@ fn parse_structure_table_start(line: &str) -> Option<String> {
     extract_structure_table_name(table_ref)
 }
 
-fn extract_structure_table_name(table_ref: &str) -> Option<String> {
+pub(super) fn extract_structure_table_name(table_ref: &str) -> Option<String> {
     let last = table_ref.rsplit('.').next()?.trim();
     let unquoted = unquote_sql_ident(last);
     (!unquoted.is_empty()).then(|| unquoted.to_string())
@@ -731,6 +736,9 @@ fn register_table_methods_as(owner: &str, table: &TableDef, registry: &mut TypeR
     }
     registry.register_dirty_pattern_columns(owner, dirty_columns);
     registry.register_non_null_columns(owner, non_null_columns);
+    if table.open {
+        registry.mark_schema_columns_open(owner);
+    }
     for assoc in &table.associations {
         let assoc_type = nullable_type(&Type::Class(Sym::new(&assoc.target_class)), assoc.nullable);
         register_attribute_methods(owner, &assoc.name, assoc_type, registry);

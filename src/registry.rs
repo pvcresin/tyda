@@ -1110,6 +1110,8 @@ pub struct DirtyPattern {
     columns: Vec<(Sym, Type)>,
     /// Columns declared `null: false` (or with a default), whose readers never return nil.
     non_null_columns: Vec<Sym>,
+    /// The table may have columns that are not listed.
+    open: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirtyKind {
@@ -1210,6 +1212,7 @@ impl DirtyPattern {
         Self {
             columns,
             non_null_columns: Vec::new(),
+            open: false,
         }
     }
 
@@ -1217,6 +1220,7 @@ impl DirtyPattern {
         self.columns.is_empty()
     }
     fn merge_from(&mut self, other: &DirtyPattern) {
+        self.open |= other.open;
         for (name, ty) in &other.columns {
             if !self.columns.iter().any(|(existing, _)| existing == name) {
                 self.columns.push((*name, ty.clone()));
@@ -4298,7 +4302,19 @@ impl TypeRegistry {
     }
 
     /// static evaluation of `column_names`: dirty pattern column order, and STI inherits via the superclass chain.
+    /// `None` when the table may have columns that are not listed.
     pub fn schema_column_names(&self, class_name: &str) -> Option<Vec<String>> {
+        let pattern = self.schema_columns(class_name)?;
+        (!pattern.open).then(|| {
+            pattern
+                .columns
+                .iter()
+                .map(|(name, _)| name.as_str().to_string())
+                .collect()
+        })
+    }
+
+    fn schema_columns(&self, class_name: &str) -> Option<&DirtyPattern> {
         let mut current = Some(class_name.to_string());
         let mut depth = 0;
         while let Some(cls) = current {
@@ -4308,13 +4324,7 @@ impl TypeRegistry {
             depth += 1;
             let data = self.class_data.get(cls.as_str())?;
             if let Some(pattern) = data.cold().dirty_method_pattern.as_ref() {
-                return Some(
-                    pattern
-                        .columns
-                        .iter()
-                        .map(|(name, _)| name.as_str().to_string())
-                        .collect(),
-                );
+                return Some(pattern);
             }
             current = data.superclass.as_ref().map(|sc| {
                 self.resolve_superclass_ref_borrow(&cls, sc.as_ref())
@@ -4544,6 +4554,18 @@ impl TypeRegistry {
             if !pattern.non_null_columns.contains(&name) {
                 pattern.non_null_columns.push(name);
             }
+        }
+    }
+
+    /// The class's table may have columns that were not registered.
+    pub fn mark_schema_columns_open(&mut self, class_name: &str) {
+        if let Some(pattern) = self
+            .class_data_mut(class_name)
+            .cold_mut()
+            .dirty_method_pattern
+            .as_mut()
+        {
+            pattern.open = true;
         }
     }
 
@@ -14426,11 +14448,12 @@ impl TypeRegistry {
         let inherits_active_record = self.class_inherits_from_active_record(class_name);
         // A table can name a model whose class is not in the analyzed source (`License` from an
         // `ee/` directory); its columns alone say nothing about the rest of its surface.
-        if !inherits_active_record && self.schema_column_names(class_name).is_some() {
+        let schema_columns = self.schema_columns(class_name);
+        if !inherits_active_record && schema_columns.is_some() {
             return false;
         }
         if inherits_active_record
-            && self.schema_column_names(class_name).is_none()
+            && schema_columns.is_none_or(|columns| columns.open)
             && !generated_surface_known
         {
             return false;
@@ -15755,6 +15778,19 @@ mod tests {
         registry.set_superclass("Item", "ApplicationRecord");
 
         assert!(registry.ancestor_knowledge_complete("Item"));
+    }
+
+    #[test]
+    fn open_schema_columns_leave_the_method_surface_unproven() {
+        let mut registry = TypeRegistry::new();
+        declare_class(&mut registry, "Item");
+        registry.set_superclass("Item", "ApplicationRecord");
+        registry.register_dirty_pattern_columns("Item", vec![(Sym::new("id"), Type::Integer)]);
+        assert!(registry.method_surface_knowledge_complete("Item", false));
+
+        registry.mark_schema_columns_open("Item");
+        assert!(!registry.method_surface_knowledge_complete("Item", false));
+        assert!(registry.schema_column_names("Item").is_none());
     }
 
     #[test]
