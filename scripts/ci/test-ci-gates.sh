@@ -6,6 +6,7 @@ classifier="$repo_root/scripts/ci/classify-changed-paths.sh"
 gate="$repo_root/scripts/ci/require-ci-results.sh"
 approval_resolver="$repo_root/scripts/ci/resolve-analysis-approval.sh"
 runtime_finder="$repo_root/scripts/ci/find-analysis-runtime.sh"
+auto_merge_policy="$repo_root/scripts/ci/dependabot-auto-merge-policy.sh"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
@@ -314,5 +315,38 @@ expect_runtime other-workflow none "$(analysis_run 1 abc .github/workflows/pull-
   "$(runtime_artifact 11 1 abc 2026-01-01T00:00:00Z)"
 expect_runtime unknown-run none "$(analysis_run 1 abc)" \
   "$(runtime_artifact 11 9 abc 2026-01-01T00:00:00Z)"
+
+
+dependency() {
+  local name="$1"
+  local dependency_type="$2"
+  local update_type="$3"
+
+  printf '{"dependencyName":"%s","dependencyType":"%s","updateType":"version-update:semver-%s"}' \
+    "$name" "$dependency_type" "$update_type"
+}
+
+expect_auto_merge() {
+  local name="$1"
+  local expected="$2"
+  local updated="$3"
+  local output="$tmp_dir/auto-merge-$name.out"
+
+  : > "$output"
+  env UPDATED_DEPENDENCIES="$updated" GITHUB_OUTPUT="$output" \
+    bash "$auto_merge_policy" >/dev/null || fail "$name: auto merge policy failed"
+  assert_output "$output" auto_merge "$expected"
+}
+
+expect_auto_merge production-minor true "[$(dependency clap direct:production minor)]"
+expect_auto_merge production-major false "[$(dependency clap direct:production major)]"
+expect_auto_merge development-major true "[$(dependency typescript direct:development major)]"
+expect_auto_merge indirect-major true \
+  "[$(dependency @azure/msal-node indirect major),$(dependency @azure/identity indirect major)]"
+expect_auto_merge group-with-production-major false \
+  "[$(dependency esbuild direct:development patch),$(dependency vscode-languageclient direct:production major)]"
+expect_auto_merge missing-metadata false ""
+expect_auto_merge empty-metadata false "[]"
+expect_auto_merge invalid-metadata false "not json"
 
 echo "CI helper tests passed."

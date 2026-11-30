@@ -71,7 +71,9 @@ jobs:
       (inputs.phase == '' || inputs.phase == 'all' || inputs.phase == 'build') &&
       needs.changes.outputs.run_full_ci == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Base and head release builds take 8-10 minutes with a warm cache and
+    # longer when a lockfile change misses it.
+    timeout-minutes: 30
     outputs:
       base_sha: ${{ steps.revisions.outputs.base_sha }}
       head_sha: ${{ steps.revisions.outputs.head_sha }}
