@@ -210,3 +210,105 @@ class Tally
   def relabel: -> :done
 end
 ```
+
+## Array operator writes keep elements from another file's method
+
+### update
+
+### file: lib/role.rb
+
+```ruby
+class Role
+  def role_id = 1
+end
+```
+
+```ruby
+class RoleIds
+  def roles = [Role.new]
+
+  def union_ids
+    ids = [2, 3].map(&:to_i)
+    ids |= roles.map(&:role_id)
+    ids
+  end
+
+  def union_unknown(arg)
+    ids = (arg || []).collect(&:to_i) - [0]
+    ids |= roles.map(&:role_id)
+    ids
+  end
+
+  def minus_ids
+    ids = [2, 3].map(&:to_i)
+    ids -= roles.map(&:role_id)
+    ids
+  end
+
+  def common_ids
+    ids = [2, 3].map(&:to_i)
+    ids &= roles.map(&:role_id)
+    ids
+  end
+
+  def joined_ids
+    ids = [2, 3].map(&:to_i)
+    ids += roles.map(&:role_id)
+    ids
+  end
+end
+```
+
+### result
+
+```rbs
+class RoleIds
+  def roles: -> [Role]
+  def union_ids: -> Array[1 | 2 | 3]
+  def union_unknown: (untyped arg) -> Array[untyped]
+  def minus_ids: -> Array[2 | 3]
+  def common_ids: -> Array[2 | 3]
+  def joined_ids: -> Array[1 | 2 | 3]
+end
+```
+
+## Array operator writes keep an array when the element method stays unknown
+
+### update
+
+### file: lib/role.rb
+
+```ruby
+class Role
+end
+```
+
+```ruby
+class RoleCodes
+  def roles = [Role.new]
+
+  def union_codes
+    codes = [2, 3].map(&:to_i)
+    codes |= roles.map(&:code)
+    codes
+  end
+
+  def union_unknown(arg)
+    codes = (arg || []).collect(&:to_i) - [0]
+    codes |= roles.map(&:code)
+    codes
+  end
+end
+
+RoleCodes.new.union_unknown([1])
+```
+
+### result
+
+```rbs
+class RoleCodes
+  def roles: -> [Role]
+  def union_codes: -> Array[untyped]
+  def union_unknown: (Array[Integer] arg) -> Array[untyped]
+end
+```

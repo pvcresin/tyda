@@ -13706,11 +13706,32 @@ impl<'a> InferenceEngine<'a> {
                 &type_vars,
                 receiver_type,
             );
-            if ret != Type::Untyped && Self::is_concrete(&ret) {
+            if ret != Type::Untyped && Self::is_concrete_but_method_returns(&ret) {
                 return Some(ret);
             }
         }
         None
+    }
+
+    /// Concrete except for other methods' returns, which resolve once every return is known
+    /// (`Array[Integer] | Array[x.id]` is an array whatever `x.id` turns out to be).
+    fn is_concrete_but_method_returns(ty: &Type) -> bool {
+        match ty {
+            Type::MethodReturnRef(..) => true,
+            Type::ReceiverMethodRef(receiver, _) => Self::is_concrete_but_method_returns(receiver),
+            Type::Union(parts) | Type::Tuple(parts) => {
+                parts.iter().all(Self::is_concrete_but_method_returns)
+            }
+            Type::Array(Some(inner)) => Self::is_concrete_but_method_returns(inner),
+            Type::Hash(key, value) => [key, value]
+                .into_iter()
+                .flatten()
+                .all(|part| Self::is_concrete_but_method_returns(part)),
+            Type::Record(fields) => fields
+                .iter()
+                .all(|field| Self::is_concrete_but_method_returns(&field.value)),
+            other => Self::is_concrete(other),
+        }
     }
 
     fn infer_super_call_block(
