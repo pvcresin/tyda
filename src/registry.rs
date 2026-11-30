@@ -11704,9 +11704,14 @@ impl TypeRegistry {
                     _ => unreachable!(),
                 };
                 // An ivar resolves to its stored value, which can itself be a reference; the
-                // projection of that reference resolves one step further.
+                // projection of that reference resolves one step further. A value that reads
+                // another method's parameters cannot settle here: resolving it again only
+                // unfolds the refs around those parameters, and each round can grow the type.
                 let projected = projected.map(|projected| {
-                    if projected != *ty && !Self::is_concrete_for_global_resolve(&projected) {
+                    if projected != *ty
+                        && !Self::is_concrete_for_global_resolve(&projected)
+                        && !Self::type_contains_param_ref(&projected)
+                    {
                         self.resolve_deferred_refs_depth(
                             class_name,
                             singleton_context,
