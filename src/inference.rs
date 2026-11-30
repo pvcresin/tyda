@@ -54398,7 +54398,8 @@ impl<'a> InferenceEngine<'a> {
             ));
         }
 
-        if Self::is_concrete(&method_return) {
+        // As with a block, a return bound from the symbol's method keeps its references.
+        if Self::is_concrete(&method_return) || !Self::is_concrete(&sym_return_type) {
             Some(method_return)
         } else {
             None
@@ -54517,12 +54518,11 @@ impl<'a> InferenceEngine<'a> {
 
         let sym_return_type = self.resolve_method_on_type(elem_type, sym_name);
         let sym_return_type = self.resolve_receiver_method_refs(&sym_return_type);
-        if sym_return_type != Type::Untyped
-            && !matches!(
-                sym_return_type,
-                Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _)
-            )
-        {
+        let waits_on_method_return = matches!(
+            sym_return_type,
+            Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _)
+        );
+        if sym_return_type != Type::Untyped && !waits_on_method_return {
             return sym_return_type;
         }
 
@@ -54530,6 +54530,25 @@ impl<'a> InferenceEngine<'a> {
             self.resolve_rbs_no_arg_method_return_on_type(elem_type, sym_name, true)
         {
             return return_type;
+        }
+
+        // A class written in Ruby may define the method in another file, so it resolves once
+        // every return is known. A class that RBS declares (a core class, say) and that
+        // lacks the method does not have it.
+        if waits_on_method_return
+            && self
+                .type_to_class_name(elem_type)
+                .is_some_and(|class_name| {
+                    self.registry
+                        .class_data_for(&class_name)
+                        .is_none_or(|data| {
+                            data.methods
+                                .iter()
+                                .all(|method| method.origin != MethodOrigin::RbsFile)
+                        })
+                })
+        {
+            return sym_return_type;
         }
 
         Type::Untyped

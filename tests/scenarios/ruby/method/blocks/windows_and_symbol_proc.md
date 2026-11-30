@@ -255,3 +255,38 @@ class SymbolProcEach
   def untyped_each: (untyped value) -> untyped
 end
 ```
+
+## Symbol proc resolves a method defined in another file
+
+### update
+
+### file: lib/item.rb
+
+```ruby
+class Item
+  def label = "item"
+  def owner = Owner.new
+end
+
+class Owner; end
+```
+
+```ruby
+class ItemList
+  def labels = [Item.new].map(&:label)
+  def owners = [Item.new].map(&:owner)
+  def present_owners = [Item.new].filter_map(&:owner)
+  def names_by_group = Regexp.new("x").named_captures.transform_values(&:sole).invert
+end
+```
+
+### result
+
+```rbs
+class ItemList
+  def labels: -> Array["item"]
+  def owners: -> Array[Owner]
+  def present_owners: -> Array[Owner]
+  def names_by_group: -> Hash[untyped, String]
+end
+```
