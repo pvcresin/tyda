@@ -2182,6 +2182,13 @@ pub enum DataConstructor {
     Known(Vec<String>),
 }
 
+#[derive(Debug, Clone, PartialEq, Hash)]
+pub struct PendingIvarAppend {
+    pub ivar: Sym,
+    /// The array the change would leave in an empty array (`[Proc]` for `<< hook`).
+    pub appended: Type,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ClassDataCold {
     // `included do` / `extended do` / `prepended do` mixins; rare, so boxed.
@@ -2192,6 +2199,10 @@ pub struct ClassDataCold {
     // visibility override (a cold map, so we don't touch the 130+ `MethodDef` construction sites).
     pub method_visibility: FxHashMap<(Sym, bool), Visibility>,
     pub singleton_ivars: FxHashMap<Sym, Vec<Type>>,
+    /// In-place changes (`@hooks << hook`) in singleton methods to ivars the changing file did
+    /// not know. They are applied once every file is merged, and only to an ivar that then holds
+    /// an array.
+    pub pending_singleton_ivar_appends: Vec<PendingIvarAppend>,
     pub class_variables: FxHashMap<Sym, Vec<Type>>,
     pub initialize_param_passthroughs: FxHashMap<SharedName, Vec<SharedName>>,
     // annotated params are keyed by (name, singleton) (prevents instance/singleton name collisions).
@@ -5715,12 +5726,15 @@ impl TypeRegistry {
     }
 
     fn enable_owner_lookup_cache(&self) {
+        // A lookup that found no owner before declarations were merged must not answer now.
+        self.first_owner_cache.clear();
         self.owner_lookup_cache.clear();
         self.owner_lookup_cache_enabled
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn apply_global_resolution(&mut self) {
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         self.expand_define_method_macro_call_sites();
         self.propagate_call_sites_for_hover();
@@ -5749,6 +5763,7 @@ impl TypeRegistry {
             }
             *stamp = std::time::Instant::now();
         };
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         report("apply_mixin_hook_mixins", &mut stamp);
         self.propagate_call_sites_for_target_classes(target_classes);
@@ -5796,6 +5811,7 @@ impl TypeRegistry {
             self.record_trace_bodies();
         }
         let mut report = cli_resolution_reporter();
+        self.apply_pending_ivar_appends();
         self.apply_mixin_hook_mixins();
         self.expand_define_method_macro_call_sites();
         report("mixin-hooks");
@@ -5827,23 +5843,16 @@ impl TypeRegistry {
 
     /// Whether the method a call reaches returns something its arguments or block decide: a
     /// source return that holds a parameter, or an RBS method with overloads, type parameters,
-    /// or a block. A method not found is not known to.
-    fn call_result_depends_on_arguments(&self, receiver: &Type, method_name: Sym) -> bool {
-        let Some(class_name) = Self::type_to_class_name(receiver) else {
-            return false;
-        };
+    /// or a block. `None` when the receiver's class has no such method here, which a
+    /// declaration not loaded yet may still add.
+    fn call_result_depends_on_arguments(&self, receiver: &Type, method_name: Sym) -> Option<bool> {
+        let class_name = Self::type_to_class_name(receiver)?;
         let is_singleton = matches!(receiver, Type::Singleton(_));
-        let Some(method) = self
+        let method = self
             .first_method_call_owner_cached(&class_name, &method_name, is_singleton)
             .and_then(|(owner, owner_singleton)| {
                 self.lookup_method_def(&owner, &method_name, owner_singleton)
-            })
-        else {
-            // A generic receiver's class that is not loaded yet may still have a method that
-            // takes its type arguments.
-            return matches!(receiver, Type::Generic { .. })
-                && self.class_data_for(&class_name).is_none();
-        };
+            })?;
         // Inference refines a generic receiver's type arguments from arguments that take
         // them (`set + other`).
         let refines_type_arguments = matches!(receiver, Type::Generic { .. })
@@ -5853,23 +5862,36 @@ impl TypeRegistry {
                     .param_types()
                     .any(rbs_ir::RbsType::mentions_variable)
             });
-        refines_type_arguments
-            || !method.extra_overloads.is_empty()
-            || method.rbs_method_types.len() > 1
-            || method.rbs_method_types.iter().any(|method_type| {
-                !method_type.type_params.is_empty() || method_type.block.is_some()
-            })
-            || Self::type_contains_matching(&method.raw_return_type, &|leaf| {
-                matches!(
-                    leaf,
-                    Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::BlockReturnRef
-                )
-            })
+        Some(
+            refines_type_arguments
+                || !method.extra_overloads.is_empty()
+                || method.rbs_method_types.len() > 1
+                || method.rbs_method_types.iter().any(|method_type| {
+                    !method_type.type_params.is_empty() || method_type.block.is_some()
+                })
+                || Self::type_contains_matching(&method.raw_return_type, &|leaf| {
+                    matches!(
+                        leaf,
+                        Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::BlockReturnRef
+                    )
+                }),
+        )
     }
 
     /// The callers' merged argument types for a parameter-dependent body, with their
     /// references resolved, or `None` when no caller passes a known type.
     pub fn param_replay_request(&self, body: &ParamDependentBody) -> Option<ParamReplayRequest> {
+        self.param_replay_request_noting_receivers(body, &mut Vec::new())
+    }
+
+    /// `param_replay_request`, also adding to `undeclared` the class of each typed receiver
+    /// that has no such method here. Its declaration may not be loaded yet, and the answer
+    /// can change once it is.
+    pub fn param_replay_request_noting_receivers(
+        &self,
+        body: &ParamDependentBody,
+        undeclared: &mut Vec<String>,
+    ) -> Option<ParamReplayRequest> {
         let data = self.class_data.get(&body.owner)?;
         let method = data.methods.iter().find(|method| {
             method.name == body.method && method.is_singleton == body.is_singleton
@@ -5909,8 +5931,29 @@ impl TypeRegistry {
                 body.is_singleton,
                 &call.receiver,
             );
-            settled(&receiver)
-                && (call.untyped || self.call_result_depends_on_arguments(&receiver, call.method))
+            // A receiver with a known class (`Array[untyped]`) picks the method, even when its
+            // type arguments are unknown.
+            let has_class = Self::is_concrete_for_global_resolve(&receiver)
+                && Self::type_to_class_name(&receiver).is_some();
+            if !settled(&receiver) && !has_class {
+                return false;
+            }
+            if call.untyped {
+                return true;
+            }
+            match self.call_result_depends_on_arguments(&receiver, call.method) {
+                Some(depends) => depends,
+                None => {
+                    let class_name = Self::type_to_class_name(&receiver);
+                    let unloaded = class_name
+                        .as_deref()
+                        .is_some_and(|name| self.class_data_for(name).is_none());
+                    undeclared.extend(class_name);
+                    // A generic receiver's class that is not loaded yet may still have a
+                    // method that takes its type arguments.
+                    unloaded && matches!(receiver, Type::Generic { .. })
+                }
+            }
         });
         if sites.is_empty() {
             return references_resolve.then(|| ParamReplayRequest {
@@ -6369,6 +6412,60 @@ impl TypeRegistry {
             .entry(Sym::new(ivar_name))
             .or_default();
         Type::merge_into_vec(types, ty);
+    }
+
+    pub fn add_pending_ivar_append(&mut self, class_name: &str, append: PendingIvarAppend) {
+        let pending = &mut self
+            .class_data_mut(class_name)
+            .cold_mut()
+            .pending_singleton_ivar_appends;
+        if !pending.contains(&append) {
+            pending.push(append);
+        }
+    }
+
+    pub fn pending_singleton_ivar_appends_for(&self, class_name: &str, ivar: &str) -> Vec<Type> {
+        let Some(cold) = self
+            .class_data
+            .get(class_name)
+            .and_then(|data| data.cold_opt())
+        else {
+            return Vec::new();
+        };
+        cold.pending_singleton_ivar_appends
+            .iter()
+            .filter(|append| append.ivar.as_str() == ivar)
+            .map(|append| append.appended.clone())
+            .collect()
+    }
+
+    /// Applies the in-place changes files left on ivars they did not know. An ivar that holds
+    /// no array once every file is merged (a String with `<<`) is left as it is.
+    pub fn apply_pending_ivar_appends(&mut self) {
+        for mut data in self.class_data.values_mut() {
+            if data
+                .cold_opt()
+                .is_none_or(|cold| cold.pending_singleton_ivar_appends.is_empty())
+            {
+                continue;
+            }
+            let data = data.write();
+            let cold = data.cold_mut();
+            let pending = cold.pending_singleton_ivar_appends.clone();
+            for append in pending {
+                let Some(types) = cold.singleton_ivars.get_mut(&append.ivar) else {
+                    continue;
+                };
+                let current = Type::from_type_vec(types.clone());
+                if !current.union_has_array_or_tuple() {
+                    continue;
+                }
+                *types = vec![Type::array_after_changes_any_times(
+                    &current,
+                    &append.appended,
+                )];
+            }
+        }
     }
 
     pub fn lookup_singleton_ivar_type(&self, class_name: &str, ivar_name: &str) -> Option<Type> {
@@ -8937,11 +9034,16 @@ impl TypeRegistry {
     }
 
     /// Re-runs the call-site passes after stdlib declarations joined the registry.
-    pub(crate) fn resolve_with_new_declarations(&mut self) {
+    /// Brings the lookup indexes up to date after declarations were merged in.
+    pub(crate) fn index_new_declarations(&mut self) {
         self.build_subclass_index();
         self.finalize_pending_scoped_type_refs();
         self.enable_owner_lookup_cache();
         self.invalidate_resolve_cache();
+    }
+
+    pub(crate) fn resolve_with_new_declarations(&mut self) {
+        self.index_new_declarations();
         self.resolve_method_param_refs_from_call_sites();
         self.resolve_param_refs_global();
         self.resolve_method_return_refs_global();
@@ -11028,7 +11130,7 @@ impl TypeRegistry {
         Self::substitute_self_type(ty, receiver_type)
     }
 
-    pub(super) fn resolve_deferred_refs_for_context(
+    pub(crate) fn resolve_deferred_refs_for_context(
         &self,
         class_name: &str,
         singleton_context: bool,
@@ -14172,6 +14274,18 @@ impl TypeRegistry {
 
     pub(crate) fn file_contribution_method_names(&self) -> &HashSet<Sym> {
         &self.file_contribution_method_names
+    }
+
+    /// Forgets the superclass an external declaration gave `class_name`, for a class another
+    /// declaration owns.
+    pub fn clear_superclass(&mut self, class_name: &str) {
+        if self
+            .class_data
+            .get(class_name)
+            .is_some_and(|data| data.superclass.is_some())
+        {
+            self.class_data_mut(class_name).superclass = None;
+        }
     }
 
     pub fn set_superclass(&mut self, class_name: &str, superclass: &str) {

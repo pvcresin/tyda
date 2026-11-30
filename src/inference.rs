@@ -1131,6 +1131,9 @@ struct DeferredMethodReplay {
     source_return_dependency_resolved: bool,
     /// A method this body passes its own block to now returns that block's value.
     block_forward_resolved: bool,
+    /// The replay only reads other files' classes: parameters stay unbound, since the calls
+    /// it types do not depend on them.
+    reads_references_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5402,6 +5405,8 @@ impl<'a> InferenceEngine<'a> {
                             .push((name.clone(), before, summary.clone()));
                     }
                     self.registry.replace_ivar_type(class_name, name, summary);
+                } else {
+                    self.write_singleton_ivar_after_change(class_name, scope, name, existing, &ty);
                 }
                 // A later read in the same method sees the value after the in-place change.
                 if scope.self_facts.contains_key(name) {
@@ -5413,6 +5418,86 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         self.sync_alias_views(scope, target, &ty);
+    }
+
+    /// A singleton method may run any number of times after the class body set the ivar, so an
+    /// array it changes in place holds the elements of every version, in any number.
+    fn write_singleton_ivar_after_change(
+        &mut self,
+        class_name: &str,
+        scope: &Scope,
+        name: &str,
+        existing: &Type,
+        changed: &Type,
+    ) {
+        if !changed.is_array_or_tuple() {
+            return;
+        }
+        let changed = Self::value_stored_outside_method(scope, changed.clone());
+        // Other writes (`@hooks = nil` elsewhere) stay in the value.
+        let stored = self
+            .singleton_ivars
+            .get(&(class_name.to_string(), name.to_string()))
+            .map(|types| Type::from_type_vec_preserve_untyped(types.clone()))
+            .or_else(|| self.registry.lookup_singleton_ivar_type(class_name, name));
+        let before = match stored {
+            Some(stored) => Type::from_type_vec_preserve_untyped(vec![stored, existing.clone()]),
+            None => existing.clone(),
+        };
+        let summary = Type::array_after_changes_any_times(&before, &changed);
+        self.singleton_ivars.insert(
+            (class_name.to_string(), name.to_string()),
+            vec![summary.clone()],
+        );
+        let exported = if Self::type_complexity(&summary) <= Self::TUPLE_PUSH_COMPLEXITY_LIMIT {
+            summary
+        } else {
+            Type::Untyped
+        };
+        self.registry
+            .replace_singleton_ivar_type(class_name, name, exported);
+    }
+
+    /// `@x << v` in a singleton method on an ivar this file never gave a value: another file may
+    /// set it to an array, so the change waits for the merge
+    /// (`TypeRegistry::apply_pending_ivar_appends`).
+    fn record_pending_ivar_append(
+        &mut self,
+        class_name: &str,
+        ivar_read: &ruby_prism::InstanceVariableReadNode<'_>,
+        call_node: &ruby_prism::CallNode<'_>,
+        method_name: &str,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) {
+        let Some(appended) = self.mutating_receiver_type_for_call(
+            class_name,
+            &Type::Tuple(Vec::new()),
+            call_node,
+            method_name,
+            parse_result,
+            scope,
+        ) else {
+            return;
+        };
+        if !appended.is_array_or_tuple() || appended == Type::Tuple(Vec::new()) {
+            return;
+        }
+        let appended = Self::value_stored_outside_method(scope, appended);
+        let ivar = Sym::new(String::from_utf8_lossy(ivar_read.name().as_slice()));
+        self.registry.add_pending_ivar_append(
+            class_name,
+            crate::registry::PendingIvarAppend { ivar, appended },
+        );
+    }
+
+    /// A value a method puts into an ivar, as other methods read it: they do not know this
+    /// method's parameters or block.
+    fn value_stored_outside_method(scope: &Scope, value: Type) -> Type {
+        Self::substitute_block_return_ref(
+            Self::ivar_value_outside_initialize(scope, value),
+            &Type::Untyped,
+        )
     }
 
     fn merge_exception_entries(
@@ -13631,14 +13716,34 @@ impl<'a> InferenceEngine<'a> {
         if !bucket.contains(&ty) {
             bucket.push(ty);
         }
+        // A singleton method above this write already changed the ivar in place, so later
+        // reads in this file see the array it may hold after that change.
+        let appended = self
+            .registry
+            .pending_singleton_ivar_appends_for(class_name, ivar_name);
+        if appended.is_empty() {
+            return;
+        }
+        let mut current = Type::from_type_vec_preserve_untyped(bucket.clone());
+        if !current.union_has_array_or_tuple() {
+            return;
+        }
+        for appended in &appended {
+            current = Type::array_after_changes_any_times(&current, appended);
+        }
+        *bucket = vec![current.clone()];
+        if Self::should_export_class_body_singleton_ivar(&current) {
+            self.registry
+                .replace_singleton_ivar_type(class_name, ivar_name, current);
+        }
     }
 
     fn record_class_body_singleton_ivar(&mut self, class_name: &str, ivar_name: &str, ty: Type) {
-        self.record_singleton_ivar(class_name, ivar_name, ty.clone());
         if Self::should_export_class_body_singleton_ivar(&ty) {
             self.registry
-                .add_singleton_ivar_type(class_name, ivar_name, ty);
+                .add_singleton_ivar_type(class_name, ivar_name, ty.clone());
         }
+        self.record_singleton_ivar(class_name, ivar_name, ty);
     }
 
     fn should_export_class_body_singleton_ivar(ty: &Type) -> bool {
@@ -20269,6 +20374,7 @@ impl<'a> InferenceEngine<'a> {
             is_singleton,
             def_node.location().start_offset(),
         );
+        let return_is_replay_placeholder = replay_return.is_some();
         let mut return_type = if let Some(first_pass) = replay_return {
             first_pass
         } else if method_name == "initialize" {
@@ -20410,7 +20516,10 @@ impl<'a> InferenceEngine<'a> {
         if let Some(body) = def_node.body() {
             last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
         }
+        // A replayed body's placeholder `untyped` is not its result: a void here would stop
+        // the replay from typing the body.
         if !is_singleton
+            && !return_is_replay_placeholder
             && self.is_void_by_convention_ex(
                 class_name,
                 &method_name,
@@ -57695,6 +57804,19 @@ impl<'a> InferenceEngine<'a> {
             self.write_alias_target(class_name, scope, &target, &existing, new_type);
             return;
         }
+        if scope.singleton_dispatch
+            && let Some(ivar_read) = receiver.as_instance_variable_read_node()
+        {
+            self.record_pending_ivar_append(
+                class_name,
+                &ivar_read,
+                call_node,
+                &method_name,
+                parse_result,
+                scope,
+            );
+            return;
+        }
 
         self.apply_indexed_receiver_mutating_call_side_effect(
             class_name,
@@ -67934,6 +68056,7 @@ impl<'a> InferenceEngine<'a> {
                     body.def_offset,
                     DeferredMethodReplay {
                         is_singleton: body.is_singleton,
+                        reads_references_only: true,
                         ..DeferredMethodReplay::default()
                     },
                 );
@@ -67961,6 +68084,7 @@ impl<'a> InferenceEngine<'a> {
                     case_dispatch_needs_replay: false,
                     source_return_dependency_resolved: false,
                     block_forward_resolved: false,
+                    reads_references_only: false,
                 },
             );
         }
@@ -68080,6 +68204,7 @@ impl<'a> InferenceEngine<'a> {
                                 && body.has_case_class_dispatch,
                             source_return_dependency_resolved: block_forward_resolved,
                             block_forward_resolved,
+                            reads_references_only: false,
                         },
                     ))
                 })
@@ -69047,6 +69172,7 @@ impl<'a> InferenceEngine<'a> {
             && !has_concrete
             && !has_keyword_sites
             && !receiver_replay_can_use_defaults
+            && !replay.reads_references_only
             && !replay.case_dispatch_needs_replay
             && !has_hash_splat
             && !has_suppressed_call_sites

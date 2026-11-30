@@ -338,6 +338,12 @@ fn hash_class_data_fingerprints(class_name: &str, data: &ClassData) -> (u64, u64
         combine_unordered_hashes(data.cold().singleton_ivars.iter().map(hash_ivar));
     let class_variables =
         combine_unordered_hashes(data.cold().class_variables.iter().map(hash_ivar));
+    let pending_ivar_appends = combine_unordered_hashes(
+        data.cold()
+            .pending_singleton_ivar_appends
+            .iter()
+            .map(hash_u64),
+    );
 
     let export = {
         let mut hasher = FxHasher::default();
@@ -354,6 +360,7 @@ fn hash_class_data_fingerprints(class_name: &str, data: &ClassData) -> (u64, u64
         export_constants.hash(&mut hasher);
         ivars.hash(&mut hasher);
         singleton_ivars.hash(&mut hasher);
+        pending_ivar_appends.hash(&mut hasher);
         class_variables.hash(&mut hasher);
         hasher.finish()
     };
@@ -372,6 +379,7 @@ fn hash_class_data_fingerprints(class_name: &str, data: &ClassData) -> (u64, u64
         registry_constants.hash(&mut hasher);
         ivars.hash(&mut hasher);
         singleton_ivars.hash(&mut hasher);
+        pending_ivar_appends.hash(&mut hasher);
         class_variables.hash(&mut hasher);
         combine_unordered_hashes(data.call_sites.iter().map(hash_call_site)).hash(&mut hasher);
         combine_unordered_hashes(data.cold().annotated_params.iter().flat_map(

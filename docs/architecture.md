@@ -206,7 +206,11 @@ workspace context を分ける。
 4. RBS 出力ではソースもファイルごとに読み、merge 後に破棄する。preload の並列読み込みは
    DSL 検出と、名前空間の下に宣言された class / module 名（`module Core; class Ctx` の `Core::Ctx`）の
    収集だけを行い本文を残さない。ファイル単位の解析は、他のファイルの宣言を読まずにこの名前で
-   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。`--diagnostics` は message 生成が target の本文を再度
+   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
+   このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
+   その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
+   tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。同じファイルで後から
+   その ivar に書き込んだ場合（`@hooks = []` が特異メソッドより下にある）は、その時点で同じ規則を当てる。`--diagnostics` は message 生成が target の本文を再度
    使うため、targets のソースだけ保持する。
 5. diagnostics は targets にだけ出力する。
 6. RBS / coverage 出力の `Batch` resolution は、call site をそろえた後・戻り値を解決する前に
@@ -217,18 +221,26 @@ workspace context を分ける。
    engine の文脈は最初の解析と同じ外部 RBS で、ほかのファイルの定義は従来どおり参照として残り
    merge 済み registry が解決する。型の決まらない引数と、workspace のクラスを含む引数は parameter 参照
    のまま渡す（再推論の文脈は workspace のソースを読まないため）。再推論の戻り値が `untyped` を含み、
-   最初の解析の戻り値が含まない場合は最初の解析を残す。再推論はそうした method を含むファイルだけを読み直す。
+   最初の解析の戻り値が含まない場合は最初の解析を残す。ただし最初の解析の戻り値が merge 済み registry でも
+   `untyped` のまま（union なら、再推論の戻り値にない member がすべて `untyped`）なら、`untyped` を含む
+   再推論の戻り値（`Array[Proc]`、`Array[Proc]?`）を使う。再推論はそうした method を含むファイルだけを読み直す。
    別ファイルで宣言されたクラスへの引数も block もない呼び出し（`Javascript.constants`）は、このファイルで
    `Module` や `Object` など全クラス共通の祖先のメソッドしか見つからなくても即決せず参照として残し、merge 済み registry で解決する。クラス自身の RBS が宣言する祖先（`extend Enumerable`）のメソッドはそのまま使う。
    別ファイルのメソッドに由来する遅延参照（`ctx.get(2)` の `ctx`、`Ctx.make.get(2)`）への引数付き・
    block 付きの呼び出しも同じく引数を失うので、その受け手と呼んだ method を記録する。記録するのは、
    型の分かる引数（literal、定数、型の分かる local）か literal の block を持ち、結果が戻り値に届く
    （`untyped` になった呼び出しは戻り値が `untyped` を含む、参照のまま残った呼び出しはその参照が戻り値に
-   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり、かつ呼び出しが `untyped` に
+   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり（型引数が分からなくても、
+   `Array[Proc]` のように未解決の参照を含まずクラスが決まればよい）、かつ呼び出しが `untyped` に
    なったか呼び先の戻り値が引数・block・型引数に依存する場合だけ再推論する。この再推論の走査では、
    そのファイルが宣言していないクラスを merge 済み registry から読み込む（ファイル自身のクラスは最初の
    解析と同じ文脈のまま）。再推論の要求を計算する間は registry が変わらないので、worker ごとに解決の
    memo を保つ。
+   型に決まった受け手のクラスに呼んだ method が見つからないときは、そのクラスの宣言がまだ読み込まれて
+   いない可能性がある（`Counter.count + 4` の `Integer` は、どのファイルも受け手として名指ししていなければ
+   merge 済み registry にない）。そうした受け手のクラスと祖先の stdlib 宣言を読み込み、該当するファイルの
+   要求だけを計算し直す。宣言を merge した後は owner の検索 memo をすべて捨てる。「見つからない」という
+   結果を残すと、後から読み込んだ宣言が解決に反映されない。
 7. `Batch` resolution のうち registry を読むだけの段階（未解決 receiver のクラス集め、call site を
    method の所有者へ伝える先の計算）はクラスごとに並列に計算し、書き込みは元のクラス順で行う。
    前のクラスの更新を読む段階（呼び出し側から戻り値や ivar を決める段階）と、そこで使う

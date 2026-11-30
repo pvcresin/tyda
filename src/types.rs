@@ -1615,6 +1615,52 @@ impl Type {
         }
     }
 
+    pub(crate) fn union_member_slice(&self) -> &[Type] {
+        match self {
+            Type::Union(parts) => parts,
+            other => std::slice::from_ref(other),
+        }
+    }
+
+    /// Every member is an array or a tuple.
+    pub fn is_array_or_tuple(&self) -> bool {
+        self.union_member_slice()
+            .iter()
+            .all(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
+    }
+
+    pub fn union_has_array_or_tuple(&self) -> bool {
+        self.union_member_slice()
+            .iter()
+            .any(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
+    }
+
+    /// The array in `existing` after `changed` was written to it in place any number of times.
+    /// The elements of `changed` and of the arrays in `existing` make one array; the other
+    /// members of `existing` (`nil`) are kept.
+    pub fn array_after_changes_any_times(existing: &Type, changed: &Type) -> Type {
+        let mut elements = Vec::new();
+        let mut others = Vec::new();
+        for part in existing
+            .union_member_slice()
+            .iter()
+            .chain(changed.union_member_slice())
+        {
+            match part {
+                Type::Tuple(items) => elements.extend(items.iter().cloned()),
+                Type::Array(Some(inner)) => elements.push(inner.as_ref().clone()),
+                other => others.push(other.clone()),
+            }
+        }
+        let array = if elements.is_empty() {
+            Type::Tuple(Vec::new())
+        } else {
+            Type::Array(Some(Box::new(Type::from_type_vec(elements))))
+        };
+        others.push(array);
+        Type::from_type_vec(others)
+    }
+
     pub fn widen_tuple_to_array(self) -> Type {
         match self {
             Type::Tuple(elems) => {
@@ -1792,7 +1838,7 @@ impl Type {
 
 impl Type {
     /// Unknown values and references left unresolved at display time both print as `untyped`.
-    fn renders_as_untyped(&self) -> bool {
+    pub(crate) fn renders_as_untyped(&self) -> bool {
         matches!(
             self,
             Type::Untyped
