@@ -198,6 +198,35 @@ class Names
 end
 ```
 
+## Adding an unknown array with += keeps the elements unknown
+
+### update
+
+```ruby
+class Joined
+  def join_then_push(rows)
+    names = []
+    names += rows.map(&:name)
+    names << 1
+  end
+
+  def join_seeded(rows)
+    names = [1]
+    names += rows
+    names << 2
+  end
+end
+```
+
+### result
+
+```rbs
+class Joined
+  def join_then_push: (untyped rows) -> Array[untyped]
+  def join_seeded: (untyped rows) -> Array[untyped]
+end
+```
+
 ## Instance variable mutating write returns the same type as a read
 
 ### update

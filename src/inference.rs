@@ -11000,6 +11000,29 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    /// The array once elements of unknown type join it. `Array[untyped]` with no element
+    /// type would read as an array with no elements yet.
+    fn array_with_unknown_elements(existing: Type) -> Type {
+        let mut elems = match existing {
+            Type::Tuple(elems) => elems,
+            Type::Array(Some(inner)) => vec![*inner],
+            Type::Array(None) => Vec::new(),
+            Type::Union(parts) => {
+                return Type::from_type_vec_preserve_untyped(
+                    parts
+                        .into_iter()
+                        .map(Self::array_with_unknown_elements)
+                        .collect(),
+                );
+            }
+            other => return other,
+        };
+        elems.push(Type::Untyped);
+        Type::Array(Some(Box::new(Self::cap_collection_growth_type(
+            Type::from_type_vec_preserve_untyped(elems),
+        ))))
+    }
+
     fn apply_array_concat_many(existing: Type, arg_types: Vec<Type>) -> Type {
         arg_types
             .into_iter()
@@ -56532,11 +56555,12 @@ impl<'a> InferenceEngine<'a> {
             _ => return current_type.clone().union_with(value_type.clone()),
         };
         let resolved_current = self.resolve_receiver_method_refs(current_type);
+        // An unknown argument adds elements of unknown type.
         if method_name == "+"
             && Self::is_unresolved_receiver(value_type)
             && Self::array_receiver_type(&resolved_current)
         {
-            return Type::Array(None);
+            return Self::array_with_unknown_elements(resolved_current);
         }
         // `list += other` joins the elements, as `list + other` does.
         if method_name == "+"
