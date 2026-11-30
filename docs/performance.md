@@ -21,6 +21,10 @@ sparse checkout する。表の値は同じ pin での計測なので、subject 
 速度は複数 run、メモリは max RSS を記録する。大規模 Rails は
 `subject/gitlab/app` のように対象範囲を明示する。
 
+`TYDA_GUARD_STATS=1` で、解析の安全弁（深さ・回数・サイズの上限）が発動した回数を種類ごとに stderr へ出す。
+通常のコードで発動している上限は推論を落としている候補なので、上限を動かす前後でこの値と RBS の差分を比べる。
+発動しない限り counter に触れないため、ホットパスに影響しない。
+
 `TYDA_PRELOAD_TIMING=1` で preload の内訳（stdlib index / user RBS・RBI / rails schema・
 routes / DSL 検出 / pool build）を、`TYDA_MEMORY_BREAKDOWN=1` で projection 後の registry の
 deep byte 内訳（method body / call site / container / constant+ivar / resolve_params_cache /

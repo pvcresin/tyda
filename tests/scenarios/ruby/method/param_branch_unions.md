@@ -129,3 +129,89 @@ class UnreachableArgument
   def take_mixed: [V] (V value) -> V
 end
 ```
+
+## A guard on an unknown class does not keep the class of an earlier guard
+
+### update
+
+```ruby
+class Gantt
+  def versions = Version.where(id: 1)
+
+  def relations(issue) = issue.id
+
+  def task(object)
+    label = "version" if object.is_a?(Version)
+    relations(object) if object.is_a?(Issue)
+    label
+  end
+end
+```
+
+### result
+
+```rbs
+class Gantt
+  def versions: -> untyped
+  def relations: (untyped issue) -> untyped
+  def task: (untyped object) -> "version"?
+end
+```
+
+## Calls from one method with a known and an unknown argument keep the parameter untyped
+
+### update
+
+```ruby
+class MembersHelper
+  def data(members:, invited:)
+    {
+      user: list_data(members),
+      invite: list_data(invited.nil? ? [] : invited)
+    }
+  end
+
+  def list_data(members) = members.size
+end
+```
+
+### result
+
+```rbs
+class MembersHelper
+  def data: (members: untyped, invited: untyped) -> { user: untyped, invite: untyped }
+  def list_data: (untyped members) -> untyped
+end
+```
+
+## A variable a loop reassigns from an unknown call stays untyped
+
+### update
+
+```ruby
+class Extractor
+  def parse(file)
+    current = data = nil
+    file.each do |line|
+      if section_name
+        if current && data && allowed?(current)
+          data = nil
+        end
+        current = section_name
+      end
+    end
+    allowed?(current) if current
+  end
+
+  def allowed?(section) = section.size > 1
+end
+```
+
+### result
+
+```rbs
+class Extractor
+  def parse: (untyped file) -> untyped
+  def allowed?: (untyped section) -> untyped
+end
+```

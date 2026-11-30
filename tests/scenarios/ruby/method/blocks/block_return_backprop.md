@@ -160,3 +160,77 @@ class Foo
   def initialize: (Integer n) { (String) -> 1 } -> void
 end
 ```
+
+## A call reads its own block's value from a method defined later
+
+### update
+
+```ruby
+class Guarded
+  def one = guarded { 1 }
+
+  def name = guarded { "name" }
+
+  def use_one = take(one)
+
+  def take(value) = nil
+
+  def guarded
+    return yield if ready?
+    raise "not ready"
+  end
+end
+```
+
+### result
+
+```rbs
+class Guarded
+  def one: -> 1
+  def name: -> "name"
+  def use_one: -> nil
+  def take: (Integer value) -> nil
+  def guarded: [R] { () -> R } -> R
+end
+```
+
+## Another call's block value does not stand in for an unknown one
+
+### update
+
+```ruby
+class Checkout
+  def revision
+    guarded { find_revision }
+  end
+
+  def contains?(name)
+    guarded { "main".include?(name) }
+  end
+
+  def reset
+    record("reset", revision) { |values| values }
+  end
+
+  def record(*values)
+    yield(values)
+  end
+
+  def guarded
+    return yield if ready?
+    raise "not ready"
+  end
+end
+```
+
+### result
+
+```rbs
+class Checkout
+  def revision: -> untyped
+  def contains?: (untyped name) -> bool
+  def reset: -> untyped
+  def record: [R] (*untyped values) { (Array[String]) -> R } -> R
+  def guarded: [R] { () -> R } -> R
+end
+```

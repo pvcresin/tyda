@@ -167,6 +167,9 @@ pub enum Type {
     PatternKeyRef(Box<Type>, Box<RecordKey>),
     PatternKeyRestRef(Box<Type>, Box<[RecordKey]>),
     ReceiverMethodRef(Box<Type>, Sym),
+    // A call with a literal block whose callee is not known yet, and the value of that block.
+    // The callee's block return reads this block, not the blocks of the other calls.
+    BlockCallRef(Box<Type>, Box<Type>),
     // `receiver&.…` on a receiver not known yet, then the call's result. The result names the
     // non-nil receiver as `SafeNavigationReceiver` instead of holding a copy of it, so a chain
     // of safe navigations stays linear in its length.
@@ -301,7 +304,8 @@ impl Type {
                     + keys.iter().map(RecordKey::deep_extra_bytes).sum::<usize>()
             }
             Type::ReceiverMethodRef(receiver, _) => SLOT + receiver.deep_extra_bytes(),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::BlockCallRef(receiver, result)
+            | Type::DeferredSafeNavigation(receiver, result) => {
                 SLOT + receiver.deep_extra_bytes() + result.deep_extra_bytes()
             }
             Type::TruthyProjection(inner)
@@ -333,6 +337,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::BlockCallRef(..)
             | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
@@ -368,6 +373,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::BlockCallRef(..)
             | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
@@ -398,6 +404,7 @@ impl Type {
             Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::BlockCallRef(..)
             | Type::SafeNavigationReceiver
             | Type::ParamRef(..)
             | Type::KeywordParamRef(..)
@@ -422,6 +429,7 @@ impl Type {
             | Type::MethodReturnRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
+            | Type::BlockCallRef(..)
             | Type::SafeNavigationReceiver
             | Type::BlockReturnRef
             | Type::IvarRef(_)
@@ -603,7 +611,8 @@ impl Type {
                 proc_type.params.iter().for_each(&mut *f);
                 f(&proc_type.return_type);
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 f(receiver);
                 f(result);
             }
@@ -639,6 +648,7 @@ impl Type {
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::DeferredSafeNavigation(boxed(receiver), boxed(result))
             }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(boxed(call), boxed(block)),
             _ => self.map_children(f),
         }
     }
@@ -697,9 +707,8 @@ impl PartialEq for Type {
             (Type::ReceiverMethodRef(t1, m1), Type::ReceiverMethodRef(t2, m2)) => {
                 t1 == t2 && m1 == m2
             }
-            (Type::DeferredSafeNavigation(r1, v1), Type::DeferredSafeNavigation(r2, v2)) => {
-                r1 == r2 && v1 == v2
-            }
+            (Type::DeferredSafeNavigation(r1, v1), Type::DeferredSafeNavigation(r2, v2))
+            | (Type::BlockCallRef(r1, v1), Type::BlockCallRef(r2, v2)) => r1 == r2 && v1 == v2,
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
             | (Type::FalsyProjection(t1), Type::FalsyProjection(t2))
             | (Type::NonNilProjection(t1), Type::NonNilProjection(t2))
@@ -761,7 +770,8 @@ impl std::hash::Hash for Type {
                 t.hash(state);
                 m.hash(state);
             }
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 receiver.hash(state);
                 result.hash(state);
             }
@@ -833,6 +843,7 @@ impl Type {
             Type::PatternKeyRestRef(_, _) => 29,
             Type::ReceiverMethodRef(_, _) => 30,
             Type::DeferredSafeNavigation(_, _) => 42,
+            Type::BlockCallRef(_, _) => 46,
             Type::SafeNavigationReceiver => 45,
             Type::TruthyProjection(_) => 40,
             Type::FalsyProjection(_) => 41,
@@ -894,7 +905,8 @@ impl Type {
             (Type::ReceiverMethodRef(t1, m1), Type::ReceiverMethodRef(t2, m2)) => {
                 t1.cmp(t2).then(m1.cmp(m2))
             }
-            (Type::DeferredSafeNavigation(r1, v1), Type::DeferredSafeNavigation(r2, v2)) => {
+            (Type::DeferredSafeNavigation(r1, v1), Type::DeferredSafeNavigation(r2, v2))
+            | (Type::BlockCallRef(r1, v1), Type::BlockCallRef(r2, v2)) => {
                 r1.cmp(r2).then(v1.cmp(v2))
             }
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
@@ -976,6 +988,9 @@ impl Type {
                 Box::new(receiver.replace_self_type(self_type)),
                 Box::new(result.replace_self_type(self_type)),
             ),
+            Type::BlockCallRef(call, block) => {
+                Type::BlockCallRef(call.clone(), Box::new(block.replace_self_type(self_type)))
+            }
             Type::Tuple(types) => Type::Tuple(
                 types
                     .iter()
@@ -1011,7 +1026,8 @@ impl Type {
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
             | Type::SplatRef(inner) => inner.contains_instance_type(),
-            Type::DeferredSafeNavigation(receiver, result) => {
+            Type::DeferredSafeNavigation(receiver, result)
+            | Type::BlockCallRef(receiver, result) => {
                 receiver.contains_instance_type() || result.contains_instance_type()
             }
             Type::Proc(proc_type) => {
@@ -1019,6 +1035,53 @@ impl Type {
                     || proc_type.params.iter().any(Type::contains_instance_type)
             }
             _ => false,
+        }
+    }
+
+    /// The type with every occurrence of `needle` replaced, at any depth.
+    pub(crate) fn replacing(&self, needle: &Type, replacement: &Type) -> Type {
+        if self == needle {
+            return replacement.clone();
+        }
+        let sub = |ty: &Type| ty.replacing(needle, replacement);
+        let boxed = |ty: &Type| Box::new(ty.replacing(needle, replacement));
+        match self {
+            Type::Union(parts) => {
+                Type::from_type_vec_preserve_untyped(parts.iter().map(sub).collect())
+            }
+            Type::Intersection(parts) => Type::Intersection(parts.iter().map(sub).collect()),
+            Type::Tuple(parts) => Type::Tuple(parts.iter().map(sub).collect()),
+            Type::Generic { base, args } => Type::Generic {
+                base: *base,
+                args: args.iter().map(sub).collect(),
+            },
+            Type::Array(Some(inner)) => Type::Array(Some(boxed(inner))),
+            Type::Hash(key, value) => {
+                Type::Hash(key.as_deref().map(boxed), value.as_deref().map(boxed))
+            }
+            Type::Record(fields) => Type::Record(
+                fields
+                    .iter()
+                    .map(|field| RecordField {
+                        key: field.key.clone(),
+                        value: sub(&field.value),
+                        optional: field.optional,
+                    })
+                    .collect(),
+            ),
+            Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(sub))),
+            Type::ReceiverMethodRef(receiver, method) => {
+                Type::ReceiverMethodRef(boxed(receiver), *method)
+            }
+            Type::TruthyProjection(inner) => Type::TruthyProjection(boxed(inner)),
+            Type::FalsyProjection(inner) => Type::FalsyProjection(boxed(inner)),
+            Type::NonNilProjection(inner) => Type::NonNilProjection(boxed(inner)),
+            Type::SplatRef(inner) => Type::SplatRef(boxed(inner)),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Type::DeferredSafeNavigation(boxed(receiver), boxed(result))
+            }
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(boxed(call), boxed(block)),
+            _ => self.clone(),
         }
     }
 
@@ -1078,6 +1141,10 @@ impl Type {
             Type::DeferredSafeNavigation(receiver, result) => Type::DeferredSafeNavigation(
                 Box::new(receiver.replace_instance_type(instance_type)),
                 Box::new(result.replace_instance_type(instance_type)),
+            ),
+            Type::BlockCallRef(call, block) => Type::BlockCallRef(
+                call.clone(),
+                Box::new(block.replace_instance_type(instance_type)),
             ),
             Type::Tuple(types) => Type::Tuple(
                 types
@@ -1407,12 +1474,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         let had_untyped = parts.contains(&Type::Untyped);
@@ -1450,12 +1519,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         if parts.len() > 1 {
@@ -1478,12 +1549,14 @@ impl Type {
             if parts.len() > Self::UNION_DEDUP_FLUSH_LIMIT {
                 Self::sort_dedup_parts(&mut parts);
                 if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+                    crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
                     return Type::Untyped;
                 }
             }
         }
         Self::sort_dedup_parts(&mut parts);
         if parts.len() > Self::UNION_CARDINALITY_LIMIT {
+            crate::guard_stats::hit(crate::guard_stats::Guard::UnionCardinality);
             return Type::Untyped;
         }
         if parts.len() > 1 {
@@ -1736,6 +1809,7 @@ impl Type {
                 | Type::PatternKeyRestRef(_, _)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
+                | Type::BlockCallRef(_, _)
                 | Type::SafeNavigationReceiver
                 | Type::TruthyProjection(_)
                 | Type::FalsyProjection(_)
@@ -1857,9 +1931,9 @@ impl fmt::Display for Type {
             Type::PatternKeyRef(_, _) => write!(f, "untyped"),
             Type::PatternKeyRestRef(_, _) => write!(f, "untyped"),
             Type::ReceiverMethodRef(_, _) => write!(f, "untyped"),
-            Type::DeferredSafeNavigation(_, _) | Type::SafeNavigationReceiver => {
-                write!(f, "untyped")
-            }
+            Type::DeferredSafeNavigation(_, _)
+            | Type::BlockCallRef(_, _)
+            | Type::SafeNavigationReceiver => write!(f, "untyped"),
             Type::SplatRef(inner) => write!(f, "{}", Type::splat_fallback(inner)),
             Type::TruthyProjection(_) | Type::FalsyProjection(_) | Type::NonNilProjection(_) => {
                 write!(f, "untyped")

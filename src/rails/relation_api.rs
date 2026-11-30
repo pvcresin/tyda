@@ -72,8 +72,11 @@ pub enum BlockForm {
     Same,
     /// Rails falls back to `Enumerable` over the loaded records (`select { }`, `count { }`).
     Records,
-    /// The block's own value or nil (`unscoped { }`, `find_each { }`).
+    /// The block's own value (`unscoped { }`).
     Untyped,
+    /// `nil`: the batch methods run the block over every batch and return nothing
+    /// (`find_each { }`, `find_in_batches { }`, `in_batches { }`).
+    Nil,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,13 +321,27 @@ pub fn lookup(method_name: &str, receiver: Receiver) -> Option<RelationMethod> {
             "async_ids" => model(R::PrimaryKeyArray).since(7, 1).promise(),
             "async_pick" | "async_pluck" | "async_sum" | "async_average" | "async_minimum"
             | "async_maximum" => model(R::Untyped).since(7, 1).promise(),
-            "find_each" => model(R::ModelEnumerator).block(B::Untyped),
-            "find_in_batches" => model(R::ModelBatchEnumerator).block(B::Untyped),
-            "in_batches" => model(R::BatchEnumerator).block(B::Untyped),
+            "find_each" => model(R::ModelEnumerator).block(B::Nil),
+            "find_in_batches" => model(R::ModelBatchEnumerator).block(B::Nil),
+            "in_batches" => model(R::BatchEnumerator).block(B::Nil),
             _ => return None,
         },
     };
     (method.receivers & receiver.bit() != 0).then_some(method)
+}
+
+/// Whether some receiver's form of `method_name` returns `nil` when called with a block, so a
+/// deferred call has to remember that it had one.
+pub fn returns_nil_with_block(method_name: &str) -> bool {
+    [
+        Receiver::Model,
+        Receiver::Relation,
+        Receiver::CollectionProxy,
+    ]
+    .into_iter()
+    .any(|receiver| {
+        lookup(method_name, receiver).is_some_and(|method| method.block == BlockForm::Nil)
+    })
 }
 
 /// A query method only Active Record defines, whose result type does not depend on its

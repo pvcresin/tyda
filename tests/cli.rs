@@ -92,6 +92,49 @@ fn batch_resolution_keeps_untyped_right_side_of_short_circuit() {
 }
 
 #[test]
+fn returned_argument_stays_untyped_for_a_caller_passing_an_unknown_value() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("naming.rb"),
+        "module Naming\n  def file_name(name)\n    name\n  end\nend\n",
+    )
+    .unwrap();
+    let caller = |class_name: &str, argument: &str| {
+        format!(
+            "class {class_name}\n  include Naming\n\n  def show\n    @upload = find_upload\n    \
+             deliver(filename: file_name({argument}))\n  end\n\n  \
+             def deliver(options = {{}})\n    nil\n  end\nend\n"
+        )
+    };
+    fs::write(dir.path().join("pages.rb"), caller("Pages", "\"page.pdf\"")).unwrap();
+    fs::write(
+        dir.path().join("uploads.rb"),
+        caller("Uploads", "@upload.filename"),
+    )
+    .unwrap();
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let deliver = |class_name: &str| {
+        stdout
+            .split(&format!("class {class_name}\n"))
+            .nth(1)
+            .and_then(|body| body.lines().find(|line| line.contains("def deliver")))
+            .unwrap_or_else(|| panic!("no {class_name}#deliver in: {stdout}"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        deliver("Pages"),
+        "def deliver: (?(Hash[untyped, untyped] | { filename: String }) options) -> nil"
+    );
+    assert_eq!(
+        deliver("Uploads"),
+        "def deliver: (?(Hash[untyped, untyped] | { filename: untyped }) options) -> nil"
+    );
+}
+
+#[test]
 fn analyze_single_file() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("a.rb");
@@ -234,6 +277,52 @@ fn include_synthetic_methods_renders_active_record_find_overloads() {
         stdout.contains(variadic_signature),
         "missing variadic ActiveRecord.find overload: {stdout}"
     );
+}
+
+#[test]
+fn batch_methods_with_a_block_return_nil_across_files() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let root = dir.path();
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write file");
+    };
+    write(
+        "Gemfile.lock",
+        "GEM\n  remote: https://rubygems.org/\n  specs:\n    activerecord (8.0.4)\n    rails (8.0.4)\n\nDEPENDENCIES\n  rails\n",
+    );
+    // The caller sorts before the models, so the model class is known only after the merge.
+    write(
+        "app/lib/a_feeds.rb",
+        "class AFeeds\n  def each_list = List.where(x: 1).find_each { |list| list }\n  \
+         def each_model = List.find_each { |list| list }\n  \
+         def batches = List.in_batches { |batch| batch }\n  \
+         def enumerator = List.where(x: 1).find_each\nend\n",
+    );
+    write(
+        "app/models/application_record.rb",
+        "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend\n",
+    );
+    write(
+        "app/models/list.rb",
+        "class List < ApplicationRecord\nend\n",
+    );
+
+    let output = tyda_bin().arg(root).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "def each_list: -> nil",
+        "def each_model: -> nil",
+        "def batches: -> nil",
+        "def enumerator: -> Enumerator[List]",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "expected `{expected}`, got: {stdout}"
+        );
+    }
 }
 
 #[test]
@@ -4535,6 +4624,59 @@ fn analyze_batch_resolves_param_receiver_calls_across_files() {
         "def first_of: (Array[Integer] arr) -> Integer?",
         "def mapped: (Array[Integer] arr) -> Array[Integer]",
         "def keyed: ({ key: Integer } h) -> Integer",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "expected `{expected}` in batch output, got: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn analyze_keeps_a_parameter_untyped_when_part_of_an_argument_is_unknown() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("members.rb"),
+        concat!(
+            "class MembersHelper\n",
+            "  def data(members:, invited:)\n",
+            "    { user: list_data(members), invite: list_data(invited.nil? ? [] : invited) }\n",
+            "  end\n",
+            "\n",
+            "  def list_data(members) = members.size\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write members.rb");
+    fs::write(
+        dir.path().join("finder.rb"),
+        concat!(
+            "class Finder\n",
+            "  def initialize(cursor)\n",
+            "    decoded = decode(cursor)\n",
+            "    return unless decoded\n",
+            "    after(decoded, 1)\n",
+            "  end\n",
+            "\n",
+            "  def first_page(limit) = after(nil, limit)\n",
+            "  def after(cursor, limit) = cursor.nil?\n",
+            "  def decode(cursor) = Cursor.parse(cursor)\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write finder.rb");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `members` and `decoded` come from no known caller, so their calls are no reason to
+    // narrow the parameter to the other calls' `[]` or `nil`.
+    for expected in [
+        "def list_data: (untyped members) -> untyped",
+        "def after: (untyped cursor, Integer limit) -> untyped",
     ] {
         assert!(
             stdout.contains(expected),

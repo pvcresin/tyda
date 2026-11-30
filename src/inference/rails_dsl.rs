@@ -2093,6 +2093,7 @@ impl<'a> InferenceEngine<'a> {
                     | Type::ParamRef(_)
                     | Type::KeywordParamRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
             ) {
                 return None;
@@ -2163,23 +2164,36 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    /// `block_return` is the value of the call's block: a literal block's, or what `yield`
+    /// gives when the call forwards the method's own block.
     pub(super) fn synthetic_active_record_block_method_return(
         &self,
         receiver_type: &Type,
         method_name: &str,
+        block_return: Option<&Type>,
     ) -> Option<Type> {
-        if !matches!(method_name, "find_each" | "find_in_batches" | "in_batches") {
-            return None;
-        }
-        if Self::active_record_relation_element_type(receiver_type).is_some() {
-            return Some(Type::Untyped);
-        }
-        if let Type::Singleton(name) = receiver_type
+        // `connected_to` runs its block on the chosen connection and returns the block's value.
+        if method_name == "connected_to"
+            && let Type::Singleton(name) = receiver_type
             && self.is_active_record_model_class(name)
         {
-            return Some(Type::Untyped);
+            return block_return.cloned();
         }
-        None
+        use crate::rails::relation_api;
+        // A model whose base class is in a later file is known by the methods its class body
+        // registered for the Active Record API.
+        let model_class = |name: &Sym| {
+            self.is_active_record_model_class(name)
+                || self
+                    .registry
+                    .registered_active_record_method(name.as_str(), method_name)
+        };
+        let receiver = match receiver_type {
+            Type::Singleton(name) if model_class(name) => relation_api::Receiver::Model,
+            _ => relation_api::Receiver::of_relation(receiver_type)?,
+        };
+        let method = relation_api::lookup(method_name, receiver)?;
+        (method.block == relation_api::BlockForm::Nil).then_some(Type::Nil)
     }
 
     pub(super) fn synthetic_active_record_method_sig(
@@ -3897,6 +3911,9 @@ impl<'a> InferenceEngine<'a> {
                 .registry
                 .lookup_method_return_type(class_name, method_name)
                 .unwrap_or_else(|| ty.clone()),
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => {
+                self.resolve_delegate_target_type(call)
+            }
             Type::Union(parts) => Type::from_type_vec(
                 parts
                     .iter()
@@ -3918,6 +3935,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => true,
             other => Self::contains_nil(&other),
         }
@@ -3930,6 +3948,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => false,
             Type::Union(parts) => parts.iter().any(|part| self.delegate_target_is_known(part)),
             _ => true,
