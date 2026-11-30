@@ -212,3 +212,21 @@ class A
   def a: -> (Float | Integer)
 end
 ```
+
+## Rational times an Integer is Rational
+
+### update
+
+```ruby
+class A
+  def a = Rational(1, 2) * 2
+end
+```
+
+### result
+
+```rbs
+class A
+  def a: -> Rational
+end
+```

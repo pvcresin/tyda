@@ -2025,6 +2025,35 @@ fn known_issue_correlated_conditions_do_not_narrow_a_local() {
 }
 
 #[test]
+fn known_issue_date_minus_a_nullable_date_reports_a_date_method() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Span\n",
+        "  def initialize(from, to)\n",
+        "    @from = from\n",
+        "    @to = to\n",
+        "  end\n",
+        "  def from = @from\n",
+        "  def to = @to\n",
+        "  def days = (to - from + 1) * 2\n",
+        "end\n",
+        "Span.new(Date.today, Date.today)\n",
+        "Span.new(nil, Date.today)\n",
+    );
+    // Known issue: `Date#-` with a Date gives a Rational, and no overload takes nil, so
+    // `Date#*` should not be reported. Tyda reads the nil argument through the first overload,
+    // which returns a Date.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [(9, "Date#*".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
 fn known_issue_pathname_expand_path_rejects_a_pathname_directory() {
     let source = concat!(
         "require \"pathname\"\n",
