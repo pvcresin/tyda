@@ -740,6 +740,15 @@ struct CollectedCallArgs {
     open_splat: Option<u16>,
 }
 
+/// What processing one statement found.
+struct ProcessedStatement {
+    exits: bool,
+    /// What the statement does to facts on self once it ends.
+    deferred_effect: Option<SelfFactEffect>,
+    /// The statement's value, when processing inferred it.
+    value: Option<Type>,
+}
+
 struct IndexWriteKey<'n, 'pr> {
     node: &'n Node<'pr>,
     slice: bool,
@@ -1212,6 +1221,9 @@ pub struct InferenceEngine<'a> {
     late_ivar_reads: FxHashSet<(String, String)>,
     external_rbs: Option<&'a TypeRegistry>,
     merged_external_classes: FxHashSet<String>,
+    /// How many class declarations were merged in from stdlib or external RBS on demand. An
+    /// inference that saw this change may resolve more when it runs again.
+    class_loads: usize,
     /// Classes whose ancestor walk last changed nothing, valid while the registry's classes
     /// stay at `ancestor_walk_memo_generation`: walking them again would change nothing.
     ancestor_walk_memo: FxHashSet<String>,
@@ -1306,9 +1318,6 @@ pub struct InferenceEngine<'a> {
     /// the merged registry, as the files that declare them left them.
     replay_loads_workspace_classes: bool,
     replay_workspace_classes: FxHashSet<String>,
-    /// The value a local write statement just assigned, so the statement's value is not
-    /// inferred again with the scope it changed.
-    last_local_write_value: Option<(usize, Type)>,
     case_when_narrowing_enabled: bool,
     source_base_case_equality_override: bool,
     /// Source of each `===` defined in this file, reparsed when a call site asks how it narrows.
@@ -2993,6 +3002,7 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
             ancestry_query_memo: Default::default(),
@@ -3058,7 +3068,6 @@ impl<'a> InferenceEngine<'a> {
             suppress_external_merge: false,
             replay_loads_workspace_classes: false,
             replay_workspace_classes: FxHashSet::default(),
-            last_local_write_value: None,
             case_when_narrowing_enabled: false,
             source_base_case_equality_override: false,
             source_case_equality_defs: HashMap::new(),
@@ -3112,6 +3121,7 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
             ancestry_query_memo: Default::default(),
@@ -3177,7 +3187,6 @@ impl<'a> InferenceEngine<'a> {
             suppress_external_merge: false,
             replay_loads_workspace_classes: false,
             replay_workspace_classes: FxHashSet::default(),
-            last_local_write_value: None,
             case_when_narrowing_enabled: false,
             source_base_case_equality_override: false,
             source_case_equality_defs: HashMap::new(),
@@ -3363,6 +3372,7 @@ impl<'a> InferenceEngine<'a> {
             .is_some_and(ClassData::has_type_substance)
         {
             self.registry.merge_rbs_class_from(workspace, class_name);
+            self.class_loads += 1;
         }
     }
 
@@ -3611,13 +3621,15 @@ impl<'a> InferenceEngine<'a> {
                 }
                 self.merged_stdlib_classes.insert(stdlib_class.to_string());
                 if loader.merge_class_into(stdlib_class, &mut self.registry) {
+                    self.class_loads += 1;
                     continue;
                 }
                 if let Some((head, _)) = stdlib_class.split_once("::")
                     && loader.is_loadable_namespace_head(head)
                     && self.merged_stdlib_classes.insert(head.to_string())
+                    && loader.merge_class_into(head, &mut self.registry)
                 {
-                    loader.merge_class_into(head, &mut self.registry);
+                    self.class_loads += 1;
                 }
             }
         }
@@ -3662,6 +3674,7 @@ impl<'a> InferenceEngine<'a> {
         }
 
         self.merged_external_classes.insert(class_name.to_string());
+        self.class_loads += 1;
 
         let Some(class_data) = self.registry.class_data_for(class_name) else {
             return;
@@ -5297,6 +5310,47 @@ impl<'a> InferenceEngine<'a> {
 
     /// Writes the value an in-place change (`<<`, `[]=`, `merge!`) leaves in `target`, which
     /// held `existing` before it.
+    /// An array or tuple, maybe `nil`, with at least one array member.
+    fn is_array_or_nil(ty: &Type) -> bool {
+        let members = match ty {
+            Type::Union(parts) => parts.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        members
+            .iter()
+            .any(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_))))
+            && members
+                .iter()
+                .all(|member| matches!(member, Type::Tuple(_) | Type::Array(Some(_)) | Type::Nil))
+    }
+
+    /// `existing` after `appended` elements were added any number of times. The elements already
+    /// there merge as an array's elements do; the appended ones keep an `untyped` member, as a
+    /// tuple element would.
+    fn array_of_any_length(existing: &Type, appended: Vec<Type>) -> Type {
+        let mut kept = Vec::new();
+        let mut others = Vec::new();
+        let members = match existing {
+            Type::Union(parts) => parts.clone(),
+            other => vec![other.clone()],
+        };
+        for member in members {
+            match member {
+                Type::Tuple(items) => kept.extend(items),
+                Type::Array(Some(inner)) => kept.push(*inner),
+                other => others.push(other),
+            }
+        }
+        let mut elements = appended;
+        if !kept.is_empty() {
+            elements.push(Type::from_type_vec(kept));
+        }
+        others.push(Type::Array(Some(Box::new(
+            Type::from_type_vec_preserve_untyped(elements),
+        ))));
+        Type::from_type_vec_preserve_untyped(others)
+    }
+
     fn write_alias_target(
         &mut self,
         class_name: &str,
@@ -10674,6 +10728,13 @@ impl<'a> InferenceEngine<'a> {
     fn merge_branch_types(left: Type, right: Type) -> Type {
         match (left, right) {
             (Type::Tuple(left), Type::Tuple(right)) => Self::merge_tuple_types(left, right),
+            // An array with no elements on both sides still has none, not unknown ones.
+            (Type::Array(None), Type::Array(None)) => Type::Array(None),
+            (Type::Tuple(elems), Type::Array(None)) | (Type::Array(None), Type::Tuple(elems))
+                if elems.is_empty() =>
+            {
+                Type::Array(None)
+            }
             (Type::Array(left), Type::Array(right)) => {
                 let merged = Type::from_type_vec(
                     [left.map(|t| *t), right.map(|t| *t)]
@@ -10794,11 +10855,24 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(elems)
             }
             Type::Array(Some(inner)) => {
-                let merged = inner.union_with(arg_ty);
+                let merged = Self::array_element_with(*inner, vec![arg_ty]);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(arg_ty))),
             other => other,
+        }
+    }
+
+    /// An array's element type once `added` elements join it. An `untyped` element stands for
+    /// elements not known yet, so it stays: dropping it would settle the array as holding only
+    /// the added ones.
+    fn array_element_with(inner: Type, added: Vec<Type>) -> Type {
+        if inner == Type::Untyped || inner.has_untyped_member() {
+            let mut parts = vec![inner];
+            parts.extend(added);
+            Type::from_type_vec_preserve_untyped(parts)
+        } else {
+            added.into_iter().fold(inner, Type::union_with)
         }
     }
 
@@ -10827,9 +10901,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(arg_types.into_iter().chain(elems).collect())
             }
             Type::Array(Some(inner)) => {
-                let merged = arg_types
-                    .into_iter()
-                    .fold(*inner, |acc, arg| acc.union_with(arg));
+                let merged = Self::array_element_with(*inner, arg_types);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(Self::cap_collection_growth_type(
@@ -10869,29 +10941,43 @@ impl<'a> InferenceEngine<'a> {
                     Type::from_type_vec(elem_types),
                 ))))
             }
-            (Type::Array(Some(inner)), Type::Tuple(args)) => {
-                let mut elem_types = args;
-                elem_types.push(*inner);
-                Type::Array(Some(Box::new(Self::cap_collection_growth_type(
-                    Type::from_type_vec(elem_types),
-                ))))
-            }
+            (Type::Array(Some(inner)), Type::Tuple(args)) => Type::Array(Some(Box::new(
+                Self::cap_collection_growth_type(Self::array_element_with(*inner, args)),
+            ))),
             (Type::Array(Some(inner)), Type::Array(Some(arg_inner))) => {
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(
-                    inner.union_with(*arg_inner),
+                    Self::array_element_with(*inner, vec![*arg_inner]),
                 ))))
             }
             (Type::Array(None), Type::Tuple(args)) => {
                 Type::Array(Some(Box::new(Type::from_type_vec(args))))
             }
             (Type::Array(None), Type::Array(Some(inner))) => Type::Array(Some(inner)),
-            // An argument of unknown shape adds elements of unknown type.
+            // Another method's return adds its elements once the returns are known, as
+            // `push(*arg)` does; an argument of unknown shape adds elements of unknown type.
             (existing @ (Type::Tuple(_) | Type::Array(_)), arg_ty)
                 if !matches!(arg_ty, Type::Tuple(_) | Type::Array(_)) =>
             {
-                Self::apply_array_concat_element(existing, Type::Untyped)
+                let element = if Self::is_part_of_method_return(&arg_ty) {
+                    Type::SplatRef(Box::new(Type::Tuple(vec![arg_ty])))
+                } else {
+                    Type::Untyped
+                };
+                Self::apply_array_concat_element(existing, element)
             }
             (existing, _) => existing,
+        }
+    }
+
+    /// A method's return, or a part of it taken by destructuring, which resolves once every
+    /// return is known.
+    fn is_part_of_method_return(ty: &Type) -> bool {
+        match ty {
+            Type::MethodReturnRef(..) => true,
+            Type::PatternIndexRef(subject, _)
+            | Type::PatternRestRef(subject)
+            | Type::PatternTrailingRef(subject, _) => Self::is_part_of_method_return(subject),
+            _ => false,
         }
     }
 
@@ -10920,11 +11006,34 @@ impl<'a> InferenceEngine<'a> {
                 ))))
             }
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(
-                Self::cap_collection_growth_type(inner.union_with(arg_elem)),
+                Self::cap_collection_growth_type(Self::array_element_with(*inner, vec![arg_elem])),
             ))),
             Type::Array(None) => Type::Array(Some(Box::new(arg_elem))),
             other => other,
         }
+    }
+
+    /// The array once elements of unknown type join it. `Array[untyped]` with no element
+    /// type would read as an array with no elements yet.
+    fn array_with_unknown_elements(existing: Type) -> Type {
+        let mut elems = match existing {
+            Type::Tuple(elems) => elems,
+            Type::Array(Some(inner)) => vec![*inner],
+            Type::Array(None) => Vec::new(),
+            Type::Union(parts) => {
+                return Type::from_type_vec_preserve_untyped(
+                    parts
+                        .into_iter()
+                        .map(Self::array_with_unknown_elements)
+                        .collect(),
+                );
+            }
+            other => return other,
+        };
+        elems.push(Type::Untyped);
+        Type::Array(Some(Box::new(Self::cap_collection_growth_type(
+            Type::from_type_vec_preserve_untyped(elems),
+        ))))
     }
 
     fn apply_array_concat_many(existing: Type, arg_types: Vec<Type>) -> Type {
@@ -10975,9 +11084,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::Tuple(elems)
             }
             Type::Array(Some(inner)) => {
-                let merged = arg_types
-                    .into_iter()
-                    .fold(*inner, |acc, arg| acc.union_with(arg));
+                let merged = Self::array_element_with(*inner, arg_types);
                 Type::Array(Some(Box::new(Self::cap_collection_growth_type(merged))))
             }
             Type::Array(None) => Type::Array(Some(Box::new(Self::cap_collection_growth_type(
@@ -13652,11 +13759,32 @@ impl<'a> InferenceEngine<'a> {
                 &type_vars,
                 receiver_type,
             );
-            if ret != Type::Untyped && Self::is_concrete(&ret) {
+            if ret != Type::Untyped && Self::is_concrete_but_method_returns(&ret) {
                 return Some(ret);
             }
         }
         None
+    }
+
+    /// Concrete except for other methods' returns, which resolve once every return is known
+    /// (`Array[Integer] | Array[x.id]` is an array whatever `x.id` turns out to be).
+    fn is_concrete_but_method_returns(ty: &Type) -> bool {
+        match ty {
+            Type::MethodReturnRef(..) => true,
+            Type::ReceiverMethodRef(receiver, _) => Self::is_concrete_but_method_returns(receiver),
+            Type::Union(parts) | Type::Tuple(parts) => {
+                parts.iter().all(Self::is_concrete_but_method_returns)
+            }
+            Type::Array(Some(inner)) => Self::is_concrete_but_method_returns(inner),
+            Type::Hash(key, value) => [key, value]
+                .into_iter()
+                .flatten()
+                .all(|part| Self::is_concrete_but_method_returns(part)),
+            Type::Record(fields) => fields
+                .iter()
+                .all(|field| Self::is_concrete_but_method_returns(&field.value)),
+            other => Self::is_concrete(other),
+        }
     }
 
     fn infer_super_call_block(
@@ -24407,22 +24535,28 @@ impl<'a> InferenceEngine<'a> {
                 return ty;
             }
         }
-        self.last_local_write_value = None;
-        let (_, deferred_effect) =
-            self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
+        let class_loads = self.class_loads;
+        let locals_before = scope.locals.clone();
+        let ProcessedStatement {
+            deferred_effect,
+            value,
+            ..
+        } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
         // Inferring `x = f(x)` again would read the `x` it just wrote. In a loop or block that
         // value does reach the next pass, so the call sees it there.
         let in_loop = scope.loop_depth > 0 || scope.jump_entry_locals.is_some();
-        let assigned = self
-            .last_local_write_value
-            .take()
-            .filter(|(offset, _)| {
-                !in_loop
-                    && node.as_local_variable_write_node().is_some()
-                    && *offset == node.location().start_offset()
-            })
-            .map(|(_, ty)| ty);
-        let ty = match assigned {
+        let value = if node.as_local_variable_write_node().is_some() {
+            value.filter(|_| !in_loop)
+        } else if self.class_loads != class_loads || !scope.locals.same_entries(&locals_before) {
+            // The walk loaded classes or changed locals after parts of the statement were
+            // inferred, so inferring it again can see more.
+            None
+        } else {
+            // The walk records call sites, so a value that still waits on another method may
+            // resolve when it is inferred again.
+            value.filter(|ty| !Self::type_waits_on_method_return(ty))
+        };
+        let ty = match value {
             Some(ty) => ty,
             None => self.infer_node_type(class_name, node, parse_result, scope),
         };
@@ -28375,8 +28509,11 @@ impl<'a> InferenceEngine<'a> {
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
     ) -> bool {
-        let (statement_exits, deferred_effect) =
-            self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
+        let ProcessedStatement {
+            exits: statement_exits,
+            deferred_effect,
+            ..
+        } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
         if let Some(effect) = deferred_effect {
             scope.apply_self_fact_effect(&effect);
         }
@@ -28498,15 +28635,15 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    /// Also returns what the statement does to facts on self once it ends. They still hold while
-    /// its own value is inferred, because the statement reads its operands before its last call.
+    /// Facts on self that the statement invalidates still hold while its own value is inferred,
+    /// because the statement reads its operands before its last call, so they are returned.
     fn process_statement_keeping_read_facts(
         &mut self,
         class_name: &str,
         node: &Node<'_>,
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
-    ) -> (bool, Option<SelfFactEffect>) {
+    ) -> ProcessedStatement {
         let _trace_site = self.enter_trace_site(class_name, node, parse_result, scope);
         if !scope.array_first_facts.is_empty()
             && !Self::statement_consumes_array_first_fact(node, &scope.array_first_facts)
@@ -28556,7 +28693,7 @@ impl<'a> InferenceEngine<'a> {
             None
         };
         if node.as_call_node().is_some() && Self::condition_has_flow_effects(node) {
-            self.infer_node_type(class_name, node, parse_result, scope);
+            let value = self.infer_node_type(class_name, node, parse_result, scope);
             self.apply_condition_effects(
                 class_name,
                 node,
@@ -28564,9 +28701,14 @@ impl<'a> InferenceEngine<'a> {
                 parse_result,
                 scope,
             );
-            return (false, deferred_effect);
+            return ProcessedStatement {
+                exits: false,
+                deferred_effect,
+                value: Some(value),
+            };
         }
         let mut statement_exits = false;
+        let mut value = None;
         match node {
             Node::DefNode { .. } => {
                 if let Some(def_node) = node.as_def_node() {
@@ -28587,8 +28729,7 @@ impl<'a> InferenceEngine<'a> {
                 let runtime_fact =
                     self.runtime_fact_from_value(class_name, &value_node, parse_result, scope);
                 let value_type = self.infer_node_type(class_name, node, parse_result, scope);
-                self.last_local_write_value =
-                    Some((write_node.location().start_offset(), value_type.clone()));
+                value = Some(value_type.clone());
                 self.record_assigned_short_circuit_control(
                     class_name,
                     &value_node,
@@ -29696,7 +29837,7 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
                     }
-                    self.infer_node_type(class_name, node, parse_result, scope);
+                    value = Some(self.infer_node_type(class_name, node, parse_result, scope));
                     self.apply_runtime_fact_call(class_name, &call_node, parse_result, scope);
                 }
                 self.apply_assertion_narrowing(class_name, &call_node, parse_result, scope);
@@ -29796,7 +29937,7 @@ impl<'a> InferenceEngine<'a> {
                     .1;
             }
             _ => {
-                self.infer_node_type(class_name, node, parse_result, scope);
+                value = Some(self.infer_node_type(class_name, node, parse_result, scope));
                 self.apply_condition_effects(
                     class_name,
                     node,
@@ -29807,7 +29948,11 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         scope.clear_array_first_facts();
-        (statement_exits, deferred_effect)
+        ProcessedStatement {
+            exits: statement_exits,
+            deferred_effect,
+            value,
+        }
     }
 
     fn infer_node_type_with_scope(
@@ -32900,6 +33045,7 @@ impl<'a> InferenceEngine<'a> {
                             break 'no_recv result;
                         }
 
+                        let class_loads_before_args = self.class_loads;
                         let CollectedCallArgs {
                             positional: arg_types,
                             keywords: kw_types,
@@ -32958,6 +33104,8 @@ impl<'a> InferenceEngine<'a> {
                                 class_name,
                                 parse_result,
                                 scope,
+                                (self.class_loads == class_loads_before_args)
+                                    .then_some((&arg_types, &kw_types)),
                             )
                         {
                             break 'no_recv result;
@@ -33233,6 +33381,10 @@ impl<'a> InferenceEngine<'a> {
                                         class_name,
                                         parse_result,
                                         scope,
+                                        (self.class_loads == class_loads_before_args).then_some((
+                                            &arg_types_for_resolve,
+                                            &kw_types_for_resolve,
+                                        )),
                                     )
                                 {
                                     resolved = Some(ty);
@@ -33603,6 +33755,7 @@ impl<'a> InferenceEngine<'a> {
                             );
                             break 'recv wrap(override_ty);
                         }
+                        let class_loads_before_args = self.class_loads;
                         // Arguments collected for a plugin claim are reused by the dispatch below.
                         let mut scoped_call_args = None;
                         if call_node.block().is_none()
@@ -34658,6 +34811,8 @@ impl<'a> InferenceEngine<'a> {
                         let mut call_arg_types_for_generic: Vec<Type> = Vec::new();
                         let mut call_kw_arg_types_for_generic: HashMap<String, Type> =
                             HashMap::new();
+                        // Set once the two above hold the call's arguments as inferred.
+                        let mut call_args_collected = false;
                         let mut user_defined_block_call_result: Option<Type> = None;
                         let mut block_uses_rbs_signature = false;
                         let mut first_pass_block_return: Option<Type> = None;
@@ -34737,6 +34892,7 @@ impl<'a> InferenceEngine<'a> {
                             }
                             call_arg_types_for_generic = arg_types.clone();
                             call_kw_arg_types_for_generic = kw_types.clone();
+                            call_args_collected = !has_bot_argument;
                             let method_is_singleton = Self::receiver_is_singleton_dispatch(
                                 &receiver,
                                 scope.singleton_dispatch,
@@ -35752,6 +35908,11 @@ impl<'a> InferenceEngine<'a> {
                             class_name,
                             parse_result,
                             scope,
+                            (call_args_collected && self.class_loads == class_loads_before_args)
+                                .then_some((
+                                    call_arg_types_for_generic.as_slice(),
+                                    &call_kw_arg_types_for_generic,
+                                )),
                         ) {
                             break 'recv wrap(overload_result);
                         }
@@ -51722,6 +51883,7 @@ impl<'a> InferenceEngine<'a> {
 
     /// An optional receiver picks the overload for the arguments on its value. A `nil` arm
     /// without the method raises, so it adds nothing to the result.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overloaded_call_per_arm(
         &mut self,
         call_node: &ruby_prism::CallNode<'_>,
@@ -51730,6 +51892,7 @@ impl<'a> InferenceEngine<'a> {
         class_name: &str,
         parse_result: &ParseResult<'_>,
         scope: &Scope,
+        collected_args: Option<(&[Type], &HashMap<String, Type>)>,
     ) -> Option<Type> {
         // Decide the arms first, so a call this rule leaves to the others changes nothing.
         if parts
@@ -51764,6 +51927,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                collected_args,
             )?;
             // An arm that cannot tell leaves the whole call to the general rules.
             if result == Type::Untyped {
@@ -51774,6 +51938,9 @@ impl<'a> InferenceEngine<'a> {
         (!results.is_empty()).then(|| Type::from_type_vec(results))
     }
 
+    /// `collected_args` are the call's arguments when the caller has already inferred them and no
+    /// class was loaded since, so inferring them again would give the same types.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overloaded_call(
         &mut self,
         call_node: &ruby_prism::CallNode<'_>,
@@ -51782,6 +51949,7 @@ impl<'a> InferenceEngine<'a> {
         class_name: &str,
         parse_result: &ParseResult<'_>,
         scope: &Scope,
+        collected_args: Option<(&[Type], &HashMap<String, Type>)>,
     ) -> Option<Type> {
         if let Type::Union(parts) = receiver_type
             && let Some(result) = self.resolve_overloaded_call_per_arm(
@@ -51791,6 +51959,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                collected_args,
             )
         {
             return Some(result);
@@ -51811,8 +51980,16 @@ impl<'a> InferenceEngine<'a> {
             return None;
         }
 
-        let (arg_types, kw_arg_types) =
-            self.collect_call_arg_types_with_kw_skip(call_node, parse_result, class_name, scope, 0);
+        let (arg_types, kw_arg_types) = match collected_args {
+            Some((positional, keywords)) => (positional.to_vec(), keywords.clone()),
+            None => self.collect_call_arg_types_with_kw_skip(
+                call_node,
+                parse_result,
+                class_name,
+                scope,
+                0,
+            ),
+        };
         if arg_types.is_empty() && kw_arg_types.is_empty() {
             return None;
         }
@@ -54569,7 +54746,8 @@ impl<'a> InferenceEngine<'a> {
             ));
         }
 
-        if Self::is_concrete(&method_return) {
+        // As with a block, a return bound from the symbol's method keeps its references.
+        if Self::is_concrete(&method_return) || !Self::is_concrete(&sym_return_type) {
             Some(method_return)
         } else {
             None
@@ -54688,14 +54866,11 @@ impl<'a> InferenceEngine<'a> {
 
         let sym_return_type = self.resolve_method_on_type(elem_type, sym_name);
         let sym_return_type = self.resolve_receiver_method_refs(&sym_return_type);
-        if sym_return_type != Type::Untyped
-            && !matches!(
-                sym_return_type,
-                Type::ReceiverMethodRef(_, _)
-                    | Type::MethodReturnRef(_, _)
-                    | Type::BlockCallRef(..)
-            )
-        {
+        let waits_on_method_return = matches!(
+            sym_return_type,
+            Type::ReceiverMethodRef(_, _) | Type::MethodReturnRef(_, _) | Type::BlockCallRef(..)
+        );
+        if sym_return_type != Type::Untyped && !waits_on_method_return {
             return sym_return_type;
         }
 
@@ -54703,6 +54878,25 @@ impl<'a> InferenceEngine<'a> {
             self.resolve_rbs_no_arg_method_return_on_type(elem_type, sym_name, true)
         {
             return return_type;
+        }
+
+        // A class written in Ruby may define the method in another file, so it resolves once
+        // every return is known. A class that RBS declares (a core class, say) and that
+        // lacks the method does not have it.
+        if waits_on_method_return
+            && self
+                .type_to_class_name(elem_type)
+                .is_some_and(|class_name| {
+                    self.registry
+                        .class_data_for(&class_name)
+                        .is_none_or(|data| {
+                            data.methods
+                                .iter()
+                                .all(|method| method.origin != MethodOrigin::RbsFile)
+                        })
+                })
+        {
+            return sym_return_type;
         }
 
         Type::Untyped
@@ -56633,6 +56827,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 parse_result,
                 scope,
+                None,
             );
         }
 
@@ -56698,11 +56893,12 @@ impl<'a> InferenceEngine<'a> {
             _ => return current_type.clone().union_with(value_type.clone()),
         };
         let resolved_current = self.resolve_receiver_method_refs(current_type);
+        // An unknown argument adds elements of unknown type.
         if method_name == "+"
             && Self::is_unresolved_receiver(value_type)
             && Self::array_receiver_type(&resolved_current)
         {
-            return Type::Array(None);
+            return Self::array_with_unknown_elements(resolved_current);
         }
         // `list += other` joins the elements, as `list + other` does.
         if method_name == "+"
@@ -57467,7 +57663,7 @@ impl<'a> InferenceEngine<'a> {
         if let Some((target, existing)) =
             self.resolve_alias_assignment_source(class_name, &receiver, parse_result, scope)
         {
-            let Some(new_type) = self.mutating_receiver_type_for_call(
+            let Some(mut new_type) = self.mutating_receiver_type_for_call(
                 class_name,
                 &existing,
                 call_node,
@@ -57477,6 +57673,25 @@ impl<'a> InferenceEngine<'a> {
             ) else {
                 return;
             };
+            // An ivar this method did not write keeps its value outside the block's flow, so a
+            // block or loop body that may run any number of times appends to an array of any
+            // length here, as the join after the body does for a local.
+            if let AliasTarget::Ivar(name) = &target
+                && scope.jump_entry_locals.is_some()
+                && !scope.self_facts.contains_key(name)
+                && Self::is_array_or_nil(&existing)
+                && let Some(Type::Tuple(appended)) = self.mutating_receiver_type_for_call(
+                    class_name,
+                    &Type::Tuple(Vec::new()),
+                    call_node,
+                    &method_name,
+                    parse_result,
+                    scope,
+                )
+                && !appended.is_empty()
+            {
+                new_type = Self::array_of_any_length(&existing, appended);
+            }
             self.write_alias_target(class_name, scope, &target, &existing, new_type);
             return;
         }
@@ -59064,6 +59279,43 @@ impl<'a> InferenceEngine<'a> {
             | Type::NonNilProjection(inner) => Self::type_contains_method_reference(inner),
             Type::DeferredSafeNavigation(receiver, _) => {
                 Self::type_contains_method_reference(receiver)
+            }
+            _ => false,
+        }
+    }
+
+    /// `untyped`, or a method's return that is not known yet anywhere in the type. A call on a
+    /// parameter waits for the callers instead, so it does not count.
+    fn type_waits_on_method_return(ty: &Type) -> bool {
+        match ty {
+            Type::Untyped | Type::MethodReturnRef(..) => true,
+            Type::ReceiverMethodRef(receiver, _) => match receiver.as_ref() {
+                Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::IvarRef(_) => false,
+                Type::ReceiverMethodRef(..) | Type::Union(_) => {
+                    Self::type_waits_on_method_return(receiver)
+                }
+                _ => true,
+            },
+            Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
+                parts.iter().any(Self::type_waits_on_method_return)
+            }
+            Type::Array(Some(inner))
+            | Type::SplatRef(inner)
+            | Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => Self::type_waits_on_method_return(inner),
+            Type::Hash(key, value) => [key, value]
+                .into_iter()
+                .flatten()
+                .any(|part| Self::type_waits_on_method_return(part)),
+            Type::Record(fields) => fields
+                .iter()
+                .any(|field| Self::type_waits_on_method_return(&field.value)),
+            Type::Generic { args, .. } => args.iter().any(Self::type_waits_on_method_return),
+            Type::Proc(proc_type) => Self::type_waits_on_method_return(&proc_type.return_type),
+            Type::DeferredSafeNavigation(receiver, result) => {
+                Self::type_waits_on_method_return(receiver)
+                    || Self::type_waits_on_method_return(result)
             }
             _ => false,
         }
@@ -69371,8 +69623,12 @@ impl<'a> InferenceEngine<'a> {
             Type::Union(parts) | Type::Intersection(parts) => {
                 parts.iter().any(Self::type_needs_backward_propagation)
             }
-            Type::Array(Some(inner)) | Type::SplatRef(inner) => {
+            Type::Array(Some(inner)) => Self::type_needs_backward_propagation(inner),
+            // Elements taken from a part of another method's return wait on that return.
+            Type::SplatRef(inner) => {
                 Self::type_needs_backward_propagation(inner)
+                    || matches!(inner.as_ref(), Type::Tuple(parts)
+                        if parts.iter().any(Self::is_part_of_method_return))
             }
             Type::Hash(k, v) => {
                 k.as_deref()
