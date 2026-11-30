@@ -67,6 +67,7 @@ when your change touches a row's topic, update that doc in the same change.
 | Conventions, setup, tasks (mise), release/versioning | [`docs/development.md`](docs/development.md) |
 | Design rationale, principles | [`docs/design.md`](docs/design.md) |
 | Code structure, components, pipeline | [`docs/architecture.md`](docs/architecture.md) |
+| Inference module map, where to change inference | [`docs/architecture.md`](docs/architecture.md) (`inference/` の構成) |
 | Implemented features, commands | [`docs/features.md`](docs/features.md) |
 | Syntax / DSL / version support status | [`docs/capability-matrix.md`](docs/capability-matrix.md) |
 | Test policy, scenario format | [`docs/testing.md`](docs/testing.md) |

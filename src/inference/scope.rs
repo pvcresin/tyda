@@ -730,3 +730,16 @@ impl Scope {
         self.enumerator_yielded_types.push(ty);
     }
 }
+
+pub(super) fn merge_identical_scope_maps<T: Clone + PartialEq>(
+    left: &HashMap<String, T>,
+    right: &HashMap<String, T>,
+) -> Arc<HashMap<String, T>> {
+    let mut merged = HashMap::new();
+    for (name, value) in left {
+        if right.get(name) == Some(value) {
+            merged.insert(name.clone(), value.clone());
+        }
+    }
+    Arc::new(merged)
+}

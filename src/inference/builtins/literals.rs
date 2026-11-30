@@ -2,6 +2,13 @@
 
 use crate::inference::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnpackCount {
+    Default,
+    Exact(usize),
+    Star,
+}
+
 impl<'a> InferenceEngine<'a> {
     pub(in crate::inference) fn widen_literal_for_dispatch(ty: &Type) -> Type {
         match ty {
@@ -1807,5 +1814,221 @@ impl<'a> InferenceEngine<'a> {
         let start = self.literal_integer_from_node(class_name, &left, parse_result, scope)?;
         let end = self.literal_integer_from_node(class_name, &right, parse_result, scope)?;
         Some((start, end, range.is_exclude_end()))
+    }
+
+    pub(in crate::inference) fn string_unpack1_result_from_template_type(
+        template_type: &Type,
+    ) -> Option<Type> {
+        let templates = Self::literal_string_variants(template_type)?;
+        let mut results = Vec::new();
+        for template in templates {
+            Type::merge_into_vec(
+                &mut results,
+                Self::string_unpack1_result_from_template(&template),
+            );
+        }
+        Some(Type::from_type_vec_preserve_untyped(results))
+    }
+
+    pub(in crate::inference) fn string_unpack_result_from_template_type(
+        template_type: &Type,
+    ) -> Option<Type> {
+        let templates = Self::literal_string_variants(template_type)?;
+        let mut results = Vec::new();
+        for template in templates {
+            Type::merge_into_vec(
+                &mut results,
+                Self::string_unpack_result_from_template(&template),
+            );
+        }
+        Some(Type::from_type_vec_preserve_untyped(results))
+    }
+
+    fn string_unpack1_result_from_template(template: &str) -> Type {
+        let mut chars = template.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == '#' {
+                for comment_ch in chars.by_ref() {
+                    if comment_ch == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(ch, '@' | 'x' | 'X') {
+                Self::consume_unpack_count(&mut chars);
+                continue;
+            }
+
+            Self::consume_unpack_modifier(&mut chars);
+            let count_is_zero = matches!(
+                Self::consume_unpack_count(&mut chars),
+                UnpackCount::Exact(0)
+            );
+            return Self::string_unpack1_result_from_directive(ch, count_is_zero).unwrap_or_else(
+                || {
+                    Type::Integer
+                        .union_with(Type::Float)
+                        .union_with(Type::String)
+                        .union_with(Type::Nil)
+                },
+            );
+        }
+        Type::Nil
+    }
+
+    fn string_unpack_result_from_template(template: &str) -> Type {
+        const MAX_STATIC_UNPACK_TUPLE_VALUES: usize = 32;
+
+        let mut chars = template.chars().peekable();
+        let mut tuple_values = Vec::new();
+        let mut array_values = Vec::new();
+        while let Some(ch) = chars.next() {
+            if ch.is_whitespace() {
+                continue;
+            }
+            if ch == '#' {
+                for comment_ch in chars.by_ref() {
+                    if comment_ch == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if matches!(ch, '@' | 'x' | 'X') {
+                Self::consume_unpack_count(&mut chars);
+                continue;
+            }
+
+            Self::consume_unpack_modifier(&mut chars);
+            let count = Self::consume_unpack_count(&mut chars);
+            if let Some(value_type) = Self::string_unpack_string_directive_result(ch) {
+                tuple_values.push(value_type);
+                continue;
+            }
+            if let Some(value_type) = Self::string_unpack_numeric_directive_result(ch, count) {
+                match count {
+                    UnpackCount::Exact(0) => {}
+                    UnpackCount::Star => array_values.push(value_type),
+                    UnpackCount::Default => tuple_values.push(Self::nilable(value_type)),
+                    UnpackCount::Exact(count) if count <= MAX_STATIC_UNPACK_TUPLE_VALUES => {
+                        tuple_values.extend((0..count).map(|_| Self::nilable(value_type.clone())));
+                    }
+                    UnpackCount::Exact(_) => array_values.push(Self::nilable(value_type)),
+                }
+                continue;
+            }
+
+            let fallback = Type::Integer
+                .union_with(Type::Float)
+                .union_with(Type::String)
+                .union_with(Type::Nil);
+            match count {
+                UnpackCount::Exact(0) => {}
+                UnpackCount::Default => tuple_values.push(fallback),
+                UnpackCount::Exact(count) if count <= MAX_STATIC_UNPACK_TUPLE_VALUES => {
+                    tuple_values.extend((0..count).map(|_| fallback.clone()));
+                }
+                UnpackCount::Star | UnpackCount::Exact(_) => array_values.push(fallback),
+            }
+        }
+
+        if array_values.is_empty() {
+            Type::Tuple(tuple_values)
+        } else {
+            array_values.extend(tuple_values);
+            Type::Array(Some(Box::new(Type::from_type_vec_preserve_untyped(
+                array_values,
+            ))))
+        }
+    }
+
+    fn consume_unpack_modifier(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+        while matches!(chars.peek(), Some('_' | '!' | '<' | '>')) {
+            chars.next();
+        }
+    }
+
+    fn consume_unpack_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> UnpackCount {
+        if matches!(chars.peek(), Some('*')) {
+            chars.next();
+            return UnpackCount::Star;
+        }
+
+        let mut saw_digit = false;
+        let mut count = 0usize;
+        while let Some(ch) = chars.peek().copied() {
+            if !ch.is_ascii_digit() {
+                break;
+            }
+            saw_digit = true;
+            count = count
+                .saturating_mul(10)
+                .saturating_add(ch.to_digit(10).unwrap_or(0) as usize);
+            chars.next();
+        }
+        if saw_digit {
+            UnpackCount::Exact(count)
+        } else {
+            UnpackCount::Default
+        }
+    }
+
+    fn string_unpack1_result_from_directive(directive: char, count_is_zero: bool) -> Option<Type> {
+        if let Some(value_type) = Self::string_unpack_string_directive_result(directive) {
+            return Some(value_type);
+        }
+
+        if count_is_zero {
+            return Some(Type::Nil);
+        }
+
+        Self::string_unpack_numeric_directive_result(directive, UnpackCount::Default)
+            .map(Self::nilable)
+    }
+
+    fn string_unpack_string_directive_result(directive: char) -> Option<Type> {
+        if matches!(
+            directive,
+            'A' | 'a' | 'Z' | 'B' | 'b' | 'H' | 'h' | 'm' | 'M' | 'u' | 'P' | 'p'
+        ) {
+            return Some(Type::String);
+        }
+
+        None
+    }
+
+    fn string_unpack_numeric_directive_result(directive: char, count: UnpackCount) -> Option<Type> {
+        if matches!(directive, 'D' | 'd' | 'F' | 'f' | 'E' | 'e' | 'G' | 'g') {
+            return Some(Type::Float);
+        }
+
+        if matches!(
+            directive,
+            'C' | 'c'
+                | 'S'
+                | 's'
+                | 'L'
+                | 'l'
+                | 'Q'
+                | 'q'
+                | 'J'
+                | 'j'
+                | 'I'
+                | 'i'
+                | 'n'
+                | 'N'
+                | 'v'
+                | 'V'
+                | 'U'
+                | 'w'
+        ) {
+            return (!matches!(count, UnpackCount::Exact(0))).then_some(Type::Integer);
+        }
+
+        None
     }
 }

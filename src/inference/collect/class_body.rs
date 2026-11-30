@@ -4,6 +4,9 @@ use crate::inference::*;
 
 /// State that one statement of a class body leaves for the statements after it.
 struct ClassBodyWalk {
+    in_singleton_class: bool,
+    singleton_depth: u8,
+    in_conditional: bool,
     pending_sigs: Vec<String>,
     deferred_active_model_initializers: Vec<usize>,
     module_function_mode: bool,
@@ -423,10 +426,10 @@ impl<'a> InferenceEngine<'a> {
         }
         if let Node::StatementsNode { .. } = body {
             let statements = body.as_statements_node().expect("must be StatementsNode");
-            let in_singleton_class = options.in_singleton_class;
-            let singleton_depth = options.singleton_depth;
-            let in_conditional = options.conditional;
             let mut walk = ClassBodyWalk {
+                in_singleton_class: options.in_singleton_class,
+                singleton_depth: options.singleton_depth,
+                in_conditional: options.conditional,
                 pending_sigs: Vec::new(),
                 deferred_active_model_initializers: Vec::new(),
                 module_function_mode: false,
@@ -435,271 +438,41 @@ impl<'a> InferenceEngine<'a> {
             };
             for (node_idx, node) in statements.body().iter().enumerate() {
                 match &node {
-                    Node::DefNode { .. } => {
-                        if singleton_depth > 1 {
-                            walk.pending_sigs.clear();
-                            continue;
-                        }
-                        let sigs = if walk.pending_sigs.is_empty() {
-                            None
-                        } else {
-                            Some(std::mem::take(&mut walk.pending_sigs))
-                        };
-                        let def_node = node.as_def_node().expect("must be DefNode");
-                        if def_node.receiver().is_some_and(|receiver| {
-                            receiver.as_local_variable_read_node().is_some()
-                        }) {
-                            self.register_local_singleton_method(
-                                class_name,
-                                &def_node,
-                                parse_result,
-                                &mut walk.class_body_scope,
-                            );
-                            walk.pending_sigs.clear();
-                            continue;
-                        }
-                        let (method_owner, cvar_owner) = self.const_receiver_method_owner(
-                            class_name,
-                            &def_node,
-                            parse_result,
-                            in_singleton_class,
-                        );
-                        self.collect_method_def_with_singleton(
-                            &method_owner,
-                            &node,
-                            parse_result,
-                            comments,
-                            MethodCollectionOptions {
-                                sig_sources: sigs,
-                                annotation_anchor_offset: None,
-                                force_singleton: in_singleton_class
-                                    || def_node.receiver().is_some(),
-                                singleton_class_constants: in_singleton_class,
-                                cvar_owner,
-                            },
-                        );
-                        self.collect_nested_method_defs(
-                            class_name,
-                            &def_node,
-                            parse_result,
-                            comments,
-                            in_singleton_class,
-                        );
-                        let method_name =
-                            String::from_utf8_lossy(def_node.name().as_slice()).to_string();
-                        let mirror_as_module_function = !in_singleton_class
-                            && walk.module_function_mode
-                            && self.current_scope_is_module(&method_owner);
-                        if mirror_as_module_function {
-                            self.mirror_instance_method_as_singleton(&method_owner, &method_name);
-                        }
-                        if !in_singleton_class && def_node.receiver().is_none() {
-                            self.record_source_predicate_effect(
-                                &method_owner,
-                                &def_node,
-                                parse_result,
-                                in_conditional,
-                            );
-                        }
-                        if !mirror_as_module_function
-                            && def_node.receiver().is_none()
-                            && let Some(visibility) = walk.current_visibility
-                        {
-                            self.registry.set_method_visibility(
-                                &method_owner,
-                                &method_name,
-                                in_singleton_class,
-                                Some(visibility),
-                            );
-                        }
-                        if !in_singleton_class
-                            && method_name == "initialize"
-                            && self.is_active_model_serializers_model_class(class_name)
-                        {
-                            walk.deferred_active_model_initializers.push(node_idx);
-                        }
-                    }
-                    Node::ClassNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let class_node = node.as_class_node().expect("must be ClassNode");
-                        let full_name = self.resolve_nested_definition_name(
-                            class_name,
-                            &class_node.constant_path(),
-                            parse_result,
-                        );
-                        self.record_definition(&full_name);
-                        let nested_loc = offset_to_location(
-                            parse_result.source(),
-                            class_node.location().start_offset(),
-                        );
-                        self.record_source_class_definition(&full_name, nested_loc);
-                        if let Some(ref fp) = self.file_path {
-                            self.registry.set_file_path(&full_name, fp);
-                        }
-                        self.push_class_or_module_definition_hover(
-                            &class_node.constant_path(),
-                            &full_name,
-                        );
-                        if let Some(superclass) = class_node.superclass() {
-                            if Self::is_struct_new_call(&superclass, parse_result) {
-                                let call = superclass.as_call_node().expect("must be CallNode");
-                                self.collect_struct_new_members(
-                                    &full_name,
-                                    &call,
-                                    parse_result,
-                                    comments,
-                                    true,
-                                );
-                            } else if self.supports_data_define()
-                                && Self::is_data_define_call(&superclass, parse_result)
-                            {
-                                let call = superclass.as_call_node().expect("must be CallNode");
-                                self.collect_struct_new_members(
-                                    &full_name,
-                                    &call,
-                                    parse_result,
-                                    comments,
-                                    false,
-                                );
-                            } else {
-                                let superclass_name =
-                                    self.resolve_constant_path(&superclass, parse_result);
-                                if superclass_name != "Unknown" {
-                                    let superclass_is_absolute = superclass_name.starts_with("::");
-                                    let superclass_name = self
-                                        .follow_namespace_alias(&superclass_name, class_name)
-                                        .unwrap_or(superclass_name);
-                                    self.set_source_superclass(
-                                        &full_name,
-                                        &superclass_name,
-                                        superclass_is_absolute,
-                                    );
-                                    self.push_class_or_module_definition_hover(
-                                        &superclass,
-                                        &superclass_name,
-                                    );
-                                } else {
-                                    self.registry.mark_superclass_unknown(&full_name);
-                                }
-                            }
-                        }
-                        let inherits_active_job =
-                            self.register_rails_framework_methods(&full_name, nested_loc);
-                        self.dsl_plugin_register_on_class(&full_name, nested_loc);
-                        self.extract_sorbet_class_modifiers(
-                            &full_name,
-                            &node,
-                            parse_result,
-                            comments,
-                        );
-                        self.extract_class_type_params(&full_name, &node, parse_result, comments);
-                        if let Some(body) = class_node.body() {
-                            let enclosing = self.nesting_owner(class_name).to_string();
-                            self.with_definition_nesting(&enclosing, &full_name, |engine| {
-                                engine.with_cleared_cref(|engine| {
-                                    engine.collect_class_body(
-                                        &full_name,
-                                        &body,
-                                        parse_result,
-                                        comments,
-                                    );
-                                });
-                            });
-                        }
-                        self.register_active_job_helpers(
-                            &full_name,
-                            nested_loc,
-                            inherits_active_job,
-                        );
-                    }
-                    Node::ModuleNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let module_node = node.as_module_node().expect("must be ModuleNode");
-                        let full_name = self.resolve_nested_definition_name(
-                            class_name,
-                            &module_node.constant_path(),
-                            parse_result,
-                        );
-                        self.record_definition(&full_name);
-                        let nested_loc = offset_to_location(
-                            parse_result.source(),
-                            module_node.location().start_offset(),
-                        );
-                        self.record_source_class_definition(&full_name, nested_loc);
-                        if let Some(ref fp) = self.file_path {
-                            self.registry.set_file_path(&full_name, fp);
-                        }
-                        self.registry.set_is_module(&full_name, true);
-                        self.push_class_or_module_definition_hover(
-                            &module_node.constant_path(),
-                            &full_name,
-                        );
-                        self.extract_sorbet_class_modifiers(
-                            &full_name,
-                            &node,
-                            parse_result,
-                            comments,
-                        );
-                        self.extract_class_type_params(&full_name, &node, parse_result, comments);
-                        if let Some(body) = module_node.body() {
-                            let enclosing = self.nesting_owner(class_name).to_string();
-                            self.with_definition_nesting(&enclosing, &full_name, |engine| {
-                                engine.with_cleared_cref(|engine| {
-                                    engine.collect_class_body(
-                                        &full_name,
-                                        &body,
-                                        parse_result,
-                                        comments,
-                                    );
-                                });
-                            });
-                        }
-                    }
-                    Node::SingletonClassNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let sc_node = node
-                            .as_singleton_class_node()
-                            .expect("must be SingletonClassNode");
-                        self.extract_class_type_params(class_name, &node, parse_result, comments);
-                        let expr = sc_node.expression();
-                        let owner = match expr {
-                            Node::SelfNode { .. } => Some(class_name.to_string()),
-                            Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
-                                let raw = self.resolve_constant_path(&expr, parse_result);
-                                match self.resolve_constant_type_in_scope(&raw, class_name) {
-                                    Type::Singleton(owner) => Some(owner.to_string()),
-                                    _ => {
-                                        let owner = raw.trim_scope_prefix();
-                                        self.ensure_class_available(owner);
-                                        Self::is_real_class_data(&self.registry, owner)
-                                            .then(|| owner.to_string())
-                                    }
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(owner) = owner
-                            && let Some(body) = sc_node.body()
-                        {
-                            let next_depth = singleton_depth + 1;
-                            self.collect_class_body_inner(
-                                &owner,
-                                &body,
-                                parse_result,
-                                comments,
-                                ClassBodyCollectionOptions::new(true, Scope::default())
-                                    .with_singleton_depth(next_depth),
-                            );
-                        }
-                    }
-                    Node::CallNode { .. } => self.collect_class_body_call(
+                    Node::DefNode { .. } => self.collect_class_body_def(
                         class_name,
                         &node,
                         node_idx,
                         parse_result,
                         comments,
-                        in_singleton_class,
-                        singleton_depth,
+                        &mut walk,
+                    ),
+                    Node::ClassNode { .. } => self.collect_class_body_class(
+                        class_name,
+                        &node,
+                        parse_result,
+                        comments,
+                        &mut walk,
+                    ),
+                    Node::ModuleNode { .. } => self.collect_class_body_module(
+                        class_name,
+                        &node,
+                        parse_result,
+                        comments,
+                        &mut walk,
+                    ),
+                    Node::SingletonClassNode { .. } => self.collect_class_body_singleton_class(
+                        class_name,
+                        &node,
+                        parse_result,
+                        comments,
+                        &mut walk,
+                    ),
+                    Node::CallNode { .. } => self.collect_class_body_call_node(
+                        class_name,
+                        &node,
+                        node_idx,
+                        parse_result,
+                        comments,
                         &mut walk,
                     ),
                     Node::AliasGlobalVariableNode { .. } => {
@@ -714,41 +487,24 @@ impl<'a> InferenceEngine<'a> {
                             self.collect_global_variable_alias(&new_name, &old_name);
                         }
                     }
-                    Node::AliasMethodNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let alias_node = node
-                            .as_alias_method_node()
-                            .expect("must be AliasMethodNode");
-                        let new_name_node = alias_node.new_name();
-                        let old_name_node = alias_node.old_name();
-                        let new_name = Self::extract_alias_name(&new_name_node);
-                        let old_name = Self::extract_alias_name(&old_name_node);
-                        if let (Some(new), Some(old)) = (new_name, old_name) {
-                            let loc = offset_to_location(
-                                parse_result.source(),
-                                alias_node.location().start_offset(),
-                            );
-                            self.collect_static_alias_definition(
-                                class_name,
-                                new,
-                                old,
-                                in_singleton_class,
-                                loc,
-                            );
-                        }
-                    }
+                    Node::AliasMethodNode { .. } => self.collect_class_body_alias_method(
+                        class_name,
+                        &node,
+                        parse_result,
+                        &mut walk,
+                    ),
                     Node::UndefNode { .. } => {
                         walk.pending_sigs.clear();
                         // `undef foo if cond` inside a conditional may leave the method intact, so don't remove it.
                         // Only an unconditional `undef foo` reliably removes it at runtime, so we drop it in that case.
-                        if !in_conditional {
+                        if !walk.in_conditional {
                             let undef_node = node.as_undef_node().expect("must be UndefNode");
                             for name_node in undef_node.names().iter() {
                                 if let Some(name) = Self::extract_alias_name(&name_node) {
                                     self.registry.undef_method_variant(
                                         class_name,
                                         &name,
-                                        in_singleton_class,
+                                        walk.in_singleton_class,
                                     );
                                 }
                             }
@@ -766,132 +522,13 @@ impl<'a> InferenceEngine<'a> {
                             &walk.class_body_scope,
                         );
                     }
-                    Node::ConstantWriteNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let write_node = node
-                            .as_constant_write_node()
-                            .expect("must be ConstantWriteNode");
-                        let const_name =
-                            String::from_utf8_lossy(write_node.name().as_slice()).to_string();
-                        let const_owner = self.nesting_owner(class_name).to_string();
-                        let const_loc = offset_to_location(
-                            parse_result.source(),
-                            write_node.location().start_offset(),
-                        );
-                        self.push_source_definition_snapshot(
-                            write_node.location().start_offset(),
-                            write_node.location().start_offset()
-                                + write_node.name().as_slice().len(),
-                            const_loc,
-                        );
-
-                        if self.collect_struct_class_constant(
-                            class_name,
-                            &const_name,
-                            &write_node.value(),
-                            const_loc,
-                            parse_result,
-                            comments,
-                        ) {
-                        } else if self.is_type_member_call(&write_node.value(), parse_result) {
-                            self.registry
-                                .add_class_type_param(class_name, const_name.clone());
-                            let (modifiers, upper_bound) =
-                                Self::type_member_decl(&write_node.value());
-                            if modifiers != rbs_sys::TypeParamModifiers::default() {
-                                self.registry.set_class_type_param_modifiers(
-                                    class_name,
-                                    &const_name,
-                                    modifiers,
-                                );
-                            }
-                            if let Some(bound) = upper_bound {
-                                self.registry.add_class_type_param_bound(
-                                    class_name,
-                                    &const_name,
-                                    bound,
-                                );
-                            }
-                            self.insert_class_body_constant(class_name, &const_name, Type::Untyped);
-                        } else if self.collect_dynamic_namespace_constant(
-                            &const_owner,
-                            &const_name,
-                            &write_node.value(),
-                            parse_result,
-                            comments,
-                            walk.class_body_scope.clone(),
-                        ) {
-                        } else if let Some(alias_type) =
-                            self.try_extract_type_alias(&write_node.value(), parse_result)
-                        {
-                            let const_owner = self.nesting_owner(class_name).to_string();
-                            self.insert_class_body_constant(&const_owner, &const_name, alias_type);
-                        } else {
-                            let unresolved_before = self.unresolved_constant_reads;
-                            let value_type = self.infer_node_type(
-                                class_name,
-                                &write_node.value(),
-                                parse_result,
-                                &walk.class_body_scope,
-                            );
-                            if !in_singleton_class && self.nesting_owner(class_name) == class_name {
-                                self.note_pending_constant_write(
-                                    &node,
-                                    unresolved_before,
-                                    &walk.class_body_scope,
-                                );
-                            }
-                            let value_type = self.forward_namespace_alias_type(
-                                &const_name,
-                                &write_node.value(),
-                                parse_result,
-                                value_type,
-                            );
-                            if in_singleton_class {
-                                self.singleton_constants.insert(
-                                    (class_name.to_string(), const_name.clone()),
-                                    value_type.clone(),
-                                );
-                            } else {
-                                let const_owner = self.nesting_owner(class_name).to_string();
-                                self.insert_class_body_constant(
-                                    &const_owner,
-                                    &const_name,
-                                    value_type.clone(),
-                                );
-                                self.cache_constant_name_sequence(
-                                    &const_owner,
-                                    &const_name,
-                                    &write_node.value(),
-                                    parse_result,
-                                );
-                                let alias = self.constant_write_alias(
-                                    class_name,
-                                    &write_node.value(),
-                                    &value_type,
-                                    parse_result,
-                                );
-                                self.registry.set_constant_entry(
-                                    &const_owner,
-                                    &const_name,
-                                    value_type.clone(),
-                                    Some(const_loc),
-                                    self.file_path.as_deref(),
-                                    alias,
-                                );
-                            }
-                            self.push_hover_snapshot(HoverSnapshot {
-                                start: write_node.location().start_offset(),
-                                end: write_node.location().start_offset()
-                                    + write_node.name().as_slice().len(),
-                                name: const_name,
-                                target: HoverTarget::Value(value_type),
-                                class_context: class_name.to_string(),
-                                method_context: None,
-                                method_context_singleton_dispatch: None,
-                            });
-                        }
-                    }
+                    Node::ConstantWriteNode { .. } => self.collect_class_body_constant_write(
+                        class_name,
+                        &node,
+                        parse_result,
+                        comments,
+                        &mut walk,
+                    ),
                     Node::ConstantOrWriteNode { .. }
                         if self.collect_struct_or_write_constant(
                             class_name,
@@ -927,7 +564,8 @@ impl<'a> InferenceEngine<'a> {
                             parse_result,
                             &mut walk.class_body_scope,
                         );
-                        if !in_singleton_class && self.nesting_owner(class_name) == class_name {
+                        if !walk.in_singleton_class && self.nesting_owner(class_name) == class_name
+                        {
                             self.note_pending_constant_write(
                                 &node,
                                 unresolved_before,
@@ -940,7 +578,7 @@ impl<'a> InferenceEngine<'a> {
                     | Node::InstanceVariableAndWriteNode { .. }
                     | Node::InstanceVariableOperatorWriteNode { .. } => {
                         walk.pending_sigs.clear();
-                        if !in_singleton_class {
+                        if !walk.in_singleton_class {
                             self.collect_class_body_singleton_ivar_write(
                                 class_name,
                                 &node,
@@ -961,55 +599,13 @@ impl<'a> InferenceEngine<'a> {
                             &walk.class_body_scope,
                         );
                     }
-                    Node::LocalVariableWriteNode { .. } => {
-                        walk.pending_sigs.clear();
-                        let write_node = node
-                            .as_local_variable_write_node()
-                            .expect("must be LocalVariableWriteNode");
-                        let var_name =
-                            String::from_utf8_lossy(write_node.name().as_slice()).to_string();
-                        let value_type = self.infer_node_type(
+                    Node::LocalVariableWriteNode { .. } => self
+                        .collect_class_body_local_variable_write(
                             class_name,
                             &node,
                             parse_result,
-                            &walk.class_body_scope,
-                        );
-                        let loc = offset_to_location(
-                            parse_result.source(),
-                            write_node.location().start_offset(),
-                        );
-                        if let Some((target, ty)) = self.resolve_alias_assignment_source(
-                            class_name,
-                            &write_node.value(),
-                            parse_result,
-                            &walk.class_body_scope,
-                        ) {
-                            walk.class_body_scope
-                                .set_alias_with_definition(&var_name, target, ty, loc);
-                        } else {
-                            walk.class_body_scope.set_with_definition(
-                                &var_name,
-                                value_type.clone(),
-                                loc,
-                            );
-                        }
-                        self.push_hover_snapshot(HoverSnapshot {
-                            start: write_node.location().start_offset(),
-                            end: write_node.location().start_offset()
-                                + write_node.name().as_slice().len(),
-                            name: var_name,
-                            target: HoverTarget::Value(value_type),
-                            class_context: class_name.to_string(),
-                            method_context: None,
-                            method_context_singleton_dispatch: None,
-                        });
-                        self.push_source_definition_snapshot(
-                            write_node.location().start_offset(),
-                            write_node.location().start_offset()
-                                + write_node.name().as_slice().len(),
-                            loc,
-                        );
-                    }
+                            &mut walk,
+                        ),
                     Node::IfNode { .. }
                     | Node::UnlessNode { .. }
                     | Node::BeginNode { .. }
@@ -1020,7 +616,7 @@ impl<'a> InferenceEngine<'a> {
                             &node,
                             parse_result,
                             comments,
-                            in_singleton_class,
+                            walk.in_singleton_class,
                             &walk.class_body_scope,
                         );
                     }
@@ -1050,7 +646,7 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 &statements,
                 parse_result,
-                in_singleton_class,
+                walk.in_singleton_class,
                 &[],
                 false,
             );
@@ -1058,18 +654,445 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    /// A call statement in a class body: DSL calls, visibility changes, mixins, and
-    /// metaprogramming that define methods.
-    #[allow(clippy::too_many_arguments)]
-    fn collect_class_body_call(
+    /// A method definition in a class body, with its pending signature and visibility.
+    fn collect_class_body_def(
         &mut self,
         class_name: &str,
         node: &Node<'_>,
         node_idx: usize,
         parse_result: &ParseResult<'_>,
         comments: &[RbsComment],
-        in_singleton_class: bool,
-        singleton_depth: u8,
+        walk: &mut ClassBodyWalk,
+    ) {
+        if walk.singleton_depth > 1 {
+            walk.pending_sigs.clear();
+            return;
+        }
+        let sigs = if walk.pending_sigs.is_empty() {
+            None
+        } else {
+            Some(std::mem::take(&mut walk.pending_sigs))
+        };
+        let def_node = node.as_def_node().expect("must be DefNode");
+        if def_node
+            .receiver()
+            .is_some_and(|receiver| receiver.as_local_variable_read_node().is_some())
+        {
+            self.register_local_singleton_method(
+                class_name,
+                &def_node,
+                parse_result,
+                &mut walk.class_body_scope,
+            );
+            walk.pending_sigs.clear();
+            return;
+        }
+        let (method_owner, cvar_owner) = self.const_receiver_method_owner(
+            class_name,
+            &def_node,
+            parse_result,
+            walk.in_singleton_class,
+        );
+        self.collect_method_def_with_singleton(
+            &method_owner,
+            node,
+            parse_result,
+            comments,
+            MethodCollectionOptions {
+                sig_sources: sigs,
+                annotation_anchor_offset: None,
+                force_singleton: walk.in_singleton_class || def_node.receiver().is_some(),
+                singleton_class_constants: walk.in_singleton_class,
+                cvar_owner,
+            },
+        );
+        self.collect_nested_method_defs(
+            class_name,
+            &def_node,
+            parse_result,
+            comments,
+            walk.in_singleton_class,
+        );
+        let method_name = String::from_utf8_lossy(def_node.name().as_slice()).to_string();
+        let mirror_as_module_function = !walk.in_singleton_class
+            && walk.module_function_mode
+            && self.current_scope_is_module(&method_owner);
+        if mirror_as_module_function {
+            self.mirror_instance_method_as_singleton(&method_owner, &method_name);
+        }
+        if !walk.in_singleton_class && def_node.receiver().is_none() {
+            self.record_source_predicate_effect(
+                &method_owner,
+                &def_node,
+                parse_result,
+                walk.in_conditional,
+            );
+        }
+        if !mirror_as_module_function
+            && def_node.receiver().is_none()
+            && let Some(visibility) = walk.current_visibility
+        {
+            self.registry.set_method_visibility(
+                &method_owner,
+                &method_name,
+                walk.in_singleton_class,
+                Some(visibility),
+            );
+        }
+        if !walk.in_singleton_class
+            && method_name == "initialize"
+            && self.is_active_model_serializers_model_class(class_name)
+        {
+            walk.deferred_active_model_initializers.push(node_idx);
+        }
+    }
+
+    /// A nested class in a class body.
+    fn collect_class_body_class(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let class_node = node.as_class_node().expect("must be ClassNode");
+        let full_name = self.resolve_nested_definition_name(
+            class_name,
+            &class_node.constant_path(),
+            parse_result,
+        );
+        self.record_definition(&full_name);
+        let nested_loc =
+            offset_to_location(parse_result.source(), class_node.location().start_offset());
+        self.record_source_class_definition(&full_name, nested_loc);
+        if let Some(ref fp) = self.file_path {
+            self.registry.set_file_path(&full_name, fp);
+        }
+        self.push_class_or_module_definition_hover(&class_node.constant_path(), &full_name);
+        if let Some(superclass) = class_node.superclass() {
+            if Self::is_struct_new_call(&superclass, parse_result) {
+                let call = superclass.as_call_node().expect("must be CallNode");
+                self.collect_struct_new_members(&full_name, &call, parse_result, comments, true);
+            } else if self.supports_data_define()
+                && Self::is_data_define_call(&superclass, parse_result)
+            {
+                let call = superclass.as_call_node().expect("must be CallNode");
+                self.collect_struct_new_members(&full_name, &call, parse_result, comments, false);
+            } else {
+                let superclass_name = self.resolve_constant_path(&superclass, parse_result);
+                if superclass_name != "Unknown" {
+                    let superclass_is_absolute = superclass_name.starts_with("::");
+                    let superclass_name = self
+                        .follow_namespace_alias(&superclass_name, class_name)
+                        .unwrap_or(superclass_name);
+                    self.set_source_superclass(
+                        &full_name,
+                        &superclass_name,
+                        superclass_is_absolute,
+                    );
+                    self.push_class_or_module_definition_hover(&superclass, &superclass_name);
+                } else {
+                    self.registry.mark_superclass_unknown(&full_name);
+                }
+            }
+        }
+        let inherits_active_job = self.register_rails_framework_methods(&full_name, nested_loc);
+        self.dsl_plugin_register_on_class(&full_name, nested_loc);
+        self.extract_sorbet_class_modifiers(&full_name, node, parse_result, comments);
+        self.extract_class_type_params(&full_name, node, parse_result, comments);
+        if let Some(body) = class_node.body() {
+            let enclosing = self.nesting_owner(class_name).to_string();
+            self.with_definition_nesting(&enclosing, &full_name, |engine| {
+                engine.with_cleared_cref(|engine| {
+                    engine.collect_class_body(&full_name, &body, parse_result, comments);
+                });
+            });
+        }
+        self.register_active_job_helpers(&full_name, nested_loc, inherits_active_job);
+    }
+
+    /// A nested module in a class body.
+    fn collect_class_body_module(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let module_node = node.as_module_node().expect("must be ModuleNode");
+        let full_name = self.resolve_nested_definition_name(
+            class_name,
+            &module_node.constant_path(),
+            parse_result,
+        );
+        self.record_definition(&full_name);
+        let nested_loc =
+            offset_to_location(parse_result.source(), module_node.location().start_offset());
+        self.record_source_class_definition(&full_name, nested_loc);
+        if let Some(ref fp) = self.file_path {
+            self.registry.set_file_path(&full_name, fp);
+        }
+        self.registry.set_is_module(&full_name, true);
+        self.push_class_or_module_definition_hover(&module_node.constant_path(), &full_name);
+        self.extract_sorbet_class_modifiers(&full_name, node, parse_result, comments);
+        self.extract_class_type_params(&full_name, node, parse_result, comments);
+        if let Some(body) = module_node.body() {
+            let enclosing = self.nesting_owner(class_name).to_string();
+            self.with_definition_nesting(&enclosing, &full_name, |engine| {
+                engine.with_cleared_cref(|engine| {
+                    engine.collect_class_body(&full_name, &body, parse_result, comments);
+                });
+            });
+        }
+    }
+
+    /// A `class << self` block in a class body.
+    fn collect_class_body_singleton_class(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let sc_node = node
+            .as_singleton_class_node()
+            .expect("must be SingletonClassNode");
+        self.extract_class_type_params(class_name, node, parse_result, comments);
+        let expr = sc_node.expression();
+        let owner = match expr {
+            Node::SelfNode { .. } => Some(class_name.to_string()),
+            Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
+                let raw = self.resolve_constant_path(&expr, parse_result);
+                match self.resolve_constant_type_in_scope(&raw, class_name) {
+                    Type::Singleton(owner) => Some(owner.to_string()),
+                    _ => {
+                        let owner = raw.trim_scope_prefix();
+                        self.ensure_class_available(owner);
+                        Self::is_real_class_data(&self.registry, owner).then(|| owner.to_string())
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner
+            && let Some(body) = sc_node.body()
+        {
+            let next_depth = walk.singleton_depth + 1;
+            self.collect_class_body_inner(
+                &owner,
+                &body,
+                parse_result,
+                comments,
+                ClassBodyCollectionOptions::new(true, Scope::default())
+                    .with_singleton_depth(next_depth),
+            );
+        }
+    }
+
+    /// An `alias` in a class body.
+    fn collect_class_body_alias_method(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let alias_node = node
+            .as_alias_method_node()
+            .expect("must be AliasMethodNode");
+        let new_name_node = alias_node.new_name();
+        let old_name_node = alias_node.old_name();
+        let new_name = Self::extract_alias_name(&new_name_node);
+        let old_name = Self::extract_alias_name(&old_name_node);
+        if let (Some(new), Some(old)) = (new_name, old_name) {
+            let loc =
+                offset_to_location(parse_result.source(), alias_node.location().start_offset());
+            self.collect_static_alias_definition(
+                class_name,
+                new,
+                old,
+                walk.in_singleton_class,
+                loc,
+            );
+        }
+    }
+
+    /// A constant assignment in a class body, including Struct and Data definitions.
+    fn collect_class_body_constant_write(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let write_node = node
+            .as_constant_write_node()
+            .expect("must be ConstantWriteNode");
+        let const_name = String::from_utf8_lossy(write_node.name().as_slice()).to_string();
+        let const_owner = self.nesting_owner(class_name).to_string();
+        let const_loc =
+            offset_to_location(parse_result.source(), write_node.location().start_offset());
+        self.push_source_definition_snapshot(
+            write_node.location().start_offset(),
+            write_node.location().start_offset() + write_node.name().as_slice().len(),
+            const_loc,
+        );
+
+        if self.collect_struct_class_constant(
+            class_name,
+            &const_name,
+            &write_node.value(),
+            const_loc,
+            parse_result,
+            comments,
+        ) {
+        } else if self.is_type_member_call(&write_node.value(), parse_result) {
+            self.registry
+                .add_class_type_param(class_name, const_name.clone());
+            let (modifiers, upper_bound) = Self::type_member_decl(&write_node.value());
+            if modifiers != rbs_sys::TypeParamModifiers::default() {
+                self.registry
+                    .set_class_type_param_modifiers(class_name, &const_name, modifiers);
+            }
+            if let Some(bound) = upper_bound {
+                self.registry
+                    .add_class_type_param_bound(class_name, &const_name, bound);
+            }
+            self.insert_class_body_constant(class_name, &const_name, Type::Untyped);
+        } else if self.collect_dynamic_namespace_constant(
+            &const_owner,
+            &const_name,
+            &write_node.value(),
+            parse_result,
+            comments,
+            walk.class_body_scope.clone(),
+        ) {
+        } else if let Some(alias_type) =
+            self.try_extract_type_alias(&write_node.value(), parse_result)
+        {
+            let const_owner = self.nesting_owner(class_name).to_string();
+            self.insert_class_body_constant(&const_owner, &const_name, alias_type);
+        } else {
+            let unresolved_before = self.unresolved_constant_reads;
+            let value_type = self.infer_node_type(
+                class_name,
+                &write_node.value(),
+                parse_result,
+                &walk.class_body_scope,
+            );
+            if !walk.in_singleton_class && self.nesting_owner(class_name) == class_name {
+                self.note_pending_constant_write(node, unresolved_before, &walk.class_body_scope);
+            }
+            let value_type = self.forward_namespace_alias_type(
+                &const_name,
+                &write_node.value(),
+                parse_result,
+                value_type,
+            );
+            if walk.in_singleton_class {
+                self.singleton_constants.insert(
+                    (class_name.to_string(), const_name.clone()),
+                    value_type.clone(),
+                );
+            } else {
+                let const_owner = self.nesting_owner(class_name).to_string();
+                self.insert_class_body_constant(&const_owner, &const_name, value_type.clone());
+                self.cache_constant_name_sequence(
+                    &const_owner,
+                    &const_name,
+                    &write_node.value(),
+                    parse_result,
+                );
+                let alias = self.constant_write_alias(
+                    class_name,
+                    &write_node.value(),
+                    &value_type,
+                    parse_result,
+                );
+                self.registry.set_constant_entry(
+                    &const_owner,
+                    &const_name,
+                    value_type.clone(),
+                    Some(const_loc),
+                    self.file_path.as_deref(),
+                    alias,
+                );
+            }
+            self.push_hover_snapshot(HoverSnapshot {
+                start: write_node.location().start_offset(),
+                end: write_node.location().start_offset() + write_node.name().as_slice().len(),
+                name: const_name,
+                target: HoverTarget::Value(value_type),
+                class_context: class_name.to_string(),
+                method_context: None,
+                method_context_singleton_dispatch: None,
+            });
+        }
+    }
+
+    /// A local variable assignment in a class body.
+    fn collect_class_body_local_variable_write(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        walk: &mut ClassBodyWalk,
+    ) {
+        walk.pending_sigs.clear();
+        let write_node = node
+            .as_local_variable_write_node()
+            .expect("must be LocalVariableWriteNode");
+        let var_name = String::from_utf8_lossy(write_node.name().as_slice()).to_string();
+        let value_type =
+            self.infer_node_type(class_name, node, parse_result, &walk.class_body_scope);
+        let loc = offset_to_location(parse_result.source(), write_node.location().start_offset());
+        if let Some((target, ty)) = self.resolve_alias_assignment_source(
+            class_name,
+            &write_node.value(),
+            parse_result,
+            &walk.class_body_scope,
+        ) {
+            walk.class_body_scope
+                .set_alias_with_definition(&var_name, target, ty, loc);
+        } else {
+            walk.class_body_scope
+                .set_with_definition(&var_name, value_type.clone(), loc);
+        }
+        self.push_hover_snapshot(HoverSnapshot {
+            start: write_node.location().start_offset(),
+            end: write_node.location().start_offset() + write_node.name().as_slice().len(),
+            name: var_name,
+            target: HoverTarget::Value(value_type),
+            class_context: class_name.to_string(),
+            method_context: None,
+            method_context_singleton_dispatch: None,
+        });
+        self.push_source_definition_snapshot(
+            write_node.location().start_offset(),
+            write_node.location().start_offset() + write_node.name().as_slice().len(),
+            loc,
+        );
+    }
+
+    /// A call statement in a class body: DSL calls, visibility changes, mixins, and
+    /// metaprogramming that define methods.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_class_body_call_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        node_idx: usize,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
         walk: &mut ClassBodyWalk,
     ) {
         let call_node = node.as_call_node().expect("must be CallNode");
@@ -1089,8 +1112,11 @@ impl<'a> InferenceEngine<'a> {
                 &body,
                 parse_result,
                 comments,
-                ClassBodyCollectionOptions::new(in_singleton_class, walk.class_body_scope.clone())
-                    .with_singleton_depth(singleton_depth),
+                ClassBodyCollectionOptions::new(
+                    walk.in_singleton_class,
+                    walk.class_body_scope.clone(),
+                )
+                .with_singleton_depth(walk.singleton_depth),
             );
             self.current_cref = prev_cref;
             return;
@@ -1110,15 +1136,15 @@ impl<'a> InferenceEngine<'a> {
                 MethodCollectionOptions {
                     sig_sources: sigs,
                     annotation_anchor_offset: Some(call_node.location().start_offset()),
-                    force_singleton: in_singleton_class,
-                    singleton_class_constants: in_singleton_class,
+                    force_singleton: walk.in_singleton_class,
+                    singleton_class_constants: walk.in_singleton_class,
                     cvar_owner: None,
                 },
             );
             let def_node = wrapped_def.as_def_node().expect("must be DefNode");
             let method_name = String::from_utf8_lossy(def_node.name().as_slice()).to_string();
             let module_function_wrapper = wrapper_method_name == "module_function";
-            let mirror_as_module_function = !in_singleton_class
+            let mirror_as_module_function = !walk.in_singleton_class
                 && (walk.module_function_mode || module_function_wrapper)
                 && self.current_scope_is_module(class_name);
             if mirror_as_module_function {
@@ -1132,7 +1158,7 @@ impl<'a> InferenceEngine<'a> {
                     _ => None,
                 };
                 if let Some(visibility) = wrapper_visibility {
-                    let is_singleton = in_singleton_class || def_node.receiver().is_some();
+                    let is_singleton = walk.in_singleton_class || def_node.receiver().is_some();
                     self.registry.set_method_visibility(
                         class_name,
                         &method_name,
@@ -1140,7 +1166,7 @@ impl<'a> InferenceEngine<'a> {
                         visibility,
                     );
                 } else if let Some(visibility) = walk.current_visibility {
-                    let is_singleton = in_singleton_class || def_node.receiver().is_some();
+                    let is_singleton = walk.in_singleton_class || def_node.receiver().is_some();
                     self.registry.set_method_visibility(
                         class_name,
                         &method_name,
@@ -1149,7 +1175,7 @@ impl<'a> InferenceEngine<'a> {
                     );
                 }
             }
-            if !in_singleton_class
+            if !walk.in_singleton_class
                 && method_name == "initialize"
                 && self.is_active_model_serializers_model_class(class_name)
             {
@@ -1164,7 +1190,7 @@ impl<'a> InferenceEngine<'a> {
             &call_node,
             parse_result,
             comments,
-            in_singleton_class,
+            walk.in_singleton_class,
         ) {
             walk.pending_sigs.clear();
             return;
@@ -1182,7 +1208,7 @@ impl<'a> InferenceEngine<'a> {
                         class_name,
                         &call_node,
                         parse_result,
-                        in_singleton_class,
+                        walk.in_singleton_class,
                     ) {
                         self.collect_alias_method_scoped(
                             &target.owner,
@@ -1201,7 +1227,7 @@ impl<'a> InferenceEngine<'a> {
                         class_name,
                         &call_node,
                         parse_result,
-                        in_singleton_class,
+                        walk.in_singleton_class,
                     ) {
                         self.collect_define_method_scoped(
                             &target.owner,
@@ -1221,7 +1247,7 @@ impl<'a> InferenceEngine<'a> {
                         .receiver()
                         .as_ref()
                         .is_none_or(|node| matches!(node, Node::SelfNode { .. }));
-                    if !(in_singleton_class && receiver_is_current_scope)
+                    if !(walk.in_singleton_class && receiver_is_current_scope)
                         && let Some(owner) = self.resolve_static_definition_receiver_owner(
                             class_name,
                             call_node.receiver().as_ref(),
@@ -1241,7 +1267,7 @@ impl<'a> InferenceEngine<'a> {
                     }
                 }
                 "module_function"
-                    if !in_singleton_class && self.current_scope_is_module(class_name) =>
+                    if !walk.in_singleton_class && self.current_scope_is_module(class_name) =>
                 {
                     walk.pending_sigs.clear();
                     let arg_count = call_node
@@ -1276,7 +1302,7 @@ impl<'a> InferenceEngine<'a> {
                     class_name,
                     &call_node,
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 ) {
                     self.collect_attr_methods(
                         &target.owner,
@@ -1313,7 +1339,7 @@ impl<'a> InferenceEngine<'a> {
                     class_name,
                     &call_node,
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 ) {
                     self.collect_attr_methods(
                         &target.owner,
@@ -1350,7 +1376,7 @@ impl<'a> InferenceEngine<'a> {
                     class_name,
                     &call_node,
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 ) {
                     let generate_writer = Self::attr_generates_writer(&call_node);
                     self.collect_attr_methods(
@@ -1382,10 +1408,10 @@ impl<'a> InferenceEngine<'a> {
                     );
                 }
             }
-            "include" if singleton_depth > 1 => walk.pending_sigs.clear(),
+            "include" if walk.singleton_depth > 1 => walk.pending_sigs.clear(),
             "include" => {
                 walk.pending_sigs.clear();
-                let kind = if in_singleton_class {
+                let kind = if walk.in_singleton_class {
                     MixinKind::Extend
                 } else {
                     MixinKind::Include
@@ -1407,10 +1433,10 @@ impl<'a> InferenceEngine<'a> {
                     );
                 }
             }
-            "prepend" if singleton_depth > 1 => walk.pending_sigs.clear(),
+            "prepend" if walk.singleton_depth > 1 => walk.pending_sigs.clear(),
             "prepend" => {
                 walk.pending_sigs.clear();
-                let kind = if in_singleton_class {
+                let kind = if walk.in_singleton_class {
                     MixinKind::Extend
                 } else {
                     MixinKind::Prepend
@@ -1557,7 +1583,7 @@ impl<'a> InferenceEngine<'a> {
                     parse_result,
                     comments,
                     StaticEvalCollectionOptions {
-                        in_singleton_class,
+                        in_singleton_class: walk.in_singleton_class,
                         class_body_scope: &walk.class_body_scope,
                         allow_implicit_receiver: true,
                     },
@@ -1587,7 +1613,7 @@ impl<'a> InferenceEngine<'a> {
                     class_name,
                     &call_node,
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 ) {
                     self.collect_alias_method_scoped(
                         &target.owner,
@@ -1613,7 +1639,7 @@ impl<'a> InferenceEngine<'a> {
                     class_name,
                     &call_node,
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 ) {
                     self.collect_define_method_scoped(
                         &target.owner,
@@ -1641,7 +1667,7 @@ impl<'a> InferenceEngine<'a> {
                     &call_node,
                     parse_result,
                     comments,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                     true,
                 ) {
                     self.register_local_singleton_iterator_override(
@@ -1669,7 +1695,7 @@ impl<'a> InferenceEngine<'a> {
                     &call_node,
                     method_name.as_ref(),
                     parse_result,
-                    in_singleton_class,
+                    walk.in_singleton_class,
                 );
             }
             "with_options" if call_node.block().is_some() => {
@@ -1686,7 +1712,7 @@ impl<'a> InferenceEngine<'a> {
                         parse_result,
                         comments,
                         ClassBodyCollectionOptions::new(
-                            in_singleton_class,
+                            walk.in_singleton_class,
                             walk.class_body_scope.clone(),
                         ),
                     );
@@ -1695,7 +1721,7 @@ impl<'a> InferenceEngine<'a> {
             }
             _ => {
                 walk.pending_sigs.clear();
-                if call_node.receiver().is_none() && !in_singleton_class {
+                if call_node.receiver().is_none() && !walk.in_singleton_class {
                     self.expand_define_method_macros(
                         class_name,
                         &call_node,
@@ -1716,7 +1742,7 @@ impl<'a> InferenceEngine<'a> {
                         parse_result,
                         comments,
                         &walk.class_body_scope,
-                        in_singleton_class,
+                        walk.in_singleton_class,
                         &mut walk.current_visibility,
                     );
                 if !static_mixin_collected && !iterator_collected {
@@ -1737,7 +1763,7 @@ impl<'a> InferenceEngine<'a> {
                             parse_result,
                             comments,
                             YieldedBlockDefinitionContext {
-                                in_singleton_class,
+                                in_singleton_class: walk.in_singleton_class,
                                 current_visibility: walk.current_visibility,
                                 module_function_mode: walk.module_function_mode,
                             },
@@ -1893,5 +1919,256 @@ impl<'a> InferenceEngine<'a> {
                 }
             }
         }
+    }
+
+    fn wrapped_method_def_argument<'b>(call_node: &ruby_prism::CallNode<'b>) -> Option<Node<'b>> {
+        let args = call_node.arguments()?;
+        let mut arguments = args.arguments().iter();
+        let wrapped = arguments.next()?;
+        if arguments.next().is_some() || !matches!(wrapped, Node::DefNode { .. }) {
+            return None;
+        }
+        Some(wrapped)
+    }
+
+    fn collect_wrapped_class_body_call(
+        &mut self,
+        class_name: &str,
+        wrapper_method_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        in_singleton_class: bool,
+    ) -> bool {
+        let Some(wrapped) = Self::wrapped_call_argument(call_node) else {
+            return false;
+        };
+        let wrapped_call = wrapped.as_call_node().expect("must be CallNode");
+        let wrapped_method_name = String::from_utf8_lossy(wrapped_call.name().as_slice());
+
+        if matches!(wrapper_method_name, "private" | "protected" | "public") {
+            let wrapper_visibility = match wrapper_method_name {
+                "private" => Some(Visibility::Private),
+                "protected" => Some(Visibility::Protected),
+                _ => None,
+            };
+            match wrapped_method_name.as_ref() {
+                "attr_reader" | "attr_accessor" => {
+                    self.collect_attr_methods(
+                        class_name,
+                        &wrapped_call,
+                        true,
+                        wrapped_method_name == "attr_accessor",
+                        parse_result,
+                        comments,
+                        in_singleton_class,
+                    );
+                    self.apply_attr_visibility(
+                        class_name,
+                        &wrapped_call,
+                        true,
+                        wrapped_method_name == "attr_accessor",
+                        in_singleton_class,
+                        wrapper_visibility,
+                    );
+                    true
+                }
+                "attr_writer" => {
+                    self.collect_attr_methods(
+                        class_name,
+                        &wrapped_call,
+                        false,
+                        true,
+                        parse_result,
+                        comments,
+                        in_singleton_class,
+                    );
+                    self.apply_attr_visibility(
+                        class_name,
+                        &wrapped_call,
+                        false,
+                        true,
+                        in_singleton_class,
+                        wrapper_visibility,
+                    );
+                    true
+                }
+                "attr" => {
+                    let generate_writer = Self::attr_generates_writer(&wrapped_call);
+                    self.collect_attr_methods(
+                        class_name,
+                        &wrapped_call,
+                        true,
+                        generate_writer,
+                        parse_result,
+                        comments,
+                        in_singleton_class,
+                    );
+                    self.apply_attr_visibility(
+                        class_name,
+                        &wrapped_call,
+                        true,
+                        generate_writer,
+                        in_singleton_class,
+                        wrapper_visibility,
+                    );
+                    true
+                }
+                "define_method" => {
+                    self.collect_define_method(
+                        class_name,
+                        &wrapped_call,
+                        parse_result,
+                        comments,
+                        in_singleton_class,
+                    );
+                    true
+                }
+                "alias_method" => {
+                    self.collect_alias_method(
+                        class_name,
+                        &wrapped_call,
+                        parse_result,
+                        in_singleton_class,
+                    );
+                    true
+                }
+                _ => false,
+            }
+        } else if wrapper_method_name == "module_function"
+            && !in_singleton_class
+            && self.current_scope_is_module(class_name)
+        {
+            match wrapped_method_name.as_ref() {
+                "define_method" => {
+                    let Some(defined_names) = self.define_method_static_names(
+                        class_name,
+                        &wrapped_call,
+                        parse_result,
+                        &Scope::default(),
+                    ) else {
+                        return false;
+                    };
+                    self.collect_define_method(
+                        class_name,
+                        &wrapped_call,
+                        parse_result,
+                        comments,
+                        false,
+                    );
+                    for defined_name in defined_names {
+                        self.mirror_instance_method_as_singleton(class_name, &defined_name);
+                    }
+                    true
+                }
+                "alias_method" => {
+                    let method_names = Self::extract_symbol_args(&wrapped_call);
+                    let Some(new_name) = method_names.first() else {
+                        return false;
+                    };
+                    self.collect_alias_method(class_name, &wrapped_call, parse_result, false);
+                    self.mirror_instance_method_as_singleton(class_name, new_name);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    fn refine_active_model_initializer_attributes(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+    ) {
+        let def_node = node.as_def_node().expect("must be DefNode");
+        let Some(body) = def_node.body() else {
+            return;
+        };
+
+        let mut scope = Scope {
+            method_name: Some("initialize".to_string()),
+            singleton_dispatch: false,
+            method_context_singleton_dispatch: Some(false),
+            ..Default::default()
+        };
+        scope.active_refinements =
+            self.active_refinement_set_at(def_node.location().start_offset());
+        let (_, param_infos) = self.collect_param_info(&def_node, class_name, parse_result);
+        let method_loc =
+            offset_to_location(parse_result.source(), def_node.location().start_offset());
+        let param_definition_locations =
+            Self::method_param_definition_locations(&def_node, parse_result.source(), method_loc);
+        let mut pos_idx = 0;
+        for pi in &param_infos {
+            match pi.kind {
+                ParamKind::Required | ParamKind::Optional => {
+                    if !pi.name.is_empty() {
+                        scope.set(&pi.name, Type::ParamRef(pos_idx));
+                    }
+                    pos_idx += 1;
+                }
+                ParamKind::Rest => {
+                    if !pi.name.is_empty() {
+                        scope.set(
+                            &pi.name,
+                            Type::Array(Some(Box::new(Type::ParamRef(pos_idx)))),
+                        );
+                    }
+                    pos_idx += 1;
+                }
+                ParamKind::KeywordRequired | ParamKind::KeywordOptional => {
+                    if !pi.name.is_empty() {
+                        scope.set(&pi.name, Type::KeywordParamRef(Sym::new(&pi.name)));
+                    }
+                }
+                ParamKind::DoubleRest if !pi.name.is_empty() => {
+                    scope.set(
+                        &pi.name,
+                        Type::Hash(Some(Box::new(Type::Symbol)), Some(Box::new(Type::Untyped))),
+                    );
+                }
+                _ => {}
+            }
+        }
+        for (name, loc) in param_definition_locations {
+            if scope.get(&name).is_some() {
+                scope.set_definition(&name, loc);
+            }
+        }
+
+        self.infer_body_return_type(class_name, &body, parse_result, &mut scope);
+        let method_loc =
+            offset_to_location(parse_result.source(), def_node.location().start_offset());
+        self.refine_active_model_attributes_from_initialize(
+            class_name,
+            &body,
+            parse_result,
+            &scope,
+            method_loc,
+        );
+    }
+
+    fn collect_class_body_singleton_ivar_write(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        class_body_scope: &Scope,
+    ) -> bool {
+        let Some(ivar_name) = Self::instance_variable_write_name(node) else {
+            return false;
+        };
+        let mut singleton_scope = class_body_scope.clone();
+        singleton_scope.singleton_dispatch = true;
+        self.process_statement(class_name, node, parse_result, &mut singleton_scope);
+        if let Some(ty) = self.current_ivar_type(class_name, &singleton_scope, &ivar_name)
+            && !matches!(ty, Type::IvarRef(_))
+        {
+            self.record_class_body_singleton_ivar(class_name, &ivar_name, ty);
+        }
+        true
     }
 }
