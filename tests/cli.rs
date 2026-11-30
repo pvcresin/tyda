@@ -1107,6 +1107,197 @@ Sub.new.build("r")
 }
 
 #[test]
+fn coverage_types_a_call_on_a_class_the_statement_loads() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("task.rb"),
+        "class Task\n  def initialize(name)\n    @name = name\n  end\n\n  def name\n    @name.to_s\n  end\nend\n",
+    )
+    .expect("failed to write task");
+    fs::write(
+        dir.path().join("file_task.rb"),
+        "require_relative \"task\"\nclass FileTask < Task\nend\n",
+    )
+    .expect("failed to write file_task");
+    fs::write(
+        dir.path().join("creation_task.rb"),
+        "require_relative \"file_task\"\nclass CreationTask < FileTask\n  def needed?\n    !File.exist?(name)\n  end\nend\n",
+    )
+    .expect("failed to write creation_task");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // Walking `!File.exist?(name)` loads `Task` from the other file only after `name` was
+    // inferred, so the value pass must see the loaded class: `name`, `exist?` and `!` are typed,
+    // `@name.to_s` is not.
+    assert_eq!(report["by_kind"]["method_call"]["typed"], 3, "{report}");
+    assert_eq!(report["by_kind"]["method_call"]["total"], 4, "{report}");
+}
+
+#[test]
+fn coverage_types_a_collection_the_last_block_statement_widens() {
+    let by_kind = coverage_by_kind(concat!(
+        "class Release\n",
+        "  def ids(commits)\n",
+        "    pr_ids = Set.new\n",
+        "    commits.each_slice(15).with_index do |batch, index|\n",
+        "      result = `gh #{batch.join(\",\")}`.strip\n",
+        "      unless result.empty?\n",
+        "        result.split(\"\\n\").each do |pr_number|\n",
+        "          pr_id = pr_number.to_i\n",
+        "          next if index == 0\n",
+        "          pr_ids.add(pr_id)\n",
+        "        end\n",
+        "      end\n",
+        "    end\n",
+        "    pr_ids.to_a\n",
+        "  end\n",
+        "end\n",
+    ));
+    // Walking `pr_ids.add(pr_id)` widens `pr_ids` to `Set[Integer]`, which the value pass of the
+    // same statement reads: `pr_ids` and `add` there are typed.
+    assert_eq!(by_kind["value"]["typed"], 9, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["typed"], 8, "{by_kind}");
+}
+
+#[test]
+fn push_after_a_block_keeps_the_elements_the_block_appended() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("app.rb"),
+        concat!(
+            "class App\n",
+            "  def default_task_name = \"default\"\n",
+            "\n",
+            "  def collect(args)\n",
+            "    @tasks = []\n",
+            "    args.each do |arg|\n",
+            "      @tasks << arg unless arg.start_with?(\"-\")\n",
+            "    end\n",
+            "    @tasks.push(default_task_name) if @tasks.empty?\n",
+            "  end\n",
+            "\n",
+            "  def prepend_local(args)\n",
+            "    names = []\n",
+            "    args.each { |arg| names << arg }\n",
+            "    names.unshift(\"first\")\n",
+            "  end\n",
+            "\n",
+            "  def concat_local(args)\n",
+            "    names = []\n",
+            "    args.each { |arg| names << arg }\n",
+            "    names.concat([\"last\"])\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "App.new.collect([\"a\"])\n",
+            "App.new.prepend_local([\"a\"])\n",
+            "App.new.concat_local([\"a\"])\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The block appends elements typed only by the callers, so the array stays unsettled until
+    // they are known: the push after the block must not settle it as holding only its own value.
+    for line in [
+        "  def collect: (Array[String] args) -> Array[String]?\n",
+        "  def prepend_local: (Array[String] args) -> Array[String]\n",
+        "  def concat_local: (Array[String] args) -> Array[String]\n",
+    ] {
+        assert!(stdout.contains(line), "{stdout}");
+    }
+}
+
+#[test]
+fn concat_of_another_methods_return_keeps_its_elements() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("claims.rb"),
+        concat!(
+            "class Claims\n",
+            "  def compute(records)\n",
+            "    destroys = []\n",
+            "    _creates, removed = diff(records)\n",
+            "    destroys.concat(removed)\n",
+            "    destroys << :extra\n",
+            "  end\n",
+            "\n",
+            "  def diff(records) = [[records], [:stale]]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `diff` is not typed yet when `compute` is walked, so `removed` is a part of its return
+    // and its elements join `destroys` once the returns are known.
+    assert!(
+        stdout.contains("  def compute: (untyped records) -> Array[:extra | :stale]\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn known_issue_array_a_block_filled_drops_elements_typed_by_callers() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("names.rb"),
+        concat!(
+            "class Names\n",
+            "  def seeded(args)\n",
+            "    names = [3]\n",
+            "    args.each { |arg| names << arg }\n",
+            "    names.push(1)\n",
+            "  end\n",
+            "\n",
+            "  def first_name(args)\n",
+            "    names = []\n",
+            "    args.each { |arg| names << arg }\n",
+            "    names.first\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "Names.new.seeded([\"a\"])\n",
+            "Names.new.first_name([\"a\"])\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the first pass types `arg` as `untyped`, and joining `[3]` with `[3, untyped]`
+    // after the block, or `first` on `Array[untyped]`, drops it, so the return looks settled and
+    // is not typed again with the callers' `Array[String]`. The scenario path gives
+    // `Array[String | 1 | 3]` and `String?`.
+    assert!(
+        stdout.contains("  def seeded: (Array[String] args) -> Array[1 | 3]\n"),
+        "known issue fixed; drop this check and assert `-> Array[String | 1 | 3]`: {stdout}"
+    );
+    assert!(
+        stdout.contains("  def first_name: (Array[String] args) -> nil\n"),
+        "known issue fixed; drop this check and assert `-> String?`: {stdout}"
+    );
+}
+
+#[test]
 fn coverage_flag_rejects_display_and_diagnostic_modes() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("coverage.rb");
