@@ -1136,6 +1136,41 @@ class Role < ApplicationRecord
 end
 ```
 
+## A serialized attribute without a type does not read as the raw schema column
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "imports", force: :cascade do |t|
+    t.text "settings"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Import < ApplicationRecord
+  serialize :settings
+
+  def a = settings
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Import < ApplicationRecord
+  def a: -> untyped
+end
+```
+
 ## Preserve explicit methods for serialized attributes
 
 ### update

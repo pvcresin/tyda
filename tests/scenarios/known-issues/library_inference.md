@@ -192,3 +192,23 @@ class Validator
   def self.validate!: (untyped key) -> Array[Rule]
 end
 ```
+
+## Arithmetic on a Float or Integer receiver does not pick the Complex overload
+
+### update
+
+```ruby
+class A
+  def hours = rand > 0.5 ? 1.5 : nil
+  def a = (hours || 0) * 3 / 100
+end
+```
+
+### result
+
+```rbs
+class A
+  def hours: -> Float?
+  def a: -> (Float | Integer)
+end
+```

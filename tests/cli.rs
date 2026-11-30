@@ -1084,6 +1084,54 @@ fn known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar() {
 }
 
 #[test]
+fn known_issue_untyped_serialize_reads_the_schema_column_type() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::create_dir_all(dir.path().join("config")).expect("failed to create config");
+    fs::create_dir_all(dir.path().join("db")).expect("failed to create db");
+    fs::create_dir_all(dir.path().join("app/models")).expect("failed to create app/models");
+    fs::write(
+        dir.path().join("config/application.rb"),
+        "module Dummy; class Application; end; end\n",
+    )
+    .expect("failed to write application.rb");
+    fs::write(
+        dir.path().join("db/schema.rb"),
+        concat!(
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+            "  create_table \"imports\", force: :cascade do |t|\n",
+            "    t.text \"settings\"\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write schema.rb");
+    fs::write(
+        dir.path().join("app/models/import.rb"),
+        concat!(
+            "class ApplicationRecord < ActiveRecord::Base; end\n",
+            "class Import < ApplicationRecord\n",
+            "  serialize :settings\n",
+            "  def a = settings\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().join("app").to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `serialize` without a type decodes to a value Tyda cannot see, so the
+    // reader is `untyped` (the scenario path gets this right). The CLI keeps the text
+    // column type.
+    assert!(
+        stdout.contains("  def a: -> String?\n"),
+        "known issue fixed; drop this check and assert `def a: -> untyped`: {stdout}"
+    );
+}
+
+#[test]
 fn known_issue_constant_declared_in_project_rbs_is_rendered_again() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::create_dir_all(dir.path().join("sig")).expect("failed to create sig");
