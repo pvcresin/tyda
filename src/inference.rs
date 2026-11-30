@@ -13981,6 +13981,14 @@ impl<'a> InferenceEngine<'a> {
         if scope.singleton_dispatch && method_name == "new" {
             return Some(Type::Class(Sym::new(class_name)));
         }
+        // A DSL that retypes a column (`serialize`) is recorded here and comes before the column.
+        if let Some(generated) = self.registry.generated_module_method_return(
+            class_name,
+            &method_name,
+            scope.singleton_dispatch,
+        ) {
+            return Some(generated);
+        }
         if !scope.singleton_dispatch
             && self.rails_feature_enabled()
             && let Some(column_type) = self
@@ -13988,13 +13996,6 @@ impl<'a> InferenceEngine<'a> {
                 .generated_column_method_type(class_name, &method_name)
         {
             return Some(column_type);
-        }
-        if let Some(generated) = self.registry.generated_module_method_return(
-            class_name,
-            &method_name,
-            scope.singleton_dispatch,
-        ) {
-            return Some(generated);
         }
         let targets =
             self.super_call_targets(class_name, &method_name, scope.singleton_dispatch)?;

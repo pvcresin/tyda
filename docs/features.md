@@ -203,7 +203,7 @@ routes、schema と、主要な gem plugin を扱う。対応 gem の正本は `
 - `I18n.t` / `I18n.translate` は `String` を返す。ただし Active Support 同梱の `en.yml` で配列か部分木になる literal key（`date.abbr_day_names` は `Array[String]`、`date.formats` は `Hash[Symbol, untyped]`）はその型を返す
 - Rails version は `Gemfile.lock` の `specs:` 直下の spec 行（`rails`、なければ `railties` / `activerecord`）から読む
 - Concern、association（`belongs_to` / `has_one` の optional attribute hash を取る `build_*` / `create_*` / `create_*!` を含む。Rails と同じく model が include する生成 module に定義するので、model の `def` が上書きし、その `super` は生成した reader を呼ぶ）、scope、enum（plural map method、文字列キーを返すreader、静的に読めるHash/Array/`HashWithIndifferentAccess.new`定数mappingを含む）、delegate などの静的な DSL を展開する。`alias_attribute` は reader / writer / predicate を追加する。`structure.sql` の外部キー先は明示的な `self.table_name` も参照する
-- `serialize` は `type:` がある場合だけその型を使い、型指定のないserialized attributeは `untyped` として扱う。明示されたsource/RBS methodの型は保持する
+- `serialize` は `type:` がある場合だけその型を使い、型指定のないserialized attributeは `untyped` として扱う。schema の列に重ねた場合も、列の型ではなくこの型で reader / writer を置き換える（class macro が列の accessor を置き換える場合も同じ）。明示されたsource/RBS methodは書かれた順に関係なく優先し、`serialize` の後に書いた `def` の `super` は `serialize` の型に届く
 - ActionController の条件（`only:` / `if:` など）なしの `before_action` が、引数なしの self メソッドが falsy のとき `head` / `render` / `redirect_to` / `raise` で止める（`head :not_found unless entry`）場合、public な action の中ではそのメソッドを truthy として扱う
 - ActionController の `tag` helper は、引数なしでは `TagBuilder`、生成したタグ名の呼び出しでは `String` として推論する
 - ActiveRecord の `find` は単一 ID、ID 配列、複数 ID の overload とモデル／配列の戻り値を出力する

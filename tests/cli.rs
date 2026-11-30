@@ -1083,8 +1083,9 @@ fn known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar() {
     );
 }
 
-#[test]
-fn known_issue_untyped_serialize_reads_the_schema_column_type() {
+/// Writes a Rails project whose `imports` table has four text columns, and returns the
+/// rendered RBS for `app/` with the generated accessors included.
+fn render_import_model(model_body: &str) -> String {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::create_dir_all(dir.path().join("config")).expect("failed to create config");
     fs::create_dir_all(dir.path().join("db")).expect("failed to create db");
@@ -1100,6 +1101,9 @@ fn known_issue_untyped_serialize_reads_the_schema_column_type() {
             "ActiveRecord::Schema[7.1].define(version: 1) do\n",
             "  create_table \"imports\", force: :cascade do |t|\n",
             "    t.text \"settings\"\n",
+            "    t.text \"options\"\n",
+            "    t.text \"avatar\"\n",
+            "    t.text \"note\"\n",
             "  end\n",
             "end\n",
         ),
@@ -1107,28 +1111,71 @@ fn known_issue_untyped_serialize_reads_the_schema_column_type() {
     .expect("failed to write schema.rb");
     fs::write(
         dir.path().join("app/models/import.rb"),
-        concat!(
-            "class ApplicationRecord < ActiveRecord::Base; end\n",
-            "class Import < ApplicationRecord\n",
-            "  serialize :settings\n",
-            "  def a = settings\n",
-            "end\n",
+        format!(
+            "class ApplicationRecord < ActiveRecord::Base; end\nclass Import < ApplicationRecord\n{model_body}end\n"
         ),
     )
     .expect("failed to write source");
     let output = tyda_bin()
         .arg(dir.path().join("app").to_str().unwrap())
+        .arg("--include-synthetic-dsl-methods")
         .output()
         .expect("failed to run");
     assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Known issue: `serialize` without a type decodes to a value Tyda cannot see, so the
-    // reader is `untyped` (the scenario path gets this right). The CLI keeps the text
-    // column type.
-    assert!(
-        stdout.contains("  def a: -> String?\n"),
-        "known issue fixed; drop this check and assert `def a: -> untyped`: {stdout}"
-    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn replaced_column_accessors_do_not_read_the_schema_column_type() {
+    let stdout = render_import_model(concat!(
+        "  serialize :settings\n",
+        "  mount_uploader :avatar, AvatarUploader\n",
+        "  def a = settings\n",
+        "  def b = avatar\n",
+        "  def c = note\n",
+    ));
+    for line in [
+        "  def settings: -> untyped\n",
+        "  def settings=: (untyped settings) -> untyped\n",
+        "  def avatar: -> untyped\n",
+        "  def a: -> untyped\n",
+        "  def b: -> untyped\n",
+        "  def c: -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn typed_serialize_keeps_its_type_after_the_model_was_looked_up() {
+    // The call on a constant loads the model, schema accessors included, before `serialize`.
+    let stdout = render_import_model(concat!(
+        "  def lookup = Import.first\n",
+        "  serialize :options, type: Hash\n",
+        "  def a = options\n",
+    ));
+    for line in [
+        "  def options: -> Hash[untyped, untyped]\n",
+        "  def options=: (Hash[untyped, untyped] options) -> Hash[untyped, untyped]\n",
+        "  def a: -> Hash[untyped, untyped]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn a_def_replaces_typed_serialize_accessors_wherever_it_is_written() {
+    for body in [
+        "  serialize :options, type: Hash\n  def options = 1\n",
+        "  def options = 1\n  serialize :options, type: Hash\n",
+        "  def lookup = Import.first\n  serialize :options, type: Hash\n  def options = 1\n",
+    ] {
+        let stdout = render_import_model(body);
+        assert!(
+            stdout.contains("  def options: -> 1\n"),
+            "`def options` lost to `serialize` in:\n{body}\n{stdout}"
+        );
+    }
 }
 
 #[test]

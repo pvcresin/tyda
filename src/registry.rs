@@ -2210,6 +2210,9 @@ pub struct ClassDataCold {
     /// Attribute names whose methods are generated at runtime by macros Tyda does not model
     /// (`attr_encrypted :token` -> `token`, `token=`, `token_changed?`) or by `select` aliases.
     pub runtime_attributes: Vec<Sym>,
+    /// Columns whose accessors a DSL replaced (`serialize :settings`). The schema can live in
+    /// another registry, so a merge replays the replacement on the generated accessors there.
+    pub replaced_column_accessors: Vec<Sym>,
     /// Class-body calls (macro name, literal symbol arguments) whose definition was not loaded
     /// yet; resolved against source-defined class methods once the ancestors are known.
     pub pending_class_macros: Vec<(Sym, Vec<Sym>)>,
@@ -2328,6 +2331,32 @@ struct ClassDerived {
 }
 
 impl ClassData {
+    /// Makes the generated reader and writer of a replaced column untyped. Accessors written
+    /// in source keep their own types.
+    pub(crate) fn replace_generated_column_accessor(&mut self, column: &str) {
+        let writer = format!("{column}=");
+        for (name, is_reader) in [(column, true), (writer.as_str(), false)] {
+            let Some(method) = self
+                .method_index
+                .get(name)
+                .and_then(|slots| slots.get(false))
+                .and_then(|idx| self.methods.get_mut(idx))
+                .filter(|method| method.origin.is_synthetic_dsl())
+            else {
+                continue;
+            };
+            let method = Arc::make_mut(method);
+            method.raw_return_type = Type::Untyped;
+            if is_reader {
+                method.attr_ivar = Some(format!("@{column}"));
+            } else {
+                for param in &mut method.param_infos {
+                    param.default_type = Some(Type::Untyped);
+                }
+            }
+        }
+    }
+
     fn derived(&self) -> &ClassDerived {
         self.derived.get_or_init(Default::default)
     }
@@ -4407,24 +4436,39 @@ impl TypeRegistry {
 
     /// A DSL replaced this column's accessor, so the schema type no longer describes its value.
     pub(crate) fn mark_column_accessor_replaced(&mut self, class_name: &str, column: &str) {
-        let ivar = format!("@{column}");
-        if self.has_method_variant(class_name, column, false) {
-            if let Some(data) = self.class_data.get_mut(class_name)
-                && let Some(method) = data
-                    .methods
-                    .iter_mut()
-                    .find(|method| method.name.as_str() == column && !method.is_singleton)
-                && method.origin.is_synthetic_dsl()
-            {
-                let method = Arc::make_mut(method);
-                method.raw_return_type = Type::Untyped;
-                method.attr_ivar = Some(ivar);
-            }
+        let name = Sym::new(column);
+        let data = self.class_data_mut(class_name);
+        let cold = data.cold_mut();
+        if !cold.replaced_column_accessors.contains(&name) {
+            cold.replaced_column_accessors.push(name);
+        }
+        if data
+            .method_index
+            .get(column)
+            .is_some_and(|slots| slots.has(false))
+        {
+            data.replace_generated_column_accessor(column);
             return;
         }
         let mut method = DirtyPattern::build_method_def(column, Type::Untyped);
-        method.attr_ivar = Some(ivar);
+        method.attr_ivar = Some(format!("@{column}"));
         self.add_method_def(class_name, method);
+    }
+
+    /// Removes the reader and writer a schema column generated, for a DSL that defines its own.
+    pub(crate) fn remove_generated_accessors(&mut self, class_name: &str, attr_name: &str) {
+        for name in [attr_name.to_string(), format!("{attr_name}=")] {
+            let is_generated = self.class_data.get(class_name).is_some_and(|data| {
+                data.method_index
+                    .get(name.as_str())
+                    .and_then(|slots| slots.get(false))
+                    .and_then(|idx| data.methods.get(idx))
+                    .is_some_and(|method| method.origin == MethodOrigin::SyntheticDsl)
+            });
+            if is_generated {
+                self.remove_method_variant(class_name, &name, false);
+            }
+        }
     }
 
     pub(crate) fn mark_dynamic_method_surface(&mut self, class_name: &str) {

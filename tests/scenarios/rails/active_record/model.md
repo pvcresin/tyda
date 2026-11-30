@@ -1130,7 +1130,7 @@ end
 
 class Role < ApplicationRecord
   def perms: -> untyped
-  def perms=: ([ ] perms) -> untyped
+  def perms=: (untyped perms) -> untyped
   def reset: -> [ ]
   def has?: (untyped perm) -> untyped
 end
@@ -1168,6 +1168,87 @@ end
 
 class Import < ApplicationRecord
   def a: -> untyped
+end
+```
+
+## A typed serialized attribute replaces the schema column accessors
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "webhooks", force: :cascade do |t|
+    t.string "url", null: false
+    t.text "events"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Webhook < ApplicationRecord
+  serialize :events, coder: YAML, type: Array
+
+  def a = events
+  def b = url
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Webhook < ApplicationRecord
+  def events: -> Array[untyped]
+  def events=: (Array[untyped] events) -> Array[untyped]
+  def a: -> Array[untyped]
+  def b: -> String
+end
+```
+
+## A def after serialize replaces the accessor and reaches its type with super
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "hook_logs", force: :cascade do |t|
+    t.text "request_headers"
+    t.text "response_headers"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class HookLog < ApplicationRecord
+  serialize :request_headers, type: Hash
+  serialize :response_headers, type: Hash
+
+  def request_headers = super.merge("X-Token" => "[REDACTED]")
+  def response_headers = 1
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class HookLog < ApplicationRecord
+  def request_headers: -> Hash[untyped, untyped]
+  def request_headers=: (Hash[untyped, untyped] request_headers) -> Hash[untyped, untyped]
+  def response_headers: -> 1
+  def response_headers=: (Hash[untyped, untyped] response_headers) -> Hash[untyped, untyped]
 end
 ```
 
@@ -1225,8 +1306,8 @@ class RbsSerializedAttributeRecord < ApplicationRecord
 end
 
 class SourceSerializedAttribute < ApplicationRecord
-  def payload=: (Array[untyped] payload) -> Array[untyped]
   def payload: -> :source_payload
+  def payload=: (Array[untyped] payload) -> Array[untyped]
 end
 ```
 

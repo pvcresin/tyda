@@ -783,6 +783,12 @@ impl TypeRegistry {
             data.method_file_paths
                 .insert_if_absent(method_key, file_path);
         }
+        for column in &rbs_data.cold().replaced_column_accessors {
+            if !data.cold().replaced_column_accessors.contains(column) {
+                data.cold_mut().replaced_column_accessors.push(*column);
+            }
+            data.replace_generated_column_accessor(column.as_str());
+        }
         // merge visibility overrides with AddIfAbsent too (never overwrite existing entries).
         for (key, visibility) in &rbs_data.cold().method_visibility {
             data.cold_mut()
