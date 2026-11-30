@@ -1,21 +1,32 @@
 name: Auto merge
 
 on:
+  # Dependabot adds its label right after it opens a PR, so label events would
+  # only start a second run that cancels the first one.
   pull_request_target:
-    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+    types: [opened, reopened, synchronize, ready_for_review]
+  # GitHub auto-merge only acts on events. A PR whose last required check
+  # finished while main was moving can stay green but unmerged, so retry it.
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: write
   pull-requests: write
 
 concurrency:
-  group: auto-merge-${{ github.event.pull_request.number }}
+  group: auto-merge-${{ github.event.pull_request.number || 'retry' }}
   cancel-in-progress: true
 
 jobs:
   enable:
     name: enable auto merge
     if: >-
+      github.event_name == 'pull_request_target' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.user.login == 'dependabot[bot]'
@@ -27,13 +38,38 @@ jobs:
         with:
           github-token: ${{ github.token }}
 
-      - name: Skip Major dependency update
-        if: steps.metadata.outputs.update-type == 'version-update:semver-major'
-        run: echo "Major dependency updates are not auto-merged."
+      # pull_request_target checks out the trusted base branch, not the PR.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check update policy
+        id: policy
+        env:
+          UPDATED_DEPENDENCIES: ${{ steps.metadata.outputs.updated-dependencies-json }}
+        run: bash scripts/ci/dependabot-auto-merge-policy.sh
 
       - name: Enable auto merge
-        if: steps.metadata.outputs.update-type != 'version-update:semver-major'
+        if: steps.policy.outputs.auto_merge == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: gh pr merge "$PR_URL" --auto --squash
+
+  retry:
+    name: merge ready updates
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Merge Dependabot PRs whose required checks passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash scripts/ci/merge-ready-dependabot-prs.sh
