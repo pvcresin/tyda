@@ -10718,6 +10718,13 @@ impl<'a> InferenceEngine<'a> {
     fn merge_branch_types(left: Type, right: Type) -> Type {
         match (left, right) {
             (Type::Tuple(left), Type::Tuple(right)) => Self::merge_tuple_types(left, right),
+            // An array with no elements on both sides still has none, not unknown ones.
+            (Type::Array(None), Type::Array(None)) => Type::Array(None),
+            (Type::Tuple(elems), Type::Array(None)) | (Type::Array(None), Type::Tuple(elems))
+                if elems.is_empty() =>
+            {
+                Type::Array(None)
+            }
             (Type::Array(left), Type::Array(right)) => {
                 let merged = Type::from_type_vec(
                     [left.map(|t| *t), right.map(|t| *t)]
