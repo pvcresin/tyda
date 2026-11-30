@@ -154,7 +154,11 @@ impl TypeRegistry {
             };
             // Decide from the class as it is, so a class shared with a declaration is not copied
             // only to be dropped.
+            let has_deferred_mixins = data
+                .cold_opt()
+                .is_some_and(|cold| !cold.deferred_constant_mixins.is_empty());
             let kept = class_is_file_local
+                || has_deferred_mixins
                 || data
                     .constants
                     .values()
@@ -202,6 +206,7 @@ impl TypeRegistry {
             }
 
             class_is_file_local
+                || has_deferred_mixins
                 || !data.constants.is_empty()
                 || !data.cold().class_variables.is_empty()
                 || !data.methods.is_empty()
@@ -243,7 +248,13 @@ impl TypeRegistry {
             if Self::is_stdlib_root_class(name) {
                 let contributed =
                     |method: &Arc<MethodDef>| contributed_methods.contains(&method.name);
-                if data.constants.is_empty() && !data.methods.iter().any(contributed) {
+                let has_deferred_mixins = data
+                    .cold_opt()
+                    .is_some_and(|cold| !cold.deferred_constant_mixins.is_empty());
+                if data.constants.is_empty()
+                    && !data.methods.iter().any(contributed)
+                    && !has_deferred_mixins
+                {
                     removed_facts |= !data.methods.is_empty();
                     return false;
                 }
@@ -252,7 +263,9 @@ impl TypeRegistry {
                 data.methods.retain(contributed);
                 Self::rebuild_method_index(data);
                 removed_facts |= data.methods.len() != before;
-                return !data.methods.is_empty() || !data.constants.is_empty();
+                return !data.methods.is_empty()
+                    || !data.constants.is_empty()
+                    || has_deferred_mixins;
             }
             true
         });

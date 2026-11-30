@@ -2642,15 +2642,6 @@ impl<'a> InferenceEngine<'a> {
         ArgCompat::No
     }
 
-    fn is_active_record_relation_base(name: &str) -> bool {
-        matches!(
-            name,
-            "ActiveRecord::Relation"
-                | "ActiveRecord::AssociationRelation"
-                | "ActiveRecord::Associations::CollectionProxy"
-        )
-    }
-
     fn tapioca_relation_owner(name: &str) -> Option<&str> {
         let (owner, last) = name.rsplit_once("::")?;
         let is_alias = matches!(
@@ -2666,7 +2657,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn relation_like_model_from_name(name: &str) -> Option<Option<String>> {
         let name = name.trim_scope_prefix();
-        if Self::is_active_record_relation_base(name) {
+        if TypeRegistry::is_active_record_relation_base(name) {
             return Some(None);
         }
         Self::tapioca_relation_owner(name).map(|owner| Some(owner.trim_scope_prefix().to_string()))
@@ -2674,7 +2665,7 @@ impl<'a> InferenceEngine<'a> {
 
     fn relation_like_model(actual: &Type, actual_class: &str) -> Option<Option<String>> {
         if let Type::Generic { base, args } = actual
-            && Self::is_active_record_relation_base(base.as_str())
+            && TypeRegistry::is_active_record_relation_base(base.as_str())
         {
             let model = match args.first() {
                 Some(Type::Class(m)) => Some(m.trim_scope_prefix().to_string()),

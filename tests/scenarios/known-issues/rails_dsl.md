@@ -35,3 +35,45 @@ class Import < ApplicationRecord
   def options=: (Hash[untyped, untyped] options) -> Hash[untyped, untyped]
 end
 ```
+
+## A module method that checks nil? on a nullable column of its includer is bool
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "issues", force: :cascade do |t|
+    t.integer "parent_id"
+  end
+end
+```
+
+```ruby
+module Traversing
+  def root? = parent_id.nil?
+end
+
+class Issue < ApplicationRecord
+  include Traversing
+end
+
+def names = p.derived?
+```
+
+### result
+
+```rbs
+class Issue < ApplicationRecord
+  include Traversing
+end
+
+class Object < BasicObject
+  def names: -> untyped
+end
+
+module Traversing
+  def root?: -> bool
+end
+```

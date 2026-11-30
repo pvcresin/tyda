@@ -103,6 +103,45 @@ fn model_class_methods_from_rails_and_gems_are_not_reported() {
 }
 
 #[test]
+fn a_module_prepended_to_relation_follows_the_relation_surface() {
+    // `annotated` returns `self`, which is typed as the module; the relation it is mixed
+    // into forwards unknown methods to the model, so the chained calls stay silent.
+    let missing = missing_methods(&[
+        (
+            "app/models/annotated_relation.rb",
+            concat!(
+                "module AnnotatedRelation\n",
+                "  def annotated(note:)\n",
+                "    self\n",
+                "  end\n",
+                "end\n",
+                "\n",
+                "class ActiveRecord::Relation\n",
+                "  def loaded_ids = ids\n",
+                "end\n",
+                "\n",
+                "ActiveRecord::Relation.prepend(AnnotatedRelation)\n",
+            ),
+        ),
+        (
+            "app/models/report.rb",
+            concat!(
+                "class Report < ApplicationRecord\n",
+                "  scope :titled, -> { where.not(title: nil) }\n",
+                "  def self.recent = all.annotated(note: \"x\").where(title: \"a\").titled\n",
+                "  def broken = titel\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        missing,
+        BTreeSet::from(["Report#titel".to_string()]),
+        "{missing:?}"
+    );
+}
+
+#[test]
 fn class_methods_of_a_concern_follow_the_model_class_surface() {
     let missing = missing_methods(&[
         (

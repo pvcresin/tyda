@@ -1365,6 +1365,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         self.mark_names_from_class_macro(class_name, method_name, call_node, parse_result);
+        self.collect_source_class_macro_surface(class_name, method_name, call_node);
         false
     }
 

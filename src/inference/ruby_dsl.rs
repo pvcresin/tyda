@@ -707,7 +707,14 @@ impl<'a> InferenceEngine<'a> {
                 let Some(target_class) =
                     self.mixin_call_target_class(class_name, call_node, parse_result)
                 else {
-                    return false;
+                    return self.defer_constant_receiver_mixin(
+                        class_name,
+                        call_node,
+                        parse_result,
+                        kind,
+                        skip_positionals,
+                        scope,
+                    );
                 };
                 (target_class, kind)
             }
@@ -777,6 +784,61 @@ impl<'a> InferenceEngine<'a> {
                         self.apply_includer_bound_dsl_from_mixin(&target_class, &module_name);
                     }
                 }
+            }
+        }
+        collected
+    }
+
+    /// A mixin call on a constant this file does not define (`ApplicationRecord.include M`
+    /// in a library file) is resolved after all files are merged.
+    fn defer_constant_receiver_mixin(
+        &mut self,
+        class_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        parse_result: &ParseResult<'_>,
+        kind: MixinKind,
+        skip_positionals: usize,
+        scope: &Scope,
+    ) -> bool {
+        let Some(receiver) = call_node.receiver().filter(|receiver| {
+            matches!(
+                receiver,
+                Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. }
+            )
+        }) else {
+            return false;
+        };
+        let receiver = self.resolve_constant_path(&receiver, parse_result);
+        if receiver == "Unknown" {
+            return false;
+        }
+        let Some(args) = call_node.arguments() else {
+            return false;
+        };
+        let mut collected = false;
+        for arg in args.arguments().iter().skip(skip_positionals) {
+            let modules = self.static_mixin_names_from_arg(
+                class_name,
+                &receiver,
+                &arg,
+                parse_result,
+                &kind,
+                scope,
+            );
+            let modules: Vec<Option<Sym>> = match modules {
+                Some(names) => names.iter().map(|name| Some(Sym::new(name))).collect(),
+                None => vec![None],
+            };
+            for module in modules {
+                self.registry.push_deferred_constant_mixin(
+                    class_name,
+                    crate::registry::DeferredConstantMixin {
+                        receiver: Sym::new(&receiver),
+                        module,
+                        kind: kind.clone(),
+                    },
+                );
+                collected = true;
             }
         }
         collected

@@ -327,6 +327,7 @@ mod file_local;
 mod includer_dsl;
 mod keyword_args;
 pub mod knowledge_precedence;
+mod method_surface;
 mod output;
 mod stdlib_returns;
 
@@ -1592,6 +1593,14 @@ impl MixinKind {
             Self::Prepend => "prepended",
         }
     }
+
+    pub(crate) fn hook_bit(&self) -> u8 {
+        match self {
+            Self::Include => 1,
+            Self::Extend => 2,
+            Self::Prepend => 4,
+        }
+    }
 }
 
 /// RBS has no `protected`, so `Protected` degrades to `private`.
@@ -2222,6 +2231,43 @@ pub struct ClassDataCold {
     /// Methods the source does not name: an `include` / `extend` / `prepend` of a module computed
     /// at runtime (`include Routing.url_helpers`), or a `define_method` with a computed name.
     pub has_dynamic_method_surface: bool,
+    /// Hook kinds (`MixinKind::hook_bit`) whose `included` / `extended` / `prepended` body
+    /// changes its target in a way Tyda does not model (`base.class_eval do ... end`).
+    pub opening_mixin_hooks: u8,
+    /// What each source method does to the method surface of `self` when called as a
+    /// class macro. Only methods with at least one fact are stored.
+    pub macro_surface_facts: Vec<MacroSurfaceFacts>,
+    /// Receiverless class-body calls with no definition known when the file was collected;
+    /// one defined in another file can be a class macro with surface facts.
+    pub unresolved_class_macro_calls: Vec<Sym>,
+    /// Mixin calls written in this scope on a constant it could not resolve yet
+    /// (`ApplicationRecord.include Helpers` in another file's method body), resolved once
+    /// all files are merged.
+    pub deferred_constant_mixins: Vec<DeferredConstantMixin>,
+}
+
+/// `Receiver.include Module` with the receiver and module as written. A module computed at
+/// runtime is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredConstantMixin {
+    pub receiver: Sym,
+    pub module: Option<Sym>,
+    pub kind: MixinKind,
+}
+
+/// The method-surface effects of one source method body on its receiver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacroSurfaceFacts {
+    pub method: Sym,
+    pub is_singleton: bool,
+    /// Static `include` / `extend` / `prepend` on self that every call of the method runs,
+    /// with module names as written.
+    pub mixins: Box<[(Sym, MixinKind)]>,
+    /// Receiverless calls written as statements, with whether every call of the method runs
+    /// them; they can be other macros.
+    pub calls: Box<[(Sym, bool)]>,
+    /// The body calls something that defines methods on self that Tyda does not replay.
+    pub defines_methods: bool,
 }
 
 /// Owner-dependent DSL collected on a concern and applied at each includer.
@@ -14115,44 +14161,55 @@ impl TypeRegistry {
 
     pub fn apply_mixin_hook_mixins(&mut self) {
         if !self.mixin_hook_mixins_applied {
-            if self.has_mixin_hook_mixins {
-                for _ in 0..8 {
-                    let mut additions: Vec<(String, String, MixinKind)> = Vec::new();
-                    for (class_name, data) in &self.class_data {
-                        for mixin in &data.mixins {
-                            let hook_owner = self
-                                .resolve_scoped_class_ref(class_name, mixin.module_name.as_ref());
-                            let Some(hook_owner_data) = self.class_data.get(hook_owner.as_str())
-                            else {
-                                continue;
-                            };
-                            let hook_mixins = hook_owner_data.hook_mixins_by_kind(&mixin.kind);
-                            for hook_mixin in hook_mixins {
-                                let target = self.resolve_mixin_hook_mixin_target(
-                                    &hook_owner,
-                                    hook_mixin.module_name.as_ref(),
-                                );
-                                additions.push((
-                                    class_name.to_string(),
-                                    target,
-                                    hook_mixin.kind.clone(),
-                                ));
-                            }
-                        }
-                    }
-                    let mut changed = false;
-                    for (class_name, target, kind) in additions {
-                        changed |= self.add_mixin(&class_name, &target, kind);
-                    }
-                    if !changed {
-                        break;
-                    }
+            self.apply_deferred_constant_mixins();
+            // A class macro can add a mixin whose hook adds more, and a hook can extend the
+            // module that defines a macro, so both repeat until neither adds a mixin.
+            loop {
+                self.apply_hook_mixins();
+                if !self.apply_class_macro_surfaces() {
+                    break;
                 }
             }
             self.add_mixin_hook_call_sites();
             self.mixin_hook_mixins_applied = true;
         }
         self.apply_includer_bound_dsl();
+    }
+
+    fn apply_hook_mixins(&mut self) {
+        if self.has_mixin_hook_mixins {
+            for _ in 0..8 {
+                let mut additions: Vec<(String, String, MixinKind)> = Vec::new();
+                for (class_name, data) in &self.class_data {
+                    for mixin in &data.mixins {
+                        let hook_owner =
+                            self.resolve_scoped_class_ref(class_name, mixin.module_name.as_ref());
+                        let Some(hook_owner_data) = self.class_data.get(hook_owner.as_str()) else {
+                            continue;
+                        };
+                        let hook_mixins = hook_owner_data.hook_mixins_by_kind(&mixin.kind);
+                        for hook_mixin in hook_mixins {
+                            let target = self.resolve_mixin_hook_mixin_target(
+                                &hook_owner,
+                                hook_mixin.module_name.as_ref(),
+                            );
+                            additions.push((
+                                class_name.to_string(),
+                                target,
+                                hook_mixin.kind.clone(),
+                            ));
+                        }
+                    }
+                }
+                let mut changed = false;
+                for (class_name, target, kind) in additions {
+                    changed |= self.add_mixin(&class_name, &target, kind);
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn add_required_ancestor(&mut self, class_name: &str, ancestor_name: &str) {
@@ -14470,6 +14527,10 @@ impl TypeRegistry {
         class_name: &str,
         generated_artifacts_present: bool,
     ) -> bool {
+        // A relation forwards the methods it does not define to its model class.
+        if Self::is_active_record_relation_base(class_name.trim_scope_prefix()) {
+            return false;
+        }
         let mut visited: Vec<String> = Vec::new();
         let mut touched_framework_base = false;
         if !self.ancestor_knowledge_complete_inner(
@@ -14481,6 +14542,7 @@ impl TypeRegistry {
         }
         if self.walked_closure_defines_method_missing(&visited)
             || self.walked_closure_has_dynamic_method_surface(&visited)
+            || self.walked_closure_runs_opening_mixin_hook(&visited)
         {
             return false;
         }
@@ -14532,6 +14594,15 @@ impl TypeRegistry {
             &mut touched_framework_base,
         );
         generated_artifacts_present && self.walked_closure_has_declaration_backed_methods(&visited)
+    }
+
+    pub(crate) fn is_active_record_relation_base(name: &str) -> bool {
+        matches!(
+            name,
+            "ActiveRecord::Relation"
+                | "ActiveRecord::AssociationRelation"
+                | "ActiveRecord::Associations::CollectionProxy"
+        )
     }
 
     fn class_inherits_from_active_record(&self, class_name: &str) -> bool {

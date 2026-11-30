@@ -702,6 +702,24 @@ impl TypeRegistry {
             if src_cold.has_dynamic_method_surface {
                 data.cold_mut().has_dynamic_method_surface = true;
             }
+            if src_cold.opening_mixin_hooks != 0 {
+                data.cold_mut().opening_mixin_hooks |= src_cold.opening_mixin_hooks;
+            }
+            for entry in &src_cold.deferred_constant_mixins {
+                if !data.cold().deferred_constant_mixins.contains(entry) {
+                    data.cold_mut().deferred_constant_mixins.push(entry.clone());
+                }
+            }
+            for name in &src_cold.unresolved_class_macro_calls {
+                if !data.cold().unresolved_class_macro_calls.contains(name) {
+                    data.cold_mut().unresolved_class_macro_calls.push(*name);
+                }
+            }
+            for entry in &src_cold.macro_surface_facts {
+                if !data.cold().macro_surface_facts.contains(entry) {
+                    data.cold_mut().macro_surface_facts.push(entry.clone());
+                }
+            }
             for entry in &src_cold.macro_forwarded_params {
                 if !data.cold().macro_forwarded_params.contains(entry) {
                     data.cold_mut().macro_forwarded_params.push(entry.clone());

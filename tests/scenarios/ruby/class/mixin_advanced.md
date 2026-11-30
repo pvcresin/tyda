@@ -617,4 +617,236 @@ module M::ClassMethods
   def foo: -> "foo"
 end
 ```
+
+## Plain included hook includes a module through send
+
+### update
+
+```ruby
+module Countable
+  def self.included(base)
+    base.send :include, Counter
+  end
+
+  module Counter
+    def count = 1
+  end
+end
+
+class Basket
+  include Countable
+end
+
+def total = Basket.new.count
+```
+
+### result
+
+```rbs
+class Basket
+  include Countable
+  include Countable::Counter
+end
+
+module Countable
+  def self.included: (singleton(Basket) base) -> singleton(Basket)
+end
+
+module Countable::Counter
+  def count: -> 1
+end
+
+class Object < BasicObject
+  def total: -> Integer
+end
+```
+
+## Mixin call on a constant inside a method body adds the module
+
+### update
+
+```ruby
+module Greeting
+  def greet = "hi"
+end
+
+class Visitor
+end
+
+module Setup
+  def self.prepare = Visitor.include(Greeting)
+end
+
+def welcome = Visitor.new.greet
+```
+
+### result
+
+```rbs
+module Greeting
+  def greet: -> "hi"
+end
+
+class Object < BasicObject
+  def welcome: -> "hi"
+end
+
+module Setup
+  def self.prepare: -> singleton(Visitor)
+end
+
+class Visitor
+  include Greeting
+end
+```
+
+## Mixin call on a constant inside a block adds the module
+
+### update
+
+```ruby
+module Labels
+  def label = :tag
+end
+
+class Box
+end
+
+[1].each do
+  Box.send(:include, Labels)
+end
+
+def box_label = Box.new.label
+```
+
+### result
+
+```rbs
+class Box
+  include Labels
+end
+
+module Labels
+  def label: -> :tag
+end
+
+class Object < BasicObject
+  def box_label: -> :tag
+end
+```
+
+## Class macro written in Ruby includes modules into its caller
+
+### update
+
+```ruby
+module ActsAsRanked
+  def acts_as_ranked
+    include Ranked
+    send :include, Scored
+  end
+
+  module Ranked
+    def rank = 1
+  end
+
+  module Scored
+    def score = 2.0
+  end
+end
+
+class Player
+  extend ActsAsRanked
+  acts_as_ranked
+end
+
+def player_rank = Player.new.rank
+def player_score = Player.new.score
+```
+
+### result
+
+```rbs
+module ActsAsRanked
+  def acts_as_ranked: -> untyped
+end
+
+module ActsAsRanked::Ranked
+  def rank: -> 1
+end
+
+module ActsAsRanked::Scored
+  def score: -> Float
+end
+
+class Object < BasicObject
+  def player_rank: -> 1
+  def player_score: -> Float
+end
+
+class Player
+  extend ActsAsRanked
+  include ActsAsRanked::Ranked
+  include ActsAsRanked::Scored
+end
+```
+
+## Class macro includes a module only when every call reaches the include
+
+```ruby
+module Tracked
+  def track = 1
+end
+
+module Audited
+  def audit = 2
+end
+
+module Macros
+  def audited
+    include Audited
+    nil
+  end
+
+  def tracks(on: false)
+    return unless on
+
+    include Tracked
+    nil
+  end
+end
+
+class Order
+  extend Macros
+  audited
+  tracks on: true
+
+  def a = audit
+  def b = track
+end
+```
+
+### result
+
+```rbs
+module Audited
+  def audit: -> 2
+end
+
+module Macros
+  def audited: -> nil
+  def tracks: (?on: bool) -> nil
+end
+
+class Order
+  extend Macros
+  include Audited
+
+  def a: -> 2
+  def b: -> untyped
+end
+
+module Tracked
+  def track: -> 1
+end
 ```

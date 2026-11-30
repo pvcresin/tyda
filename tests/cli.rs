@@ -6623,3 +6623,130 @@ fn value_constant_from_a_later_file_is_not_a_class() {
         "{stdout}"
     );
 }
+
+// A class macro defined in one file and called in another reaches the caller after the
+// per-file registries merge: its static mixins become known and a macro that defines
+// methods Tyda does not replay leaves the caller open.
+#[test]
+fn diagnostics_apply_class_macros_defined_in_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("acts_as_tagged.rb"),
+        concat!(
+            "module ActsAsTagged\n",
+            "  def self.included(base)\n",
+            "    base.extend ClassMethods\n",
+            "  end\n",
+            "  module ClassMethods\n",
+            "    def acts_as_tagged\n",
+            "      send :include, InstanceMethods\n",
+            "    end\n",
+            "    def acts_as_open\n",
+            "      class_eval do\n",
+            "        attr_reader :opened\n",
+            "      end\n",
+            "    end\n",
+            "  end\n",
+            "  module InstanceMethods\n",
+            "    def tags = [1]\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write macro file");
+    fs::write(
+        dir.path().join("post.rb"),
+        concat!(
+            "class Post\n",
+            "  include ActsAsTagged\n",
+            "  acts_as_tagged\n",
+            "end\n",
+            "class Note\n",
+            "  include ActsAsTagged\n",
+            "  acts_as_open\n",
+            "end\n",
+            "class Reader\n",
+            "  def tags = Post.new.tags\n",
+            "  def missing = Post.new.not_there\n",
+            "  def opened = Note.new.opened\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write caller file");
+
+    let output = tyda_bin()
+        .current_dir(dir.path())
+        .arg("--diagnostics")
+        .arg(".")
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| diagnostic["code"] == "missing_method")
+        .filter_map(|diagnostic| diagnostic["unresolved_method"].as_str().map(String::from))
+        .collect();
+    assert_eq!(missing, ["Post#not_there"], "{stdout}");
+}
+
+// A mixin call on a constant that another file defines, written in a method body or a
+// block, is resolved after the per-file registries merge.
+#[test]
+fn diagnostics_apply_constant_mixins_on_classes_from_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("models.rb"),
+        concat!(
+            "class Base\n",
+            "end\n",
+            "class Query < Base\n",
+            "  def label = l(:name)\n",
+            "  def missing = nope\n",
+            "end\n",
+            "class Report\n",
+            "  def title = heading\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write model file");
+    fs::write(
+        dir.path().join("setup.rb"),
+        concat!(
+            "module App\n",
+            "  module Translation\n",
+            "    def l(key) = key.to_s\n",
+            "  end\n",
+            "  module Headings\n",
+            "    def heading = \"title\"\n",
+            "  end\n",
+            "  module Preparation\n",
+            "    def self.prepare\n",
+            "      Base.include App::Translation\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+            "[1].each do\n",
+            "  Report.send(:include, App::Headings)\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write setup file");
+
+    let output = tyda_bin()
+        .current_dir(dir.path())
+        .arg("--diagnostics")
+        .arg(".")
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| diagnostic["code"] == "missing_method")
+        .filter_map(|diagnostic| diagnostic["unresolved_method"].as_str().map(String::from))
+        .collect();
+    assert_eq!(missing, ["Query#nope"], "{stdout}");
+}
