@@ -203,3 +203,33 @@ module RowsHelper
   def row_id: (untyped record) -> String
 end
 ```
+
+## The html escape helper returns a string
+
+### update
+
+```ruby
+module ProjectsHelper
+  def project_label(project) = h(project.name)
+
+  def escaped(text) = html_escape(text)
+
+  def project_link(project)
+    if project.archived?
+      h(project.name)
+    else
+      link_to(project.name, "/projects")
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+module ProjectsHelper
+  def project_label: (untyped project) -> String
+  def escaped: (untyped text) -> String
+  def project_link: (untyped project) -> String
+end
+```
