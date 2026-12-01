@@ -729,25 +729,24 @@ impl<'a> InferenceEngine<'a> {
         if let Some(body) = def_node.body() {
             last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
         }
-        if !is_singleton
-            && def_node
-                .body()
-                .is_some_and(|body| Self::body_only_raises_not_implemented(&body))
-        {
-            self.registry.note_abstract_method(class_name, &method_name);
-        }
-        if !is_singleton
-            && self
-                .registry
-                .class_data_for(class_name)
-                .is_some_and(|data| data.is_module)
-            && let Some(called) = def_node
-                .body()
-                .and_then(|body| Self::last_statement_self_call_name(&body))
-        {
-            self.registry
-                .note_tail_self_call(class_name, &method_name, &called);
-        }
+        let mut convention_facts = crate::registry::ConventionFacts {
+            is_abstract: !is_singleton
+                && def_node
+                    .body()
+                    .is_some_and(|body| Self::body_only_raises_not_implemented(&body)),
+            tail_self_call: (!is_singleton
+                && self
+                    .registry
+                    .class_data_for(class_name)
+                    .is_some_and(|data| data.is_module))
+            .then(|| {
+                def_node
+                    .body()
+                    .and_then(|body| Self::last_statement_self_call_name(&body))
+            })
+            .flatten(),
+            void_when_unknown: false,
+        };
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
         if !is_singleton && !return_is_replay_placeholder {
@@ -758,12 +757,10 @@ impl<'a> InferenceEngine<'a> {
                 last_is_ivar_assign,
             ) {
                 return_type = Type::Void;
-            } else if Self::return_waits_on_call(&return_type)
-                && self.is_void_when_unknown_by_name(class_name, &method_name)
-            {
+            } else {
                 // A deferred return may still resolve to a type, so the rule waits for it.
-                self.registry
-                    .note_void_when_unknown_return(class_name, &method_name);
+                convention_facts.void_when_unknown = Self::return_waits_on_call(&return_type)
+                    && self.is_void_when_unknown_by_name(class_name, &method_name);
             }
         }
 
@@ -827,6 +824,14 @@ impl<'a> InferenceEngine<'a> {
                 None
             },
         );
+        if !is_singleton {
+            self.registry.set_convention_facts(
+                class_name,
+                &method_name,
+                method_loc,
+                convention_facts,
+            );
+        }
 
         if method_name == "initialize" && !is_singleton {
             let passthroughs = def_node

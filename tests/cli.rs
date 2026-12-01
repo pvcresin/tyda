@@ -1771,6 +1771,30 @@ fn a_call_on_one_includer_reads_only_its_override_of_an_abstract_tail_call() {
 }
 
 #[test]
+fn a_later_convention_definition_does_not_make_the_found_definition_void() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("foo_job.rb"),
+        concat!(
+            "class FooJob\n",
+            "  def perform(value) = value\n",
+            "end\n",
+            "class FooJob\n",
+            "  def perform = mystery_call.frobnicate\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write file");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def perform: (untyped value) -> untyped\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
 fn void_by_convention_reads_the_same_as_the_lsp_display() {
     // `lsp::tests::display_reads_void_convention_returns_from_other_files_like_the_cli`
     // checks the same files in the LSP display.
@@ -1826,6 +1850,7 @@ fn batch_methods_on_a_relation_from_another_file_return_nil_with_a_block() {
                 "  def each_batch = Item.where(open: true).order(:id).find_in_batches { |batch| batch }\n",
                 "  def each_relation = Item.where(open: true).order(:id).in_batches { |relation| relation }\n",
                 "  def enumerator = Item.where(open: true).order(:id).find_each\n",
+                "  def sizes = Item.where(open: true).order(:id).map { |item| item.id }\n",
                 "end\n",
             ),
         ),
@@ -1835,6 +1860,9 @@ fn batch_methods_on_a_relation_from_another_file_return_nil_with_a_block() {
         "  def each_batch: -> nil\n",
         "  def each_relation: -> nil\n",
         "  def enumerator: -> Enumerator[Item]\n",
+        // Only calls whose block form differs keep the block until the receiver resolves; other
+        // block calls on a receiver from another file are unchanged.
+        "  def sizes: -> Array[Integer]\n",
     ] {
         assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
     }

@@ -2985,6 +2985,21 @@ impl SourceDeclarationIndex {
     }
 }
 
+/// A fact about one definition: its class, its name, and where it is defined, since a later
+/// `def` of the same name may or may not be the one calls find.
+pub(crate) type MethodFactKey = (Sym, Sym, SourceLocation);
+
+/// What a source `def` tells the registry beyond its signature (see `set_convention_facts`).
+#[derive(Debug, Default)]
+pub(crate) struct ConventionFacts {
+    /// The body is only `raise NotImplementedError`.
+    pub(crate) is_abstract: bool,
+    /// The method of a module ends in a self call to this method.
+    pub(crate) tail_self_call: Option<String>,
+    /// The name makes the method `void` by convention, and its return still waits on a call.
+    pub(crate) void_when_unknown: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     // boxed: a 392-byte `ClassData` inline makes the map shell dominate per-file snapshots.
@@ -3020,11 +3035,11 @@ pub struct TypeRegistry {
     param_dependent_returns: FxHashMap<(Sym, Sym, bool), Type>,
     /// Instance methods whose names make them `void` by convention, but whose returns were still
     /// deferred when collected. Each is `void` only if its return stays unknown.
-    void_when_unknown_returns: FxHashSet<(Sym, Sym)>,
+    void_when_unknown_returns: FxHashSet<MethodFactKey>,
     /// Instance methods whose body is only `raise NotImplementedError`: a definition to replace.
-    abstract_methods: FxHashSet<(Sym, Sym)>,
+    abstract_methods: FxHashSet<MethodFactKey>,
     /// Instance methods of modules whose last statement is a self call, with the method called.
-    tail_self_calls: FxHashMap<(Sym, Sym), Sym>,
+    tail_self_calls: FxHashMap<MethodFactKey, Sym>,
     /// Module methods whose return `settle_abstract_self_call_returns` replaced with the union of
     /// the includers' definitions: a call on one includer still reads only that includer's.
     settled_abstract_returns: FxHashSet<(Sym, Sym)>,
@@ -4740,6 +4755,15 @@ impl TypeRegistry {
         is_singleton: bool,
     ) {
         self.forget_param_dependent_return(class_name, Sym::new(method_name), is_singleton);
+        if !is_singleton {
+            let (class_key, method_key) = (Sym::new(class_name), Sym::new(method_name));
+            let other = |key: &MethodFactKey| key.0 != class_key || key.1 != method_key;
+            self.void_when_unknown_returns.retain(other);
+            self.abstract_methods.retain(other);
+            self.tail_self_calls.retain(|key, _| other(key));
+            self.settled_abstract_returns
+                .remove(&(class_key, method_key));
+        }
         let mut removed = false;
         if let Some(data) = self.class_data.get_mut(class_name)
             && let Some(idx) = data.methods.iter().position(|method| {
@@ -7041,9 +7065,7 @@ impl TypeRegistry {
                 // so the union sees the decision made once returns resolve.
                 let ty = if !is_singleton
                     && Self::global_type_contains_ref(&ty)
-                    && self
-                        .void_when_unknown_returns
-                        .contains(&(Sym::new(owner), Sym::new(method_name)))
+                    && self.is_void_candidate(Sym::new(owner), Sym::new(method_name))
                 {
                     Type::MethodReturnRef(Sym::new(owner), Sym::new(method_name))
                 } else {
@@ -9768,9 +9790,60 @@ impl TypeRegistry {
         }
     }
 
-    pub(crate) fn note_abstract_method(&mut self, class_name: &str, method_name: &str) {
-        self.abstract_methods
-            .insert((Sym::new(class_name), Sym::new(method_name)));
+    /// Records the facts of the instance method `class_name#method_name` defined at `loc`. They
+    /// are keyed by the definition, so they hold only while it is the one calls find.
+    pub(crate) fn set_convention_facts(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        loc: SourceLocation,
+        facts: ConventionFacts,
+    ) {
+        let (class_key, method_key) = (Sym::new(class_name), Sym::new(method_name));
+        let key = (class_key, method_key, loc);
+        if facts.is_abstract {
+            self.abstract_methods.insert(key);
+        }
+        if facts.void_when_unknown {
+            self.void_when_unknown_returns.insert(key);
+        }
+        if let Some(called) = facts.tail_self_call {
+            self.tail_self_calls.insert(key, Sym::new(&called));
+        }
+        self.settled_abstract_returns
+            .remove(&(class_key, method_key));
+    }
+
+    /// The key of the instance method calls find as `class_name#method_name`.
+    fn found_fact_key(&self, class_name: Sym, method_name: Sym) -> Option<MethodFactKey> {
+        let loc = self
+            .class_data
+            .get(&class_name)
+            .and_then(|data| Self::method_for_lookup_kind(data, &method_name, Some(false)))?
+            .loc?;
+        Some((class_name, method_name, loc))
+    }
+
+    fn is_void_candidate(&self, class_name: Sym, method_name: Sym) -> bool {
+        !self.void_when_unknown_returns.is_empty()
+            && self
+                .found_fact_key(class_name, method_name)
+                .is_some_and(|key| self.void_when_unknown_returns.contains(&key))
+    }
+
+    fn is_abstract_method(&self, class_name: Sym, method_name: Sym) -> bool {
+        !self.abstract_methods.is_empty()
+            && self
+                .found_fact_key(class_name, method_name)
+                .is_some_and(|key| self.abstract_methods.contains(&key))
+    }
+
+    fn tail_self_call_of(&self, class_name: Sym, method_name: Sym) -> Option<Sym> {
+        if self.tail_self_calls.is_empty() {
+            return None;
+        }
+        let key = self.found_fact_key(class_name, method_name)?;
+        self.tail_self_calls.get(&key).copied()
     }
 
     /// The classes and modules whose instances run `name`'s instance methods only after their
@@ -9855,8 +9928,7 @@ impl TypeRegistry {
                     .iter()
                     .filter(|method| !method.is_singleton)
                     .any(|method| {
-                        self.tail_self_calls.get(&(class_name, method.name))
-                            == Some(&abstract_method)
+                        self.tail_self_call_of(class_name, method.name) == Some(abstract_method)
                             || Self::type_contains_matching(&method.raw_return_type, &|leaf| {
                                 matches!(
                                     leaf,
@@ -9872,7 +9944,7 @@ impl TypeRegistry {
     /// The abstract methods (`note_abstract_method`) of `classes`, in a stable order.
     pub(crate) fn abstract_methods_of(&self, classes: &FxHashSet<Sym>) -> Vec<(Sym, Sym)> {
         let mut methods: Vec<(Sym, Sym)> =
-            self.methods_of_classes_in(classes, |key| self.abstract_methods.contains(key));
+            self.methods_of_classes_in(classes, |key| self.is_abstract_method(key.0, key.1));
         methods.sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
         });
@@ -9911,8 +9983,9 @@ impl TypeRegistry {
     /// return, the return of the definitions that replace the abstract method. A file snapshot
     /// keeps only its own classes, so the result is kept before the replacing classes go.
     pub(crate) fn settle_abstract_self_call_returns(&mut self, classes: &FxHashSet<Sym>) {
-        let mut keys: Vec<(Sym, Sym)> =
-            self.methods_of_classes_in(classes, |key| self.tail_self_calls.contains_key(key));
+        let mut keys: Vec<(Sym, Sym)> = self.methods_of_classes_in(classes, |key| {
+            self.tail_self_call_of(key.0, key.1).is_some()
+        });
         keys.sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
         });
@@ -9961,8 +10034,8 @@ impl TypeRegistry {
             self.first_method_call_owner_cached(receiver_class, method_name, false)?;
         let owner = Sym::new(owner.as_ref());
         let method_key = (owner, Sym::new(method_name));
-        let called = *self.tail_self_calls.get(&method_key)?;
-        if owner_singleton || !self.abstract_methods.contains(&(owner, called)) {
+        let called = self.tail_self_call_of(owner, method_key.1)?;
+        if owner_singleton || !self.is_abstract_method(owner, called) {
             return None;
         }
         let method = self
@@ -9992,29 +10065,24 @@ impl TypeRegistry {
             return;
         };
         for method in data.methods.iter().filter(|method| !method.is_singleton) {
-            let key = (*class_key, method.name);
+            let Some(loc) = method.loc else {
+                continue;
+            };
+            let key = (*class_key, method.name, loc);
             if source.abstract_methods.contains(&key) {
                 self.abstract_methods.insert(key);
             }
             if let Some(called) = source.tail_self_calls.get(&key) {
                 self.tail_self_calls.insert(key, *called);
             }
-            if source.settled_abstract_returns.contains(&key) {
-                self.settled_abstract_returns.insert(key);
+            if source
+                .settled_abstract_returns
+                .contains(&(*class_key, method.name))
+            {
+                self.settled_abstract_returns
+                    .insert((*class_key, method.name));
             }
         }
-    }
-
-    pub(crate) fn note_tail_self_call(
-        &mut self,
-        class_name: &str,
-        method_name: &str,
-        called: &str,
-    ) {
-        self.tail_self_calls.insert(
-            (Sym::new(class_name), Sym::new(method_name)),
-            Sym::new(called),
-        );
     }
 
     /// The return of a module method that never returns only because it ends in a self call to an
@@ -10026,13 +10094,13 @@ impl TypeRegistry {
         method: &MethodDef,
     ) -> Option<Type> {
         let module_key = Sym::new(module_name);
-        let called = self.tail_self_calls.get(&(module_key, method.name))?;
+        let called = &self.tail_self_call_of(module_key, method.name)?;
         if method.is_singleton
             || !self
                 .class_data
                 .get(module_name)
                 .is_some_and(|data| data.is_module)
-            || !self.abstract_methods.contains(&(module_key, *called))
+            || !self.is_abstract_method(module_key, *called)
         {
             return None;
         }
@@ -10077,11 +10145,6 @@ impl TypeRegistry {
         (!returns.is_empty()).then(|| Type::from_type_vec_preserve_untyped(returns))
     }
 
-    pub(crate) fn note_void_when_unknown_return(&mut self, class_name: &str, method_name: &str) {
-        self.void_when_unknown_returns
-            .insert((Sym::new(class_name), Sym::new(method_name)));
-    }
-
     /// Writes `void` for the methods noted by `note_void_when_unknown_return` (of `classes`, or
     /// all) whose returns still render as `untyped`. Runs once returns settle, so a deferred
     /// return that resolves keeps its type, and callers read the `void`.
@@ -10092,11 +10155,20 @@ impl TypeRegistry {
         let mut candidates: Vec<(Sym, Sym)> = match classes {
             Some(names) => {
                 let names: FxHashSet<Sym> = names.iter().copied().collect();
-                self.methods_of_classes_in(&names, |key| {
-                    self.void_when_unknown_returns.contains(key)
-                })
+                self.methods_of_classes_in(&names, |key| self.is_void_candidate(key.0, key.1))
             }
-            None => self.void_when_unknown_returns.iter().copied().collect(),
+            None => {
+                let mut keys: Vec<(Sym, Sym)> = self
+                    .void_when_unknown_returns
+                    .iter()
+                    .map(|key| (key.0, key.1))
+                    .collect();
+                keys.sort_unstable_by(|a, b| {
+                    (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+                });
+                keys.dedup();
+                keys
+            }
         };
         // The decisions fill the resolve cache, so they run in a fixed order.
         candidates.sort_unstable_by(|a, b| {
@@ -10125,7 +10197,8 @@ impl TypeRegistry {
         else {
             return false;
         };
-        method.origin.is_user_source()
+        self.is_void_candidate(class_name, method_name)
+            && method.origin.is_user_source()
             && method.attr_ivar.is_none()
             && !method.has_annotation()
             // A `bot` ending in an abstract method renders the replacing definitions.
@@ -10149,10 +10222,7 @@ impl TypeRegistry {
             .methods
             .iter()
             .filter(|method| {
-                !method.is_singleton
-                    && self
-                        .void_when_unknown_returns
-                        .contains(&(*class_key, method.name))
+                !method.is_singleton && self.is_void_candidate(*class_key, method.name)
             })
             .map(|method| method.name)
             .filter(|&method_name| self.return_stays_unknown(*class_key, method_name))

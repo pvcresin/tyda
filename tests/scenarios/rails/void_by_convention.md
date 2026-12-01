@@ -302,3 +302,27 @@ module StuckJob
   def track_metrics: (Integer count) -> bot
 end
 ```
+
+## A later convention definition does not make the found definition void
+
+### update
+
+```ruby
+class FooJob
+  def perform(value) = value
+end
+
+class FooJob
+  def perform = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class FooJob
+  def self.perform_later: (untyped value) -> (false | FooJob)
+  def self.perform_now: (untyped value) -> untyped
+  def perform: (untyped value) -> untyped
+end
+```

@@ -261,3 +261,37 @@ module Visibility
   def from_account: -> (:private | :public)
 end
 ```
+
+## Attribute ||= in a module reads the reader of an including class in another file
+
+### update
+
+### file: post.rb
+
+```ruby
+class Post
+  include Visibility
+
+  #: -> String?
+  def visibility = nil
+
+  #: (String | Symbol) -> void
+  def visibility=(value); end
+end
+```
+
+```ruby
+module Visibility
+  def fill_visibility
+    self.visibility ||= :public
+  end
+end
+```
+
+### result
+
+```rbs
+module Visibility
+  def fill_visibility: -> (String | :public)
+end
+```
