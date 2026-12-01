@@ -2468,6 +2468,26 @@ impl ClassData {
         }
     }
 
+    /// Whether the method at `idx` is a reader, writer, or predicate generated for a column
+    /// of this class's own table.
+    fn is_generated_column_accessor(&self, idx: usize) -> bool {
+        let Some(pattern) = self.cold().dirty_method_pattern.as_ref() else {
+            return false;
+        };
+        let Some(method) = self.methods.get(idx) else {
+            return false;
+        };
+        if method.is_singleton || method.origin != MethodOrigin::SyntheticDsl {
+            return false;
+        }
+        let name = method.name.as_str();
+        let column = name
+            .strip_suffix('=')
+            .or_else(|| name.strip_suffix('?'))
+            .unwrap_or(name);
+        pattern.has_column(column)
+    }
+
     fn derived(&self) -> &ClassDerived {
         self.derived.get_or_init(Default::default)
     }
@@ -4370,6 +4390,18 @@ impl TypeRegistry {
         {
             self.remove_method_variant(class_name, method.name.as_str(), method.is_singleton);
         }
+        // A `def` of a generated column accessor takes its parameters from itself. Calls keep
+        // resolving to the generated accessor, which now carries the `def`'s parameters.
+        if is_user
+            && let Some(idx) = self.generated_column_accessor_slot(
+                class_name,
+                method.name.as_str(),
+                method.is_singleton,
+            )
+            && let Some(data) = self.class_data.get_mut(class_name)
+        {
+            Arc::make_mut(&mut data.methods[idx]).param_infos = method.param_infos.clone();
+        }
         if is_user {
             self.file_contribution_names.insert(class_name.to_string());
             self.file_contribution_method_names.insert(method.name);
@@ -4596,12 +4628,19 @@ impl TypeRegistry {
             if let Some(pattern) = data.cold().dirty_method_pattern.as_ref()
                 && let Some(accessor) = pattern.column_accessor_type(column)
             {
+                // A reader declared by a DSL (`belongs_to`, `validates presence:`) describes the
+                // stored value; a `def` body does not.
                 if let Some(method) = Self::method_for_lookup_kind(data, column, Some(false))
+                    && (method.origin.is_synthetic_dsl() || method.has_annotation())
                     && !matches!(method.raw_return_type, Type::Untyped)
                 {
                     return Some(method.raw_return_type.clone());
                 }
-                return Some(accessor);
+                // A DSL that retyped the column (`serialize`) still says what is stored.
+                let retyped = self
+                    .generated_module_method_return(cls.as_str(), column, false)
+                    .filter(|ty| !matches!(ty, Type::Untyped));
+                return Some(retyped.unwrap_or(accessor));
             }
             current = data.superclass.as_ref().map(|sc| {
                 self.resolve_superclass_ref_borrow(&cls, sc.as_ref())
@@ -4609,6 +4648,31 @@ impl TypeRegistry {
             });
         }
         None
+    }
+
+    /// Whether `class_name` itself resolves `method_name` to a generated column accessor.
+    pub(crate) fn is_generated_column_accessor(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+    ) -> bool {
+        self.generated_column_accessor_slot(class_name, method_name, is_singleton)
+            .is_some()
+    }
+
+    fn generated_column_accessor_slot(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+    ) -> Option<usize> {
+        let data = self.class_data.get(class_name)?;
+        data.cold().dirty_method_pattern.as_ref()?;
+        data.method_index
+            .get(method_name)
+            .and_then(|slots| slots.get(is_singleton))
+            .filter(|&idx| data.is_generated_column_accessor(idx))
     }
 
     /// A DSL replaced this column's accessor, so the schema type no longer describes its value.

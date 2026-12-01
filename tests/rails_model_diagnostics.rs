@@ -26,6 +26,10 @@ ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
   create_table "licenses", force: :cascade do |t|
     t.string "plan"
   end
+  create_table "notes", force: :cascade do |t|
+    t.string "noteable_type"
+    t.integer "noteable_id"
+  end
 end
 "#;
 
@@ -300,5 +304,25 @@ fn attribute_methods_and_class_attribute_readers_are_known_on_the_instance() {
         missing,
         BTreeSet::from(["Report#has_attribut?".to_string()]),
         "{missing:?}"
+    );
+}
+
+#[test]
+fn a_presence_validated_polymorphic_type_stays_non_nil_after_a_second_pass() {
+    // `extend` runs the class body again; the polymorphic reader must keep `String`.
+    let missing = missing_methods(&[(
+        "app/models/note.rb",
+        concat!(
+            "class Note < ApplicationRecord\n",
+            "  extend ActiveModel::Naming\n",
+            "  belongs_to :noteable, polymorphic: true\n",
+            "  validates :noteable_type, presence: true\n",
+            "  def ability_name = noteable_type.demodulize\n",
+            "end\n",
+        ),
+    )]);
+    assert!(
+        !missing.contains("NilClass#demodulize"),
+        "unexpected reports: {missing:?}"
     );
 }

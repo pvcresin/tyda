@@ -1252,6 +1252,44 @@ class HookLog < ApplicationRecord
 end
 ```
 
+## A def after serialize leaves the stored value its serialized type
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "hook_logs", force: :cascade do |t|
+    t.text "request_headers"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class HookLog < ApplicationRecord
+  serialize :request_headers, type: Hash
+
+  def request_headers = self[:request_headers].merge("X-Token" => "[REDACTED]")
+  def stored = self[:request_headers]
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class HookLog < ApplicationRecord
+  def request_headers: -> Hash[untyped, untyped]
+  def request_headers=: (Hash[untyped, untyped] request_headers) -> Hash[untyped, untyped]
+  def stored: -> Hash[untyped, untyped]
+end
+```
+
 ## Preserve explicit methods for serialized attributes
 
 ### update

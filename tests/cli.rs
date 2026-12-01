@@ -1845,6 +1845,112 @@ fn known_issue_method_reading_a_column_a_concern_macro_replaced_keeps_the_schema
 }
 
 #[test]
+fn column_accessor_overrides_keep_their_own_parameter_types() {
+    let stdout = render_import_model(concat!(
+        "  def note=(v)\n",
+        "    @parsed = v.is_a?(Integer) ? v : nil\n",
+        "  end\n",
+        "  def parsed = @parsed\n",
+        "  def note?(min) = min.is_a?(Integer) ? min : nil\n",
+        "  def avatar(size = 1) = super()\n",
+        "  def options = self[:options] || 1\n",
+        "  def raw_options = self[:options]\n",
+    ));
+    for line in [
+        "  def options: -> (String | 1)\n",
+        "  def raw_options: -> String?\n",
+        "  def note=: (untyped v) -> Integer?\n",
+        "  def parsed: -> Integer?\n",
+        "  def note?: (untyped min) -> Integer?\n",
+        "  def avatar: (?Integer size) -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+/// Writes a Rails project from `files` (path, content) and returns the rendered RBS.
+fn render_rails_project(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let mut all = vec![
+        ("Gemfile", "gem \"rails\"\n"),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base; end\n",
+        ),
+    ];
+    all.extend_from_slice(files);
+    for (path, content) in all {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn untyped_reader_override_reads_the_column_type_in_every_file() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"settings\" do |t|\n    t.text \"value\"\n  end\nend\n",
+        ),
+        (
+            "app/models/setting.rb",
+            concat!(
+                "class Setting < ApplicationRecord\n",
+                "  def value\n",
+                "    v = read_attribute(:value)\n",
+                "    v = YAML.safe_load(v) if v.is_a?(String)\n",
+                "    v\n",
+                "  end\n",
+                "  def same_file = value\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/services/setting_reader.rb",
+            "class SettingReader\n  def other_file = Setting.new.value\nend\n",
+        ),
+    ]);
+    for line in [
+        "  def value: -> untyped\n",
+        "  def same_file: -> String?\n",
+        "  def other_file: -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn alias_of_a_predicate_override_never_reads_a_class_method() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"versions\" do |t|\n    t.boolean \"prerelease\"\n  end\nend\n",
+        ),
+        (
+            "app/models/version.rb",
+            concat!(
+                "class Version < ApplicationRecord\n",
+                "  def self.prerelease = where(prerelease: true)\n",
+                "  def prerelease? = !!to_gem_version.prerelease?\n",
+                "  alias prerelease prerelease?\n",
+                "  def update_prerelease\n",
+                "    self[:prerelease] = prerelease\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def update_prerelease: -> bool\n"),
+        "missing `def update_prerelease: -> bool`: {stdout}"
+    );
+}
+
+#[test]
 fn typed_serialize_keeps_its_type_after_the_model_was_looked_up() {
     // The call on a constant loads the model, schema accessors included, before `serialize`.
     let stdout = render_import_model(concat!(

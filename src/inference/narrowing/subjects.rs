@@ -175,6 +175,16 @@ impl<'a> InferenceEngine<'a> {
         scope: &Scope,
         ty: &Type,
     ) -> Type {
+        if matches!(ty, Type::ParamRef(_) | Type::KeywordParamRef(_))
+            && let Some(method_name) = scope.method_name.as_deref()
+            && let Some(is_singleton) = scope.method_context_singleton_dispatch
+            && self
+                .registry
+                .is_generated_column_accessor(class_name, method_name, is_singleton)
+        {
+            // The method being defined replaces the generated accessor; its parameters are its own.
+            return ty.clone();
+        }
         match ty {
             Type::ParamRef(idx) => {
                 let Some(method_name) = scope.method_name.as_deref() else {

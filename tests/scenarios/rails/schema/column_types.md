@@ -608,6 +608,209 @@ class Log < ApplicationRecord
 end
 ```
 
+## A def that overrides a column writer keeps its own parameter
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "time_entries", force: :cascade do |t|
+    t.float "hours"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class TimeEntry < ApplicationRecord
+  def hours=(h)
+    @text = h.is_a?(String) ? h : nil
+  end
+
+  def text = @text
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class TimeEntry < ApplicationRecord
+  def hours=: (untyped h) -> String?
+  def text: -> String?
+end
+```
+
+## A reader override does not change what `self[:col]` reads
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "custom_fields", force: :cascade do |t|
+    t.text "default_value"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class CustomField < ApplicationRecord
+  def default_value
+    self[:default_value] || 1
+  end
+
+  def raw = self[:default_value]
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class CustomField < ApplicationRecord
+  def default_value: -> (String | 1)
+  def raw: -> String?
+end
+```
+
+## Column accessor overrides keep their own parameters and reach the column with super
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "time_entries", force: :cascade do |t|
+    t.float "hours"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class TimeEntry < ApplicationRecord
+  def hours=(h)
+    super(h.is_a?(String) ? h.to_f : h)
+  end
+
+  def hours(unit = 1)
+    super()
+  end
+
+  def hours?(min)
+    min.is_a?(Integer) ? min : nil
+  end
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class TimeEntry < ApplicationRecord
+  def hours=: (untyped h) -> Float?
+  def hours: (?Integer unit) -> Float?
+  def hours?: (untyped min) -> Integer?
+end
+```
+
+## An alias of a predicate override reads the instance accessor, not a class method
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "versions", force: :cascade do |t|
+    t.boolean "prerelease"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Version < ApplicationRecord
+  def self.prerelease
+    where(prerelease: true)
+  end
+
+  def prerelease?
+    !!to_gem_version.prerelease?
+  end
+  alias prerelease prerelease?
+
+  def update_prerelease
+    self[:prerelease] = prerelease
+  end
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Version < ApplicationRecord
+  def self.prerelease: -> ActiveRecord::Relation[Version]
+  def prerelease?: -> untyped
+  def update_prerelease: -> bool
+  alias prerelease prerelease?
+end
+```
+
+## An untyped reader override reads the column type in the same file
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "settings", force: :cascade do |t|
+    t.text "value"
+  end
+end
+```
+
+```ruby
+class Setting < ApplicationRecord
+  def value
+    v = read_attribute(:value)
+    v = YAML.safe_load(v) if v.is_a?(String)
+    v
+  end
+
+  def same_file = value
+end
+```
+
+### result
+
+```rbs
+class Setting < ApplicationRecord
+  def value: -> untyped
+  def same_file: -> String?
+end
+```
+
 ## Treat a column named by an unknown macro as replaced
 
 ### update
