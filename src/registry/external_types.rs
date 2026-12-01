@@ -769,14 +769,23 @@ impl TypeRegistry {
             // A method from source (`belongs_to :user`, `enum :status`, a `def`) replaces the
             // schema column or foreign-key reader it redefines. A source method whose return is
             // unknown (`def name = super || ""` before the column is visible) keeps the column
-            // reader, which describes the same attribute with a type.
+            // reader, which describes the same attribute with a type. A column a DSL replaced
+            // (`serialize :settings`) takes its untyped accessors from the source.
+            let column_replaced = rbs_data
+                .cold()
+                .replaced_column_accessors
+                .iter()
+                .any(|column| {
+                    let name = method.name.as_str();
+                    name == column.as_str() || name.strip_suffix('=') == Some(column.as_str())
+                });
             let generated_slot =
                 data.method_index
                     .get(method.name.as_str())
                     .and_then(|slots| slots.get(method.is_singleton))
                     .filter(|&idx| {
                         !method.origin.is_rbs_file_source()
-                            && !matches!(method.raw_return_type, Type::Untyped)
+                            && (column_replaced || !matches!(method.raw_return_type, Type::Untyped))
                             && data.methods.get(idx).is_some_and(|existing| {
                                 existing.origin == MethodOrigin::SyntheticDsl
                             })

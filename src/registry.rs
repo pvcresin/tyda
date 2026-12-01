@@ -4637,9 +4637,7 @@ impl TypeRegistry {
                     return Some(method.raw_return_type.clone());
                 }
                 // A DSL that retyped the column (`serialize`) still says what is stored.
-                let retyped = self
-                    .generated_module_method_return(cls.as_str(), column, false)
-                    .filter(|ty| !matches!(ty, Type::Untyped));
+                let retyped = self.generated_module_method_return(cls.as_str(), column, false);
                 return Some(retyped.unwrap_or(accessor));
             }
             current = data.superclass.as_ref().map(|sc| {

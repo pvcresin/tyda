@@ -1890,6 +1890,29 @@ fn render_rails_project(files: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn untyped_serialize_declares_its_accessors_beside_a_schema_column() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"queries\" do |t|\n    t.text \"filters\"\n    t.text \"column_names\"\n    t.string \"name\"\n  end\nend\n",
+        ),
+        (
+            "app/models/query.rb",
+            "class Query < ApplicationRecord\n  serialize :filters\n  serialize :column_names\n  def column_names=(names)\n    super(names)\n  end\n  def use = [filters, name]\nend\n",
+        ),
+    ]);
+    for line in [
+        "  def filters: -> untyped\n",
+        "  def filters=: (untyped filters) -> untyped\n",
+        "  def column_names: -> untyped\n",
+        "  def column_names=: (untyped names) -> untyped\n",
+        "  def use: -> [untyped, String?]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
 fn untyped_reader_override_reads_the_column_type_in_every_file() {
     let stdout = render_rails_project(&[
         (

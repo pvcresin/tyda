@@ -602,20 +602,18 @@ impl<'a> InferenceEngine<'a> {
         if self.is_active_record_model_class(class_name) {
             // A coder without a declared type decodes values the writes here do not show.
             let attr_ivar = (!ty_is_unknown).then(|| format!("@{attr_name}"));
-            if !ty_is_unknown {
-                // The typed accessors replace the generated ones. Those can be copies from
-                // another registry, where a change in place is not a fact of this file.
-                self.registry
-                    .remove_generated_accessors(class_name, &attr_name);
-                // A `def` of the same name reaches the typed accessor with `super`.
-                self.registry.record_generated_module_methods(
-                    class_name,
-                    vec![
-                        ((Sym::new(&attr_name), false), ty.clone()),
-                        ((Sym::new(format!("{attr_name}=")), false), ty.clone()),
-                    ],
-                );
-            }
+            // The accessors replace the generated ones. Those can be copies from another
+            // registry, where a change in place is not a fact of this file.
+            self.registry
+                .remove_generated_accessors(class_name, &attr_name);
+            // A `def` of the same name reaches the accessor with `super`.
+            self.registry.record_generated_module_methods(
+                class_name,
+                vec![
+                    ((Sym::new(&attr_name), false), ty.clone()),
+                    ((Sym::new(format!("{attr_name}=")), false), ty.clone()),
+                ],
+            );
             self.register_typed_attribute_accessors_inner(
                 class_name, &attr_name, ty, loc, attr_ivar, true,
             );

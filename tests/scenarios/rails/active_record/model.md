@@ -1167,7 +1167,103 @@ class ApplicationRecord < ActiveRecord::Base
 end
 
 class Import < ApplicationRecord
+  def settings: -> untyped
+  def settings=: (untyped settings) -> untyped
   def a: -> untyped
+end
+```
+
+## An untyped serialized attribute keeps its accessors beside known columns
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "queries", force: :cascade do |t|
+    t.text "filters"
+    t.text "column_names"
+    t.string "name"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Query < ApplicationRecord
+  serialize :filters
+  serialize :column_names
+  serialize :options, Hash
+
+  def use = [filters, column_names, name, self[:filters]]
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Query < ApplicationRecord
+  def filters: -> untyped
+  def filters=: (untyped filters) -> untyped
+  def column_names: -> untyped
+  def column_names=: (untyped column_names) -> untyped
+  def options: -> untyped
+  def options=: (untyped options) -> untyped
+  def use: -> [untyped, untyped, String?, untyped]
+end
+```
+
+## A def after an untyped serialize replaces the accessor and super reaches serialize
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "queries", force: :cascade do |t|
+    t.text "filters"
+    t.text "column_names"
+    t.text "sort"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Query < ApplicationRecord
+  serialize :filters
+  serialize :column_names
+  serialize :sort
+
+  def column_names=(names)
+    super(names)
+  end
+
+  def filters = 1
+  def sort = super
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Query < ApplicationRecord
+  def filters: -> 1
+  def filters=: (untyped filters) -> untyped
+  def column_names: -> untyped
+  def column_names=: (untyped names) -> untyped
+  def sort: -> untyped
+  def sort=: (untyped sort) -> untyped
 end
 ```
 

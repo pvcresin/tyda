@@ -95,9 +95,10 @@ impl<'a> InferenceEngine<'a> {
             .generated_module_method_return(class_name, setter_name, false)
             .is_some()
         {
-            if let Some(generated_getter_type) =
-                self.registry
-                    .generated_module_method_return(class_name, getter_name, false)
+            if let Some(generated_getter_type) = self
+                .registry
+                .generated_module_method_return(class_name, getter_name, false)
+                .filter(|ty| !matches!(ty, Type::Untyped))
             {
                 self.registry.update_method_param_default_type(
                     class_name,
