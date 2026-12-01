@@ -6302,7 +6302,8 @@ impl TypeRegistry {
             let mut part = part;
             while let Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) = part
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) = part
             {
                 part = inner;
             }
@@ -8831,7 +8832,8 @@ impl TypeRegistry {
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => {
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => {
                 *subject.as_ref() == Type::Untyped || Self::is_projection_of_unknown(subject)
             }
             Type::SplatRef(parts) => match parts.as_ref() {
@@ -8983,7 +8985,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 self.collect_deferred_receiver_classes(inner, classes);
             }
             Type::SplatRef(parts) => {
@@ -9302,6 +9305,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
             | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject)
             | Type::SplatRef(subject) => contains(subject),
             Type::DeferredSafeNavigation(receiver, result)
             | Type::BlockCallRef(receiver, result) => contains(receiver) || contains(result),
@@ -9515,6 +9519,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => Self::type_contains_subclass_ref_candidate(inner),
             Type::Proc(proc_type) => {
                 Self::type_contains_subclass_ref_candidate(&proc_type.return_type)
@@ -9591,12 +9596,14 @@ impl TypeRegistry {
             ),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = self.resolve_subclass_refs_in_type(inner);
                 let projection = match ty {
                     Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                     Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                     Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                    Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                     _ => unreachable!(),
                 };
                 projection.unwrap_or(Type::Bot)
@@ -10022,7 +10029,8 @@ impl TypeRegistry {
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => Self::global_type_contains_ref(subject),
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::global_type_contains_ref(subject),
             Type::SplatRef(_) => true,
             _ => false,
         }
@@ -10042,6 +10050,7 @@ impl TypeRegistry {
                 | Type::TruthyProjection(..)
                 | Type::FalsyProjection(..)
                 | Type::NonNilProjection(..)
+                | Type::OrWriteReader(..)
         )
     }
 
@@ -10189,7 +10198,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 self.is_own_ivar_read(class_name, is_singleton, ivar, inner)
             }
             _ => false,
@@ -10222,6 +10232,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => reads(inner),
             Type::Hash(key, value) => {
                 key.as_deref().is_some_and(reads) || value.as_deref().is_some_and(reads)
@@ -11122,6 +11133,10 @@ impl TypeRegistry {
                 let resolved_inner = self.resolve_param_refs_from_resolved(inner, params);
                 Type::project_non_nil(&resolved_inner)
             }
+            Type::OrWriteReader(inner) => {
+                let resolved_inner = self.resolve_param_refs_from_resolved(inner, params);
+                Type::project_or_write_reader(&resolved_inner).unwrap_or(Type::Bot)
+            }
             _ => ty.clone(),
         }
     }
@@ -11168,6 +11183,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(..)
             | Type::FalsyProjection(..)
             | Type::NonNilProjection(..)
+            | Type::OrWriteReader(..)
             | Type::SplatRef(_) => true,
             Type::Union(parts) | Type::Intersection(parts) => parts
                 .iter()
@@ -11768,7 +11784,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = self.resolve_deferred_refs_depth(
                     class_name,
                     singleton_context,
@@ -11781,6 +11798,7 @@ impl TypeRegistry {
                     Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                     Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                     Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                    Type::OrWriteReader(_) => Type::settle_or_write_reader(&resolved_inner),
                     _ => unreachable!(),
                 };
                 // An ivar resolves to its stored value, which can itself be a reference; the
@@ -11880,6 +11898,7 @@ impl TypeRegistry {
                         Type::TruthyProjection(_)
                             | Type::FalsyProjection(_)
                             | Type::NonNilProjection(_)
+                            | Type::OrWriteReader(_)
                     )
                 });
                 let resolved: Vec<Type> = parts
@@ -12057,7 +12076,8 @@ impl TypeRegistry {
             let mut part = part;
             while let Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) = part
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) = part
             {
                 part = inner;
             }
@@ -12603,6 +12623,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(..)
             | Type::FalsyProjection(..)
             | Type::NonNilProjection(..)
+            | Type::OrWriteReader(..)
             | Type::DeferredSafeNavigation(..)
             | Type::BlockCallRef(..) => false,
             Type::MethodReturnRef(..) => !resolve_method_return_refs,
@@ -12671,6 +12692,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => Self::type_contains_receiver_method_ref(inner, method_name),
             Type::Proc(proc_type) => {
                 Self::type_contains_receiver_method_ref(&proc_type.return_type, method_name)
@@ -12935,7 +12957,8 @@ impl TypeRegistry {
             }))),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner =
                     self.resolve_call_site_type_from_caller_context(call_site, inner, visiting);
                 if Self::type_contains_param_ref(&resolved_inner)
@@ -12949,6 +12972,7 @@ impl TypeRegistry {
                         Type::NonNilProjection(_) => {
                             Type::NonNilProjection(Box::new(resolved_inner))
                         }
+                        Type::OrWriteReader(_) => Type::OrWriteReader(Box::new(resolved_inner)),
                         _ => unreachable!(),
                     }
                 } else {
@@ -12956,6 +12980,7 @@ impl TypeRegistry {
                         Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                         Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                         Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                        Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                         _ => unreachable!(),
                     };
                     projected.unwrap_or(Type::Bot)
@@ -14127,6 +14152,7 @@ impl TypeRegistry {
             Type::TruthyProjection(inner) => Type::TruthyProjection(Box::new(recurse(inner))),
             Type::FalsyProjection(inner) => Type::FalsyProjection(Box::new(recurse(inner))),
             Type::NonNilProjection(inner) => Type::NonNilProjection(Box::new(recurse(inner))),
+            Type::OrWriteReader(inner) => Type::OrWriteReader(Box::new(recurse(inner))),
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(recurse(inner)))),
             Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(recurse))),
             other => other.map_children(recurse),
@@ -15365,7 +15391,9 @@ impl TypeRegistry {
             Type::TruthyProjection(inner) | Type::FalsyProjection(inner) => {
                 Self::type_contains_param_ref(inner)
             }
-            Type::NonNilProjection(inner) => Self::type_contains_param_ref(inner),
+            Type::NonNilProjection(inner) | Type::OrWriteReader(inner) => {
+                Self::type_contains_param_ref(inner)
+            }
             Type::Proc(proc_type) => Self::type_contains_param_ref(&proc_type.return_type),
             _ => false,
         }
@@ -15703,7 +15731,8 @@ impl TypeRegistry {
             // later pass can resolve it.
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved = recur(inner);
                 if Self::type_contains_untyped_member(&resolved)
                     || !Self::is_concrete_for_global_resolve(&resolved)

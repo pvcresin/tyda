@@ -483,6 +483,7 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
         | Type::TruthyProjection(_)
         | Type::FalsyProjection(_)
         | Type::NonNilProjection(_)
+        | Type::OrWriteReader(_)
         | Type::DeferredSafeNavigation(..)
         | Type::SafeNavigationReceiver => CoverageLevel::Untyped,
         Type::ParamRef(_) | Type::KeywordParamRef(_) => {

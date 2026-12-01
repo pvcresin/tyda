@@ -29,7 +29,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => Self::type_contains_call_site_param_ref(subject),
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::type_contains_call_site_param_ref(subject),
             Type::ReceiverMethodRef(receiver_type, _) => {
                 Self::type_contains_call_site_param_ref(receiver_type)
             }

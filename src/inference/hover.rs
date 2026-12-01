@@ -232,6 +232,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::TruthyProjection(_)
                 | Type::FalsyProjection(_)
                 | Type::NonNilProjection(_)
+                | Type::OrWriteReader(_)
         )
     }
 
@@ -4031,7 +4032,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = self.resolve_type_for_hover_with_context(
                     inner,
                     class_context,
@@ -4043,6 +4045,7 @@ impl<'a> InferenceEngine<'a> {
                     Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                     Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                     Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                    Type::OrWriteReader(_) => Type::settle_or_write_reader(&resolved_inner),
                     _ => unreachable!(),
                 };
                 // An ivar resolves to its stored value, which can itself be a reference; the
@@ -4602,7 +4605,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
-            | Type::NonNilProjection(_) => true,
+            | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_) => true,
             Type::Union(parts) | Type::Intersection(parts) | Type::Tuple(parts) => {
                 parts.iter().any(Self::type_contains_hover_ref)
             }

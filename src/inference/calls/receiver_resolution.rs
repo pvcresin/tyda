@@ -89,6 +89,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::TruthyProjection(_)
                 | Type::FalsyProjection(_)
                 | Type::NonNilProjection(_)
+                | Type::OrWriteReader(_)
         )
     }
 
@@ -229,7 +230,8 @@ impl<'a> InferenceEngine<'a> {
                 | Type::ReceiverMethodRef(inner, _)
                 | Type::TruthyProjection(inner)
                 | Type::FalsyProjection(inner)
-                | Type::NonNilProjection(inner) => collect_params(inner, positional, keywords),
+                | Type::NonNilProjection(inner)
+                | Type::OrWriteReader(inner) => collect_params(inner, positional, keywords),
                 Type::DeferredSafeNavigation(receiver, result)
                 | Type::BlockCallRef(receiver, result) => {
                     collect_params(receiver, positional, keywords);
@@ -385,6 +387,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => contains(inner),
             Type::Hash(key, value) => {
                 key.as_deref().is_some_and(contains) || value.as_deref().is_some_and(contains)
@@ -415,7 +418,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => Self::type_contains_method_reference(inner),
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => Self::type_contains_method_reference(inner),
             Type::DeferredSafeNavigation(receiver, _) => {
                 Self::type_contains_method_reference(receiver)
             }
@@ -442,7 +446,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::SplatRef(inner)
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => Self::type_waits_on_method_return(inner),
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => Self::type_waits_on_method_return(inner),
             Type::Hash(key, value) => [key, value]
                 .into_iter()
                 .flatten()

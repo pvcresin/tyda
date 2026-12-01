@@ -442,7 +442,9 @@ impl<'a> InferenceEngine<'a> {
                 Type::MethodReturnRef(..)
                 | Type::ReceiverMethodRef(..)
                 | Type::BlockCallRef(..) => true,
-                Type::TruthyProjection(inner) | Type::NonNilProjection(inner) => is_call(inner),
+                Type::TruthyProjection(inner)
+                | Type::NonNilProjection(inner)
+                | Type::OrWriteReader(inner) => is_call(inner),
                 _ => false,
             }
         }
