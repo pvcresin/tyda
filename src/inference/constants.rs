@@ -1137,19 +1137,24 @@ impl<'a> InferenceEngine<'a> {
             .is_some_and(|(owner, owner_is_singleton)| {
                 // Only methods every class gets wait; an ancestor the class's own RBS
                 // declares (`extend Enumerable`) answers.
-                matches!(
-                    owner.as_str(),
-                    "Module" | "Class" | "Object" | "Kernel" | "BasicObject"
-                ) && self
-                    .registry
-                    .lookup_method_def(owner, method_name, *owner_is_singleton)
-                    .is_some_and(|method| method.origin.is_rbs_file_source())
+                Self::every_class_has_owner(owner.as_str())
+                    && self
+                        .registry
+                        .lookup_method_def(owner, method_name, *owner_is_singleton)
+                        .is_some_and(|method| method.origin.is_rbs_file_source())
             })
+    }
+
+    pub(in crate::inference) fn every_class_has_owner(owner: &str) -> bool {
+        matches!(
+            owner,
+            "Module" | "Class" | "Object" | "Kernel" | "BasicObject"
+        )
     }
 
     /// Another source declares this nested class or module. Its body is merged only later,
     /// so the name is all this file knows.
-    fn is_other_source_namespace(&self, name: &str) -> bool {
+    pub(in crate::inference) fn is_other_source_namespace(&self, name: &str) -> bool {
         self.registry.source_declares_namespace(name)
             || self
                 .external_rbs

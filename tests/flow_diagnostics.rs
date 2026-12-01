@@ -2090,6 +2090,52 @@ fn instance_variable_receiver_picks_the_operator_overload_by_argument() {
 }
 
 #[test]
+fn deferred_call_keeps_the_return_that_only_a_block_overload_changes() {
+    let source = concat!(
+        "class Parser\n",
+        "  def process(line)\n",
+        "    case line\n",
+        "    when /^resource/ then start(line)\n",
+        "    end\n",
+        "  end\n",
+        "  def start(line)\n",
+        "    line.match(/\"(\\w+)\"/).captures\n",
+        "  end\n",
+        "end\n",
+    );
+    // `String#match` returns `MatchData?` whatever its argument is; only the overload that
+    // takes a block returns something else.
+    for compact in [false, true] {
+        assert_eq!(
+            missing_methods_in(source, compact),
+            vec![(8, "NilClass#captures".to_string())],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn indexed_instance_variable_read_waits_for_elements_written_later() {
+    let source = concat!(
+        "class Ticks\n",
+        "  def initialize\n",
+        "    @log = [0] * 11\n",
+        "  end\n",
+        "  def tick(clock)\n",
+        "    previous = @log[0]\n",
+        "    @log[0] = clock.now\n",
+        "    previous + 1\n",
+        "  end\n",
+        "end\n",
+    );
+    // `@log` holds an unknown element once `tick` writes it, so the read is not `Integer?`.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
+    }
+}
+
+#[test]
 fn known_issue_pathname_expand_path_rejects_a_pathname_directory() {
     let source = concat!(
         "require \"pathname\"\n",

@@ -708,3 +708,55 @@ class Calendar
   def shifted: -> Date
 end
 ```
+
+## An instance variable receiver picks the numeric overload by argument
+
+### update
+
+```ruby
+class Gauge
+  def initialize
+    @level = 0
+  end
+
+  def scaled = @level * 256
+  def ratio = @level * 0.5
+end
+```
+
+### result
+
+```rbs
+class Gauge
+  def initialize: -> void
+  def scaled: -> Integer
+  def ratio: -> Float
+end
+```
+
+## An indexed instance variable read waits for elements written later
+
+### update
+
+```ruby
+class Ticks
+  def initialize
+    @log = [0] * 11
+  end
+
+  def tick(clock)
+    previous = @log[0]
+    @log[0] = clock.now
+    previous + 1
+  end
+end
+```
+
+### result
+
+```rbs
+class Ticks
+  def initialize: -> void
+  def tick: (untyped clock) -> untyped
+end
+```

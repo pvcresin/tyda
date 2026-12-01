@@ -772,9 +772,16 @@ impl<'a> InferenceEngine<'a> {
             {
                 break 'recv wrap(result);
             }
-            // The resolved receiver picks its overload by argument, as a known receiver does.
-            if effective_receiver != *safe_nav_receiver_type
-                && let Some(overload_result) = self.resolve_overloaded_call(
+            let resolved =
+                self.resolve_method_on_call(&effective_receiver, method_name, &call_node);
+            // The lookup above reads the first RBS overload. The arguments pick the overload
+            // when they can, as they do for a receiver known from the start.
+            let resolved = if effective_receiver != *safe_nav_receiver_type
+                && Self::is_concrete(&effective_receiver)
+                && resolved != Type::Untyped
+                && Self::is_concrete(&resolved)
+                && !self.type_may_have_source_method(&effective_receiver, method_name, scope)
+                && let Some(by_arguments) = self.resolve_overloaded_call(
                     &call_node,
                     &effective_receiver,
                     method_name,
@@ -787,11 +794,12 @@ impl<'a> InferenceEngine<'a> {
                             &arg_state.call_kw_arg_types_for_generic,
                         )),
                 )
+                && by_arguments != Type::Untyped
             {
-                break 'recv wrap(overload_result);
-            }
-            let resolved =
-                self.resolve_method_on_call(&effective_receiver, method_name, &call_node);
+                by_arguments
+            } else {
+                resolved
+            };
             let resolved = if call_node.block().is_some() {
                 self.block_overload_return_for_enumerator(
                     &effective_receiver,

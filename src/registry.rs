@@ -8747,6 +8747,7 @@ impl TypeRegistry {
 
     /// Whether a call whose arguments are unknown has an unknown return: every RBS overload
     /// takes an argument, so the call had one, and the overloads give different returns.
+    /// An overload that requires a block returns what the block gives, so it is not compared.
     pub(crate) fn return_needs_unknown_arguments(
         &self,
         class_name: &str,
@@ -8765,13 +8766,23 @@ impl TypeRegistry {
         else {
             return false;
         };
-        let overloads = &method.rbs_method_types;
+        let overloads: Vec<&rbs_ir::MethodType> = method
+            .rbs_method_types
+            .iter()
+            .filter(|overload| overload.block.as_ref().is_none_or(|block| !block.required))
+            .collect();
+        let Some((first, rest)) = overloads.split_first() else {
+            return false;
+        };
+        let first_return = Self::rbs_return_without_nil(&first.function_type.return_type);
         overloads.iter().all(|overload| {
             let ft = &overload.function_type;
             !ft.required_positionals.is_empty()
                 || !ft.trailing_positionals.is_empty()
                 || !ft.required_keywords.is_empty()
-        }) && Self::rbs_overload_returns_disagree(overloads)
+        }) && rest.iter().any(|overload| {
+            Self::rbs_return_without_nil(&overload.function_type.return_type) != first_return
+        })
     }
 
     fn rbs_overload_returns_disagree(overloads: &[rbs_ir::MethodType]) -> bool {
