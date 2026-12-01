@@ -9794,14 +9794,34 @@ impl TypeRegistry {
         children
     }
 
+    /// The instance methods of `classes` whose (class, method) key passes `keep`. Walks only
+    /// those classes, as a file's analysis also holds the whole workspace's sets.
+    fn methods_of_classes_in(
+        &self,
+        classes: &FxHashSet<Sym>,
+        keep: impl Fn(&(Sym, Sym)) -> bool,
+    ) -> Vec<(Sym, Sym)> {
+        classes
+            .iter()
+            .filter_map(|class_name| {
+                self.class_data
+                    .get(class_name)
+                    .map(|data| (*class_name, data))
+            })
+            .flat_map(|(class_name, data)| {
+                data.methods
+                    .iter()
+                    .filter(|method| !method.is_singleton)
+                    .map(move |method| (class_name, method.name))
+            })
+            .filter(|key| keep(key))
+            .collect()
+    }
+
     /// The abstract methods (`note_abstract_method`) of `classes`, in a stable order.
     pub(crate) fn abstract_methods_of(&self, classes: &FxHashSet<Sym>) -> Vec<(Sym, Sym)> {
-        let mut methods: Vec<(Sym, Sym)> = self
-            .abstract_methods
-            .iter()
-            .filter(|(class_name, _)| classes.contains(class_name))
-            .copied()
-            .collect();
+        let mut methods: Vec<(Sym, Sym)> =
+            self.methods_of_classes_in(classes, |key| self.abstract_methods.contains(key));
         methods.sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
         });
@@ -9840,12 +9860,8 @@ impl TypeRegistry {
     /// return, the return of the definitions that replace the abstract method. A file snapshot
     /// keeps only its own classes, so the result is kept before the replacing classes go.
     pub(crate) fn settle_abstract_self_call_returns(&mut self, classes: &FxHashSet<Sym>) {
-        let mut keys: Vec<(Sym, Sym)> = self
-            .tail_self_calls
-            .keys()
-            .filter(|(class_name, _)| classes.contains(class_name))
-            .copied()
-            .collect();
+        let mut keys: Vec<(Sym, Sym)> =
+            self.methods_of_classes_in(classes, |key| self.tail_self_calls.contains_key(key));
         keys.sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
         });
@@ -9960,20 +9976,25 @@ impl TypeRegistry {
         if self.void_when_unknown_returns.is_empty() {
             return;
         }
-        let classes: Option<FxHashSet<Sym>> = classes.map(|names| names.iter().copied().collect());
-        let voids: Vec<(Sym, Sym)> = self
-            .void_when_unknown_returns
-            .iter()
-            .filter(|(class_name, _)| classes.as_ref().is_none_or(|set| set.contains(class_name)))
-            .filter(|&&(class_name, method_name)| {
-                let Some(method) = self
-                    .class_data
-                    .get(&class_name)
-                    .and_then(|data| Self::method_for_lookup_kind(data, &method_name, Some(false)))
-                else {
-                    return false;
-                };
-                method.origin.is_user_source()
+        let candidates: Vec<(Sym, Sym)> = match classes {
+            Some(names) => {
+                let names: FxHashSet<Sym> = names.iter().copied().collect();
+                self.methods_of_classes_in(&names, |key| {
+                    self.void_when_unknown_returns.contains(key)
+                })
+            }
+            None => self.void_when_unknown_returns.iter().copied().collect(),
+        };
+        let voids: Vec<(Sym, Sym)> =
+            candidates
+                .iter()
+                .filter(|&&(class_name, method_name)| {
+                    let Some(method) = self.class_data.get(&class_name).and_then(|data| {
+                        Self::method_for_lookup_kind(data, &method_name, Some(false))
+                    }) else {
+                        return false;
+                    };
+                    method.origin.is_user_source()
                     && method.attr_ivar.is_none()
                     && !method.has_annotation()
                     // A `bot` ending in an abstract method renders the replacing definitions.
@@ -9984,9 +10005,9 @@ impl TypeRegistry {
                         .return_type
                         .to_string()
                         == "untyped"
-            })
-            .copied()
-            .collect();
+                })
+                .copied()
+                .collect();
         if voids.is_empty() {
             return;
         }
