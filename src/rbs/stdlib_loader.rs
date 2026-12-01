@@ -506,17 +506,33 @@ impl LazyRbsLoader {
         let paths = self.class_to_files.get(class_name)?;
         let mut shape = TypeRegistry::new();
         let mut merged = false;
+        let mut core_superclasses: FxHashSet<&str> = FxHashSet::default();
         for path in paths {
             let registry = self.load_file_registry(path);
             if registry.class_data_for(class_name).is_some()
                 || registry.type_aliases().contains_key(class_name)
             {
+                if !self.stdlib_paths.contains(path) {
+                    core_superclasses.extend(
+                        CORE_OWNED_CLASSES
+                            .iter()
+                            .copied()
+                            .filter(|core_class| registry.get_superclass(core_class).is_some()),
+                    );
+                }
                 shape.merge_stdlib_rbs_registry(&registry);
                 merged = true;
             }
         }
         if !merged {
             return None;
+        }
+        // A stdlib file that extends a core class must not give it a superclass the core
+        // declaration lacks: the header would change with whether this class happened to load.
+        for core_class in CORE_OWNED_CLASSES {
+            if *core_class != class_name && !core_superclasses.contains(*core_class) {
+                shape.clear_superclass(core_class);
+            }
         }
         crate::rbs::import::finalize_pending_method_aliases(&mut shape);
         shape.shrink_to_fit_after_compact();
@@ -1756,6 +1772,43 @@ mod tests {
             registry.lookup_method_return_type("Time", "httpdate"),
             Some(crate::types::Type::String)
         );
+    }
+
+    #[test]
+    fn a_stdlib_class_file_gives_a_core_class_no_superclass_the_core_lacks() {
+        let dir = tempdir().expect("tempdir");
+        let vendor = dir.path().join("vendor").join("rbs");
+        let core_dir = vendor.join("core");
+        let csv_dir = vendor.join("stdlib").join("csv").join("0");
+        std::fs::create_dir_all(&core_dir).expect("mkdir core");
+        std::fs::create_dir_all(&csv_dir).expect("mkdir csv");
+        std::fs::write(
+            core_dir.join("array.rbs"),
+            "class Array[unchecked out E]\nend\n",
+        )
+        .expect("write core array");
+        std::fs::write(
+            core_dir.join("exception.rbs"),
+            "class Exception\n  def message: () -> String\nend\nclass StandardError < Exception\nend\n",
+        )
+        .expect("write core exception");
+        std::fs::write(
+            csv_dir.join("csv.rbs"),
+            "class CSV < Object\nend\nclass Array[unchecked out E] < Object\n  def to_csv: () -> String\nend\n",
+        )
+        .expect("write csv");
+
+        let loader = LazyRbsLoader::for_ruby_version(vendor, RubyVersion::new(3, 4, 0));
+        for order in [["Array", "CSV"], ["CSV", "Array"]] {
+            let mut registry = TypeRegistry::new();
+            for class_name in order {
+                assert!(loader.merge_class_into(class_name, &mut registry));
+            }
+            assert_eq!(registry.get_superclass("Array"), None, "{order:?}");
+        }
+        let mut registry = TypeRegistry::new();
+        assert!(loader.merge_class_into("Exception", &mut registry));
+        assert_eq!(registry.get_superclass("StandardError"), Some("Exception"));
     }
 
     #[test]

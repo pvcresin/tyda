@@ -1,0 +1,54 @@
+# Known Issues / Collection Mutation
+
+## Iterating an array joined around an untyped part keeps only the last literal
+
+### update
+
+```ruby
+class Order
+  def columns(more)
+    columns = ["type"] + more + ["last"]
+    columns.each { |field| field }
+  end
+end
+```
+
+### result
+
+```rbs
+class Order
+  def columns: (untyped more) -> Array[untyped]
+end
+```
+
+## A block over a parameter whose callers pass another method's return keeps untyped elements
+
+### update
+
+```ruby
+class Cli
+  def parse(argv) = argv.map(&:to_s)
+
+  def run(argv)
+    collect(parse(argv))
+  end
+
+  def collect(args)
+    names = []
+    args.each { |arg| names << arg }
+    names
+  end
+end
+
+Cli.new.run(["a"])
+```
+
+### result
+
+```rbs
+class Cli
+  def parse: (Array[String] argv) -> Array[String]
+  def run: (Array[String] argv) -> Array[String]
+  def collect: (Array[String] args) -> Array[String]
+end
+```

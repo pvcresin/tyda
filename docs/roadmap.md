@@ -52,11 +52,12 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 
 ## 中
 
+- [ ] block の値を返す ActiveRecord の API（`transaction`、`with_lock`、`connected_to_many`、`with_connection` など）も `connected_to` と同じく block の値を返すようにする。今は `untyped`
 - [ ] Concern の includer 依存 DSL を拡張する（schema fallback、Devise、AMS など）
 - [ ] 大規模 Rails での `--diagnostics` context scan を高速化する
 - [ ] block callback の副作用解析を一般化し、外側で nil check 済みのivarがcallback内で誤って `nil` と診断されるケースを見直す（Redmine `Attachment#files_to_final_location` の `sha.update(@temp_file)`）。実際のmutationは引き続きnarrowingを無効化し、クラス・メソッド固有の例外は追加しない
 - [ ] CLI のファイル単位推論で、後のファイルに依存する型を遅延参照として保ち、全体の集約後に解決する。別ファイルの model への `find(1)` が `untyped` になる、後のファイルで定義されるクラスの `when` が引数を `untyped` にする、concern の `included` で定義した scope を別ファイルの model から呼ぶと `ActiveRecord::Relation[self]` が残る、の3件（`known_issue_concern_scope_keeps_self_across_files`）（`tests/cli.rs` の `when_with_class_from_later_file_does_not_leak_other_arguments`）。シナリオ runner は他ファイルを先に解析するため、CLI でのみ再現する
-- [ ] CLI と scenario runner の結果をそろえる。単一ファイルでも `*args` の要素、class 内の再帰が CLI だけ `untyped` になり、別ファイルの値の定数（`LIMIT = 5`）をメソッドから参照するとディレクトリ指定の CLI で `untyped` になる（定数への代入 `MAX = LIMIT` は統合後に解決する）。引数で受け取った receiver への setter 呼び出し（`conn.session = self`）も CLI だけ ivar に届かず、reader が `nil` になる（`tests/cli.rs` の `known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar`）。scenario は CLI 経路を確かめないため、両経路を比べる仕組みも用意する
+- [ ] CLI と scenario runner の結果をそろえる。単一ファイルでも `*args` の要素、class 内の再帰が CLI だけ `untyped` になり、別ファイルの値の定数（`LIMIT = 5`）をメソッドから参照するとディレクトリ指定の CLI で `untyped` になる（定数への代入 `MAX = LIMIT` は統合後に解決する）。引数で受け取った receiver への setter 呼び出し（`conn.session = self`）も CLI だけ ivar に届かず、reader が `nil` になる（`tests/cli.rs` の `known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar`）。引数を返すメソッドに分からない値を渡す呼び出し元は、別ファイルなら CLI で `untyped` になるが、同じファイル内と表示経路では他の呼び出し元の引数の型を受け取る（`known-issues/param_inference.md`）。別ファイルの `initialize` で `[]` を入れた ivar への `<<` も CLI だけ記録されず、reader が `[ ]` のままになる（`known_issue_append_to_an_initialize_array_ivar_from_another_file_is_lost`。scenario runner は同じファイル内と同じ `[1]` を返す。class instance variable は統合後に反映済み）。block で `untyped` の要素を追加した配列を、block の後で要素のある配列と合流させたり `first` で読んだりすると、CLI だけ `untyped` が落ちて呼び出し側の型で推論し直さない（`tests/cli.rs` の `known_issue_array_a_block_filled_drops_elements_typed_by_callers`）。scenario は CLI 経路を確かめないため、両経路を比べる仕組みも用意する
 - [ ] Ruby の意味論どおり、未初期化の ivar の値に `nil` を含める。`initialize` のすべての経路（class instance variable は class body）で代入される ivar だけを非 nil とし、それ以外の reader と参照は `T?` にする。この `nil` による `missing_method` は除外せずに報告する。意図して使う箇所は `# tyda: ignore[missing_method]` で抑制する。既存 scenario の期待値も合わせて直す（`known-issues/ruby_methods.md`、`ruby/variable/instance.md` の known issue）
 - [ ] TODO: 未初期化の ivar に由来する `nil` 診断の重さを検討する（他の `nil` と severity を分けて warning にするか、など）
 - [ ] 保存前の ActiveRecord model を推論で区別する。既定は tapioca・rbs_rails と同じく保存済みで valid な model の契約とし、`null: false` のカラムと必須の `belongs_to` は非 nil にする。そのうえで `find` / `where` / association から来た値は非 nil のまま、`new` / `build` から来てまだ保存していない値だけカラムと association を `nil` を含む型にする。値の出どころを追えない RBI 生成ツールは全体を nilable にする設定（tapioca の `ActiveRecordColumnTypes`）しか持てないが、Tyda は推論で実際に危ない箇所だけを捉える。全体を切り替える設定は、要望が出るまで追加しない
@@ -93,6 +94,14 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 
 - [ ] demand-driven receiver post-pass を再評価する
 - [ ] method-return-ref の依存グラフを SCC 単位で解き、収束しない循環を `untyped` にする方式を再考する
+- [ ] method-return-ref の解決（`resolve_global_refs`）から深さ 12 の上限を外す。上限を外すと循環の中の結果を memo できず、gitlab の round が 0.3 秒から 5 秒になる。循環に依存する結果を、依存先が解決中の間だけ再利用する memo が要る（`TYDA_GUARD_STATS` の `GlobalRefDepth`）
+- [ ] `--diagnostics` が、同じクラスの receiver を通る再帰を block の中に複数持つ method で終わらない（main でも同じ。`case tree when Hash then tree.map { serializer.walk(...) } when Array then tree.flat_map { serializer.walk(...) } else serializer.represent(tree) end` の形で、25 行の入力が 25 秒を超える）。遅延参照の解決が caller 文脈へ入るたびに memo と解決中集合を空から作り直すため、文脈をまたぐ循環を検出できない。解決中集合を入れ子の解決で共有する
+- [ ] ivar や attribute reader の条件による絞り込みで、別メソッドの引数への参照を含む型やまだ `untyped` の型を遅延参照として後ろへ送る。先に call site ごとの引数の境界を残す必要がある（今は呼び出し元メソッド単位でまとめるため、後で `untyped` に解決された引数が他の呼び出しの証拠を消す）。今は別メソッドの引数への参照を読む側で束縛してしまう（`known-issues/param_inference.md`）
+- [ ] 一つの引数の型が `untyped | T`（`find_options&.dup || {}` を返すメソッドの呼び出しなど）のとき、引数の型を `untyped` にする。今は `untyped` の部分が落ちて `T` だけが引数の証拠になる（`known-issues/param_inference.md`）
+- [ ] receiver を通る再帰のうち、引数付きの呼び出しを挟むもの（`@parent.level + 1`、`@parent.path + [@name]`）を解く。遅延参照は引数を持たないため、戻り値の位置の循環しか落とせない。反復で最小不動点を求める
+- [ ] batch resolution を読み込み順に依存しない形にする。解決は `raw_return_type` を上書きするので、後から読み込んだ stdlib 宣言では取り戻せない結果がある（宣言を解決前に一括で読み込むと、改善と悪化の両方が出る）。元の型と解決済みの型を分けて持ち、宣言が増えたら元の型から解き直す
+- [ ] 解決後に stdlib 宣言が増えたときの全クラス再解決をなくす（gitlab/app で約 0.13 秒、`TYDA_RESOLUTION_TIMING` の `stdlib-declarations`）。新しい宣言に依存する slot だけを解き直す
+- [ ] instance 変数に入れた別ファイルの戻り値への引数付き呼び出し（`@count = Counter.count; @count + 4`）を再推論する（`tests/cli.rs` の known issue）
 - [ ] `DirtyPattern`、`CallSiteStore`、LSP scan state を段階的に整理する
 
 個別 repository の runtime DSL 登録（Redmine など）は対象外。型が必要な場合は外部 RBS / RBI

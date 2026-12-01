@@ -1036,3 +1036,32 @@ fn known_issue_keyword_defaults_from_two_other_readers_grow_exponentially() {
         "known issue fixed (ratio {ratio:.1}); move keyword_defaults_from_two_other_readers into the corpus"
     );
 }
+
+/// `depth` nested `n.times` blocks around one statement.
+fn nested_block_calls(depth: usize) -> String {
+    let mut src = String::from("class C\n  def m(n)\n");
+    for level in 0..depth {
+        src.push_str(&format!(
+            "{}n.times do |i{level}|\n",
+            "  ".repeat(level + 2)
+        ));
+    }
+    src.push_str(&format!("{}n += i0\n", "  ".repeat(depth + 2)));
+    for level in (0..depth).rev() {
+        src.push_str(&format!("{}end\n", "  ".repeat(level + 2)));
+    }
+    src.push_str("  end\nend\nC.new.m(1)\n");
+    src
+}
+
+#[test]
+fn known_issue_nested_block_calls_grow_exponentially() {
+    let ratio = growth_ratio(nested_block_calls(3), nested_block_calls(11));
+    // Known issue: a block call statement is walked once for its value and once more for its
+    // effects on the enclosing scope, and both walks repeat this for the blocks inside, so each
+    // level about doubles the work. Linear growth would keep this ratio near 3.
+    assert!(
+        ratio > 30.0,
+        "known issue fixed (ratio {ratio:.1}); move nested_block_calls into the corpus"
+    );
+}

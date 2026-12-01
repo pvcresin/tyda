@@ -506,6 +506,7 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
                 CoverageLevel::Untyped
             }
         }
+        Type::BlockCallRef(call, _) => type_level(call, class_context, method_context),
         Type::ReceiverMethodRef(receiver, _) => {
             match type_level(receiver, class_context, method_context) {
                 CoverageLevel::Unknown => CoverageLevel::Unknown,

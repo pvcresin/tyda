@@ -122,7 +122,7 @@ fn type_references<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
         Type::Proc(proc_type) => type_references(&proc_type.return_type, out),
         Type::ReceiverMethodRef(recv, _) => type_references(recv, out),
         Type::MethodReturnRef(class, _) => out.push(class.as_str()),
-        Type::DeferredSafeNavigation(receiver, result) => {
+        Type::DeferredSafeNavigation(receiver, result) | Type::BlockCallRef(receiver, result) => {
             type_references(receiver, out);
             type_references(result, out);
         }
@@ -149,7 +149,7 @@ fn typed_edges<'a>(ty: &'a Type, kind: DepEdgeKind, out: &mut Vec<(&'a str, DepE
                 typed_edges(part, kind, out);
             }
         }
-        Type::DeferredSafeNavigation(receiver, result) => {
+        Type::DeferredSafeNavigation(receiver, result) | Type::BlockCallRef(receiver, result) => {
             typed_edges(receiver, kind, out);
             typed_edges(result, kind, out);
         }

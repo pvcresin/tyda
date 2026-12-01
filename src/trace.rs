@@ -155,6 +155,7 @@ pub fn record_call_site(receiver_class: &str, site: &CallSite) {
 fn has_ref(ty: &Type) -> bool {
     match ty {
         Type::MethodReturnRef(..)
+        | Type::BlockCallRef(..)
         | Type::ReceiverMethodRef(..)
         | Type::IvarRef(_)
         | Type::GlobalVariableRef(_) => true,
@@ -249,6 +250,12 @@ fn write_symbolic(ty: &Type, out: &mut String) {
         Type::IvarRef(name) => out.push_str(&format!("<{name}>")),
         Type::GlobalVariableRef(name) => out.push_str(&format!("<{name}>")),
         Type::MethodReturnRef(owner, method) => out.push_str(&format!("<{owner}#{method}>")),
+        Type::BlockCallRef(call, block) => {
+            write_symbolic(call, out);
+            out.push_str(" { -> ");
+            write_symbolic(block, out);
+            out.push_str(" }");
+        }
         Type::ReceiverMethodRef(receiver, method) => {
             out.push('<');
             write_symbolic(receiver, out);
@@ -522,6 +529,10 @@ impl Emitter<'_> {
             Type::MethodReturnRef(class, method) => {
                 refs.push(self.method_ref(class.as_str(), method.as_str(), None));
             }
+            Type::BlockCallRef(call, block) => {
+                self.collect_refs(owner, singleton, call, refs);
+                self.collect_refs(owner, singleton, block, refs);
+            }
             Type::ReceiverMethodRef(receiver, method) => {
                 self.collect_call_refs(owner, singleton, receiver, method.as_str(), refs);
                 self.collect_refs(owner, singleton, receiver, refs);
@@ -660,7 +671,8 @@ impl Emitter<'_> {
             // Resolving the body again on the final registry names the methods it reads
             // through ancestors, call-site parameters, and attr readers.
             for (read_owner, read_method) in
-                self.registry.return_type_reads(owner_sym, name_sym, body)
+                self.registry
+                    .return_type_reads(owner_sym, name_sym, method.is_singleton, body)
             {
                 deps.push(self.method_ref(read_owner.as_str(), read_method.as_str(), None));
             }

@@ -52,6 +52,34 @@ receiver 候補が ivar 参照だけなら再推論を起動しない。receiver
 | `trace.rs` / `trace/` | `tyda trace` の実行時だけ型の由来（呼び出し箇所、ivar 代入、解決前の body、読んだ method の戻り値）を記録し、出力される宣言ごとの JSON Lines（`tyda trace`）と、それを読んで依存の木を表示する `tyda why` を提供 |
 | `main.rs` | CLI 入力展開、batch projection、RBS / diagnostics の出力 |
 
+### `inference/` の構成
+
+`InferenceEngine`（`inference.rs`）は 1 つの struct で、メソッドは責務ごとの子モジュールに分けて
+実装する。各ファイルは `use super::*;`（または `use crate::inference::*;`）と `impl InferenceEngine`
+を持ち、ほかのモジュールから呼ぶメソッドだけを `pub(in crate::inference)` にする。1 つのモジュールだけが
+使う型や関数はそのモジュールに置き、複数のモジュールが使うものだけを `inference.rs` に残す。
+
+| モジュール | 責務 |
+| --- | --- |
+| `inference.rs` | `InferenceEngine` の状態と、モジュール間で共有する小さな型 |
+| `setup.rs` / `finalize.rs` | 構築と設定 / registry・file analysis snapshot への書き出し |
+| `scope.rs` / `snapshot.rs` | walk が持ち回る scope / engine より長く残るファイル単位の結果と診断箇所 |
+| `node_guard.rs` / `source_location.rs` | 再帰推論の深さ・fuel 上限 / offset から位置への変換 |
+| `collect/` | 収集パス: top level、class body、静的なメタプログラミング、method 定義と summary |
+| `expr/` | 式ノードの型: `infer_node_type*` の入口（`infer_node.rs`）、呼び出し（`call_node.rs`）、制御構文（`control_flow.rs`）、リテラル |
+| `flow/` | 文の処理、分岐の合流、ループ、脱出、yield、rescue、代入、破壊的変更、再推論（replay） |
+| `narrowing/` | 条件、`case` / `when`、パターンマッチ、`is_a?`、self fact による絞り込み |
+| `calls/` | 呼び出しの解決: receiver、method lookup、overload、block、`super`、symbol proc、method object |
+| `builtins/` | core library メソッドの精密な結果（Array / Hash / String リテラル / Regexp / Set / Enumerator / Active Support） |
+| `rbs_types/` | RBS 型の型変数置換、構造一致、subtype 関係、interface 充足 |
+| `constants.rs` / `variables.rs` / `class_loading.rs` / `refinements.rs` / `annotations.rs` / `hover_snapshots.rs` | 定数解決 / 変数 / class の遅延ロード / refinement / inline 注釈 / hover 記録 |
+
+explicit receiver の呼び出しは `expr/call_node.rs` の `infer_receiver_call` が段を順に試す。静的な
+reflection（`infer_static_reflection_receiver_call`）、core メソッド（`infer_core_receiver_call`）、
+block 付き / なしの呼び出し（`infer_receiver_block_call` / `infer_receiver_blockless_call`）の各段は
+結果が決まれば `Some` を返す。新しい特殊ケースは該当する段に呼び出しを 1 つ足し、実装は `builtins/` や
+`calls/` などの該当モジュールに置く。
+
 Sorbet `sig { ... }` のブロック本体は型 DSL として扱い、通常コードとして推論しない。ブロック内の
 `returns` / `void` / `params` を enclosing class のメソッド呼び出しとして診断しない（実行時の
 self は `T::Private::Methods::DeclBuilder` であるため）。
@@ -206,7 +234,11 @@ workspace context を分ける。
 4. RBS 出力ではソースもファイルごとに読み、merge 後に破棄する。preload の並列読み込みは
    DSL 検出と、名前空間の下に宣言された class / module 名（`module Core; class Ctx` の `Core::Ctx`）の
    収集だけを行い本文を残さない。ファイル単位の解析は、他のファイルの宣言を読まずにこの名前で
-   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。`--diagnostics` は message 生成が target の本文を再度
+   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
+   このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
+   その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
+   tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。同じファイルで後から
+   その ivar に書き込んだ場合（`@hooks = []` が特異メソッドより下にある）は、その時点で同じ規則を当てる。`--diagnostics` は message 生成が target の本文を再度
    使うため、targets のソースだけ保持する。
 5. diagnostics は targets にだけ出力する。
 6. RBS / coverage 出力の `Batch` resolution は、call site をそろえた後・戻り値を解決する前に
@@ -217,18 +249,26 @@ workspace context を分ける。
    engine の文脈は最初の解析と同じ外部 RBS で、ほかのファイルの定義は従来どおり参照として残り
    merge 済み registry が解決する。型の決まらない引数と、workspace のクラスを含む引数は parameter 参照
    のまま渡す（再推論の文脈は workspace のソースを読まないため）。再推論の戻り値が `untyped` を含み、
-   最初の解析の戻り値が含まない場合は最初の解析を残す。再推論はそうした method を含むファイルだけを読み直す。
+   最初の解析の戻り値が含まない場合は最初の解析を残す。ただし最初の解析の戻り値が merge 済み registry でも
+   `untyped` のまま（union なら、再推論の戻り値にない member がすべて `untyped`）なら、`untyped` を含む
+   再推論の戻り値（`Array[Proc]`、`Array[Proc]?`）を使う。再推論はそうした method を含むファイルだけを読み直す。
    別ファイルで宣言されたクラスへの引数も block もない呼び出し（`Javascript.constants`）は、このファイルで
    `Module` や `Object` など全クラス共通の祖先のメソッドしか見つからなくても即決せず参照として残し、merge 済み registry で解決する。クラス自身の RBS が宣言する祖先（`extend Enumerable`）のメソッドはそのまま使う。
    別ファイルのメソッドに由来する遅延参照（`ctx.get(2)` の `ctx`、`Ctx.make.get(2)`）への引数付き・
    block 付きの呼び出しも同じく引数を失うので、その受け手と呼んだ method を記録する。記録するのは、
    型の分かる引数（literal、定数、型の分かる local）か literal の block を持ち、結果が戻り値に届く
    （`untyped` になった呼び出しは戻り値が `untyped` を含む、参照のまま残った呼び出しはその参照が戻り値に
-   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり、かつ呼び出しが `untyped` に
+   残る）呼び出しだけである。merge 済み registry で受け手が型に決まり（型引数が分からなくても、
+   `Array[Proc]` のように未解決の参照を含まずクラスが決まればよい）、かつ呼び出しが `untyped` に
    なったか呼び先の戻り値が引数・block・型引数に依存する場合だけ再推論する。この再推論の走査では、
    そのファイルが宣言していないクラスを merge 済み registry から読み込む（ファイル自身のクラスは最初の
    解析と同じ文脈のまま）。再推論の要求を計算する間は registry が変わらないので、worker ごとに解決の
    memo を保つ。
+   型に決まった受け手のクラスに呼んだ method が見つからないときは、そのクラスの宣言がまだ読み込まれて
+   いない可能性がある（`Counter.count + 4` の `Integer` は、どのファイルも受け手として名指ししていなければ
+   merge 済み registry にない）。そうした受け手のクラスと祖先の stdlib 宣言を読み込み、該当するファイルの
+   要求だけを計算し直す。宣言を merge した後は owner の検索 memo をすべて捨てる。「見つからない」という
+   結果を残すと、後から読み込んだ宣言が解決に反映されない。
 7. `Batch` resolution のうち registry を読むだけの段階（未解決 receiver のクラス集め、call site を
    method の所有者へ伝える先の計算）はクラスごとに並列に計算し、書き込みは元のクラス順で行う。
    前のクラスの更新を読む段階（呼び出し側から戻り値や ivar を決める段階）と、そこで使う
@@ -332,6 +372,15 @@ method の由来は `MethodDef::origin`（`MethodOrigin`）が単一の正本で
 
 - 型の深さ、union の要素数、式木の fuel、collection shape の成長に上限を設ける。
 - 上限に達した場合は panic / hang / OOM を避けて `untyped` へ縮退する。
+- fuel は病的入力の安全弁で、通常のコードでは使い切らない。そのため同じ式を何度も推論しない。文の走査で
+  推論した値は、`untyped` やまだ決まらない他の method の戻り値を含まなければそのまま文の値に使い、overload の
+  選択も集めた引数型を使い回す。括弧や block の最後の文が入れ子になっても、式ごとの推論回数は深さで増えない。
+  他の method の戻り値を待つ値は、文の走査で call site の記録が進むので推論し直す。走査中に stdlib / 外部 RBS
+  の class を読み込んだ場合や、走査が local を変えた場合（collection への追加で要素型が広がるなど）も、走査の
+  途中で推論した部分式がそれを見ていないので推論し直す。overload の選択も、引数を集めた後に class を読み込んだら
+  集め直す。loop / block 内の local 代入も、次の pass の値を読むため推論し直す。
+- block 付き呼び出しの文は、値を求める走査と外側の scope への効果を求める走査で block を 2 回走査し、入れ子の
+  block ではこれが段ごとに重なる（`tests/pathological_inputs.rs` の `known_issue_nested_block_calls_grow_exponentially`）。
 - 呼び出し元の引数が呼び出し元の parameter を 1 つだけ読む場合（`def update(a: self.a) = self.class.new(a: a)`）は、
   その parameter だけを解決し、他は `untyped` として返す。他の parameter も解決すると、それぞれが読む reader と
   call site を通ってこの method の parameter を再び求め、parameter 数に対して指数的に伸びる。default が

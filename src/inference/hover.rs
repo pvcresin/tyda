@@ -226,6 +226,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::IvarRef(_)
                 | Type::GlobalVariableRef(_)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
                 | Type::TruthyProjection(_)
@@ -2726,6 +2727,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::KeywordParamRef(_)
                 | Type::IvarRef(_)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
                 | Type::BlockReturnRef
@@ -3621,6 +3623,7 @@ impl<'a> InferenceEngine<'a> {
     fn describe_unresolved_ref(ty: &Type) -> Option<String> {
         match ty {
             Type::MethodReturnRef(class, method) => Some(format!("{class}#{method}")),
+            Type::BlockCallRef(call, _) => Self::describe_unresolved_ref(call),
             Type::ReceiverMethodRef(receiver, method) => {
                 let owner = match receiver.as_ref() {
                     Type::Class(name) | Type::Singleton(name) => name.as_str(),
@@ -3945,6 +3948,19 @@ impl<'a> InferenceEngine<'a> {
             Type::MethodReturnRef(ref_class, method_name) => {
                 self.resolve_hover_method_return(ref_class, method_name, singleton_dispatch)
             }
+            Type::BlockCallRef(call, _) if !self.registry.call_reads_own_block(call) => self
+                .resolve_type_for_hover_with_context(
+                    call,
+                    class_context,
+                    method_context,
+                    singleton_dispatch,
+                    method_context_singleton_dispatch,
+                ),
+            Type::BlockCallRef(..) => self.registry.resolve_deferred_refs_for_context(
+                class_context,
+                singleton_dispatch,
+                ty,
+            ),
             Type::ReceiverMethodRef(receiver_type, method_name) => {
                 let resolved_receiver = self.resolve_type_for_hover_with_context(
                     receiver_type,
@@ -4226,6 +4242,9 @@ impl<'a> InferenceEngine<'a> {
 
     fn method_call_is_discoverable(&mut self, ty: &Type, singleton_dispatch: bool) -> bool {
         match ty {
+            Type::BlockCallRef(call, _) => {
+                self.method_call_is_discoverable(call, singleton_dispatch)
+            }
             Type::MethodReturnRef(class, method) => {
                 Self::is_universal_object_method_for_diagnostics(method)
                     || self
@@ -4569,6 +4588,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::IvarRef(_)
             | Type::GlobalVariableRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)

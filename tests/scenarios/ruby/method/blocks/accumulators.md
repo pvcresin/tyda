@@ -254,3 +254,47 @@ class Object < BasicObject
   def collect_into_set: -> Set[1 | 2]
 end
 ```
+
+## Keep an empty seed empty across a nested block
+
+### update
+
+```ruby
+class Candidate; end
+
+def reduce_with_nested_block
+  [1, 2].reduce([]) do |groups, value|
+    [value].each { |item| item }
+    groups << Candidate.new
+  end
+end
+
+def collect_with_nested_block
+  [1, 2].each_with_object([]) do |value, list|
+    [value].each { |item| item }
+    list << Candidate.new
+  end
+end
+
+def reduce_unknown_receiver(rows)
+  last = nil
+  rows.reduce([]) do |groups, row|
+    row.each { |item| item }
+    last = groups << Candidate.new
+  end
+  last
+end
+```
+
+### result
+
+```rbs
+class Candidate
+end
+
+class Object < BasicObject
+  def reduce_with_nested_block: -> Array[Candidate]
+  def collect_with_nested_block: -> Array[Candidate]
+  def reduce_unknown_receiver: (untyped rows) -> Array[Candidate]?
+end
+```
