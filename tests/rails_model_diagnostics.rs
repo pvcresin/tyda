@@ -281,3 +281,24 @@ fn readers_generated_from_macro_names_and_select_aliases_are_not_reported() {
         "{missing:?}"
     );
 }
+
+#[test]
+fn attribute_methods_and_class_attribute_readers_are_known_on_the_instance() {
+    let missing = missing_methods(&[(
+        "app/models/report.rb",
+        concat!(
+            "class Report < ApplicationRecord\n",
+            "  def a(name) = has_attribute?(name) && attribute_present?(name)\n",
+            "  def b = attribute_names + [read_attribute(:title), self[:file]]\n",
+            "  def c = \"#{table_name_prefix}reports#{table_name_suffix}\"\n",
+            "  def d = [pluralize_table_names, record_timestamps, store_full_sti_class]\n",
+            "  def broken = has_attribut?(:title)\n",
+            "end\n",
+        ),
+    )]);
+    assert_eq!(
+        missing,
+        BTreeSet::from(["Report#has_attribut?".to_string()]),
+        "{missing:?}"
+    );
+}

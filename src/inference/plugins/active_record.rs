@@ -331,7 +331,14 @@ fn instance_method_return(receiver_type: &Type, method_name: &str) -> Option<Typ
         | "marked_for_destruction?"
         | "readonly?"
         | "has_changes_to_save?"
-        | "saved_changes?" => Some(Type::Bool),
+        | "saved_changes?"
+        | "has_attribute?"
+        | "attribute_present?"
+        | "pluralize_table_names"
+        | "store_full_sti_class"
+        | "record_timestamps" => Some(Type::Bool),
+        "table_name_prefix" | "table_name_suffix" | "attribute_for_inspect" => Some(Type::String),
+        "attribute_names" | "accessed_fields" => Some(Type::Array(Some(Box::new(Type::String)))),
         "destroy" | "destroy!" | "delete" | "reload" | "lock!" | "increment" | "decrement"
         | "increment!" | "decrement!" | "toggle" | "tap_reload" => Some(receiver_type.clone()),
         "assign_attributes" | "attributes=" => Some(Type::Nil),
@@ -349,6 +356,13 @@ fn instance_method_return(receiver_type: &Type, method_name: &str) -> Option<Typ
         | "transaction"
         | "read_attribute"
         | "write_attribute"
+        | "read_attribute_before_type_cast"
+        | "attribute_before_type_cast"
+        | "attribute_in_database"
+        | "column_for_attribute"
+        | "lock_optimistically"
+        | "partial_updates"
+        | "partial_inserts"
         | "[]"
         | "[]="
         | "logger"
