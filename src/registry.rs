@@ -2488,6 +2488,20 @@ impl ClassData {
         pattern.has_column(column)
     }
 
+    /// Whether `name` reads a column of this class's own table through the generated reader,
+    /// with no `def` of its own that could do more.
+    fn reads_column_through_generated_reader(&self, name: &str) -> bool {
+        self.cold()
+            .dirty_method_pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.has_column(name))
+            && self
+                .methods
+                .iter()
+                .filter(|method| !method.is_singleton && method.name == name)
+                .all(|method| method.origin == MethodOrigin::SyntheticDsl)
+    }
+
     fn derived(&self) -> &ClassDerived {
         self.derived.get_or_init(Default::default)
     }
@@ -5999,7 +6013,10 @@ impl TypeRegistry {
         }
         // comes from `attr_reader` / `attr_accessor` (holds a backing ivar).
         if let Some(method) = Self::method_for_lookup_kind(data, method_name, Some(is_singleton)) {
-            return Some(method.attr_ivar.is_some());
+            return Some(
+                method.attr_ivar.is_some()
+                    || data.reads_column_through_generated_reader(method_name),
+            );
         }
         // a DB column reader from the AR schema (matches a column name; excludes associations/writers/predicates).
         if !is_singleton
@@ -16498,6 +16515,28 @@ mod tests {
         assert!(!registry.is_pure_ivar_reader_method("Post", "title=", false));
         assert!(!registry.is_pure_ivar_reader_method("Post", "title?", false));
         // methods that aren't a different column name are also excluded.
+        assert!(!registry.is_pure_ivar_reader_method("Post", "body", false));
+    }
+
+    #[test]
+    fn generated_column_reader_method_stays_pure_but_a_source_override_does_not() {
+        let mut registry = TypeRegistry::new();
+        registry.register_dirty_pattern_columns(
+            "Post",
+            vec![
+                (Sym::new("title"), Type::String),
+                (Sym::new("body"), Type::String),
+            ],
+        );
+        let start = registry.method_defs_len("Post");
+        registry.add_method_def("Post", test_method("title", Type::String));
+        registry.add_method_def("Post", test_method("title=", Type::String));
+        registry.add_method_def("Post", test_method("body", Type::String));
+        registry.mark_methods_synthetic_dsl_from("Post", start);
+        // a `def body` in the model may do more than read the column.
+        registry.add_method_def("Post", test_method("body", Type::String));
+        assert!(registry.is_pure_ivar_reader_method("Post", "title", false));
+        assert!(!registry.is_pure_ivar_reader_method("Post", "title=", false));
         assert!(!registry.is_pure_ivar_reader_method("Post", "body", false));
     }
 
