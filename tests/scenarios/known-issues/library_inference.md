@@ -192,3 +192,50 @@ class Validator
   def self.validate!: (untyped key) -> Array[Rule]
 end
 ```
+
+## An unknown argument does not pick an overload of an instance variable receiver
+
+### update
+
+```ruby
+require "date"
+
+class Calendar
+  def initialize
+    @to = Date.civil(2020, 2, 1)
+  end
+
+  def gap(from) = @to - from
+end
+```
+
+### result
+
+```rbs
+class Calendar
+  def initialize: -> void
+  def gap: (untyped from) -> untyped
+end
+```
+
+## zip with an array argument returns pairs
+
+### update
+
+```ruby
+class Pairs
+  def pairs(left, right)
+    return unless left.is_a?(Array) && right.is_a?(Array)
+
+    left.zip(right)
+  end
+end
+```
+
+### result
+
+```rbs
+class Pairs
+  def pairs: (untyped left, untyped right) -> Array[[untyped, untyped]]?
+end
+```

@@ -8745,6 +8745,46 @@ impl TypeRegistry {
         })
     }
 
+    /// Whether a call whose arguments are unknown has an unknown return: every RBS overload
+    /// takes an argument, so the call had one, and the overloads give different returns.
+    /// An overload that requires a block returns what the block gives, so it is not compared.
+    pub(crate) fn return_needs_unknown_arguments(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        prefer_singleton: bool,
+    ) -> bool {
+        let Some((owner, is_singleton)) =
+            self.resolve_first_method_call_owner_ref(class_name, method_name, prefer_singleton)
+        else {
+            return false;
+        };
+        let Some(method) = self
+            .class_data
+            .get(owner)
+            .and_then(|data| Self::method_for_lookup_kind(data, method_name, Some(is_singleton)))
+        else {
+            return false;
+        };
+        let overloads: Vec<&rbs_ir::MethodType> = method
+            .rbs_method_types
+            .iter()
+            .filter(|overload| overload.block.as_ref().is_none_or(|block| !block.required))
+            .collect();
+        let Some((first, rest)) = overloads.split_first() else {
+            return false;
+        };
+        let first_return = Self::rbs_return_without_nil(&first.function_type.return_type);
+        overloads.iter().all(|overload| {
+            let ft = &overload.function_type;
+            !ft.required_positionals.is_empty()
+                || !ft.trailing_positionals.is_empty()
+                || !ft.required_keywords.is_empty()
+        }) && rest.iter().any(|overload| {
+            Self::rbs_return_without_nil(&overload.function_type.return_type) != first_return
+        })
+    }
+
     fn rbs_overload_returns_disagree(overloads: &[rbs_ir::MethodType]) -> bool {
         let Some((first, rest)) = overloads.split_first() else {
             return false;
