@@ -2367,3 +2367,64 @@ fn class_macros_written_in_ruby_add_mixins_or_open_the_caller() {
         );
     }
 }
+
+#[test]
+fn nil_guarded_self_readers_match_with_and_without_explicit_self() {
+    let source = concat!(
+        "class Span\n",
+        "  attr_accessor :start, :finish\n",
+        "  def initialize(start, finish)\n",
+        "    @start = start\n",
+        "    @finish = finish\n",
+        "  end\n",
+        "  def ratio = rand(10) > 5 ? 3 : nil\n",
+        "  def nested_operand\n",
+        "    return 0 if start.nil? || finish.nil?\n",
+        "    x = start + ((finish - start + 1) * 2 / 100)\n",
+        "    x\n",
+        "  end\n",
+        "  def nested_operand_after_plain_method_guard\n",
+        "    return 0 if ratio.nil?\n",
+        "    x = ratio + (start.to_i * 1)\n",
+        "    x\n",
+        "  end\n",
+        "  def parenthesized_conjunction\n",
+        "    (start && finish) ? finish - start : 0\n",
+        "  end\n",
+        "  def explicit_self_reader\n",
+        "    if self.start && self.start.positive?\n",
+        "      self.start + 1\n",
+        "    end\n",
+        "  end\n",
+        "  def explicit_self_guard_bare_use\n",
+        "    return 0 if self.finish.nil?\n",
+        "    finish + 1\n",
+        "  end\n",
+        "  def unguarded\n",
+        "    finish - start\n",
+        "  end\n",
+        "  def written_after_guard\n",
+        "    return 0 if self.start.nil?\n",
+        "    self.start = nil\n",
+        "    self.start + 1\n",
+        "  end\n",
+        "end\n",
+        "Span.new(1, 2)\n",
+        "Span.new(nil, nil)\n",
+    );
+    for compact in [false, true] {
+        let missing: Vec<_> = diagnostics(source, compact)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == "missing_method")
+            .map(|diagnostic| (diagnostic.line, diagnostic.unresolved_method))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                (31, "NilClass#-".to_string()),
+                (36, "NilClass#+".to_string())
+            ],
+            "compact={compact}"
+        );
+    }
+}

@@ -30,6 +30,14 @@ ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
     t.string "noteable_type"
     t.integer "noteable_id"
   end
+  create_table "tasks", force: :cascade do |t|
+    t.date "start_date"
+    t.date "due_date"
+    t.integer "lft"
+    t.integer "rgt"
+    t.string "account"
+    t.integer "done_ratio", default: 0, null: false
+  end
 end
 "#;
 
@@ -38,6 +46,14 @@ const APPLICATION_RECORD: &str =
 
 /// Runs `tyda --diagnostics` on a Rails project and returns the unresolved `Owner#method` set.
 fn missing_methods(files: &[(&str, &str)]) -> BTreeSet<String> {
+    missing_method_lines(files)
+        .into_iter()
+        .map(|(_, method)| method)
+        .collect()
+}
+
+/// Runs `tyda --diagnostics` on a Rails project and returns `(line, Owner#method)` pairs.
+fn missing_method_lines(files: &[(&str, &str)]) -> Vec<(u64, String)> {
     let project = tempdir().expect("temporary project");
     let root = project.path();
     let mut all_files = vec![
@@ -71,7 +87,12 @@ fn missing_methods(files: &[(&str, &str)]) -> BTreeSet<String> {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|diagnostic| diagnostic["code"] == "missing_method")
-        .filter_map(|diagnostic| diagnostic["unresolved_method"].as_str().map(str::to_string))
+        .filter_map(|diagnostic| {
+            Some((
+                diagnostic["line"].as_u64()?,
+                diagnostic["unresolved_method"].as_str()?.to_string(),
+            ))
+        })
         .collect()
 }
 
@@ -324,5 +345,113 @@ fn a_presence_validated_polymorphic_type_stays_non_nil_after_a_second_pass() {
     assert!(
         !missing.contains("NilClass#demodulize"),
         "unexpected reports: {missing:?}"
+    );
+}
+
+#[test]
+fn nil_guarded_self_readers_are_not_reported() {
+    let missing = missing_method_lines(&[(
+        "app/models/task.rb",
+        concat!(
+            "class Task < ApplicationRecord\n",
+            "  attr_reader :note\n",
+            "  def assign_note(flag)\n",
+            "    @note = flag ? \"a\" : nil\n",
+            "  end\n",
+            "  def plain_value = rand > 0.5 ? 1 : nil\n",
+            "  def nested_operand\n",
+            "    return false if start_date.nil? || due_date.nil?\n",
+            "    x = start_date + ((due_date - start_date + 1) * done_ratio / 100).floor\n",
+            "    x\n",
+            "  end\n",
+            "  def nested_operand_after_attr_reader_guard\n",
+            "    return false if note.nil?\n",
+            "    x = note + (done_ratio * 1).to_s\n",
+            "    x\n",
+            "  end\n",
+            "  def nested_operand_after_plain_method_guard\n",
+            "    return false if plain_value.nil?\n",
+            "    x = plain_value + (done_ratio * 1)\n",
+            "    x\n",
+            "  end\n",
+            "  def parenthesized_conjunction\n",
+            "    (start_date && due_date) ? due_date - start_date : 0\n",
+            "  end\n",
+            "  def parenthesized_conjunction_in_if\n",
+            "    if (note && plain_value)\n",
+            "      note + plain_value.to_s\n",
+            "    end\n",
+            "  end\n",
+            "  def explicit_self_reader\n",
+            "    if self.account && self.account.include?(\"$login\")\n",
+            "      self.account.sub(\"$login\", \"x\")\n",
+            "    end\n",
+            "  end\n",
+            "  def explicit_self_guard_bare_use\n",
+            "    return 0 if self.lft.nil?\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def bare_guard_explicit_self_use\n",
+            "    return 0 if lft.nil?\n",
+            "    self.lft + 1\n",
+            "  end\n",
+            "  def other_guard_forms\n",
+            "    a = start_date && start_date + 1\n",
+            "    b = start_date ? start_date + 1 : nil\n",
+            "    c = (start_date + 1 if start_date)\n",
+            "    [a, b, c]\n",
+            "  end\n",
+            "  def unguarded\n",
+            "    rgt - lft\n",
+            "  end\n",
+            "  def written_after_guard\n",
+            "    return 0 if lft.nil?\n",
+            "    self.lft = nil\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def explicit_self_written_after_guard\n",
+            "    return 0 if self.lft.nil?\n",
+            "    self.lft = nil\n",
+            "    self.lft + 1\n",
+            "  end\n",
+            "  def unknown_call_after_guard\n",
+            "    return 0 if lft.nil?\n",
+            "    reload\n",
+            "    lft + 1\n",
+            "  end\n",
+            "end\n",
+        ),
+    )]);
+    assert_eq!(
+        missing,
+        [
+            (50, "NilClass#-".to_string()),
+            (55, "NilClass#+".to_string()),
+            (60, "NilClass#+".to_string()),
+            (65, "NilClass#+".to_string()),
+        ],
+        "only unguarded reads and reads after a write stay reported"
+    );
+}
+
+#[test]
+fn known_issue_reader_after_a_column_write_keeps_the_schema_nil() {
+    // Known issue: `self.lft = value` with an `Integer` value does not narrow the later
+    // `lft` read, so it keeps the nullable schema type. A plain `attr_accessor` is fine.
+    let missing = missing_methods(&[(
+        "app/models/task.rb",
+        concat!(
+            "class Task < ApplicationRecord\n",
+            "  def target_lft = rand(10)\n",
+            "  def move\n",
+            "    self.lft = target_lft\n",
+            "    self.rgt = lft + 1\n",
+            "  end\n",
+            "end\n",
+        ),
+    )]);
+    assert!(
+        missing.contains("NilClass#+"),
+        "the column reader now reads the written value; drop this check and assert no report: {missing:?}"
     );
 }
