@@ -707,7 +707,7 @@ impl<'a> InferenceEngine<'a> {
                 let Some(target_class) =
                     self.mixin_call_target_class(class_name, call_node, parse_result)
                 else {
-                    return self.defer_constant_receiver_mixin(
+                    self.defer_constant_receiver_mixin(
                         class_name,
                         call_node,
                         parse_result,
@@ -715,6 +715,7 @@ impl<'a> InferenceEngine<'a> {
                         skip_positionals,
                         scope,
                     );
+                    return false;
                 };
                 (target_class, kind)
             }
@@ -790,7 +791,8 @@ impl<'a> InferenceEngine<'a> {
     }
 
     /// A mixin call on a constant this file does not define (`ApplicationRecord.include M`
-    /// in a library file) is resolved after all files are merged.
+    /// in a library file) is resolved after all files are merged. The receiver may turn out
+    /// to be a value (`CLOBBER.include "pkg"`), so the call is still inferred as a call.
     fn defer_constant_receiver_mixin(
         &mut self,
         class_name: &str,
@@ -799,23 +801,22 @@ impl<'a> InferenceEngine<'a> {
         kind: MixinKind,
         skip_positionals: usize,
         scope: &Scope,
-    ) -> bool {
+    ) {
         let Some(receiver) = call_node.receiver().filter(|receiver| {
             matches!(
                 receiver,
                 Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. }
             )
         }) else {
-            return false;
+            return;
         };
         let receiver = self.resolve_constant_path(&receiver, parse_result);
         if receiver == "Unknown" {
-            return false;
+            return;
         }
         let Some(args) = call_node.arguments() else {
-            return false;
+            return;
         };
-        let mut collected = false;
         for arg in args.arguments().iter().skip(skip_positionals) {
             let modules = self.static_mixin_names_from_arg(
                 class_name,
@@ -838,10 +839,8 @@ impl<'a> InferenceEngine<'a> {
                         kind: kind.clone(),
                     },
                 );
-                collected = true;
             }
         }
-        collected
     }
 
     fn static_mixin_names_from_arg(

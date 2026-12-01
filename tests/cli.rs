@@ -1109,6 +1109,41 @@ fn coverage_resolves_cross_file_references_after_workspace_merge() {
 }
 
 #[test]
+fn coverage_keeps_a_mixin_call_on_a_class_from_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("base.rb"),
+        "module Greeting\n  def hi = 1\nend\n\nclass Base\nend\n",
+    )
+    .expect("failed to write base");
+    fs::write(dir.path().join("setup.rb"), "Base.include Greeting\n")
+        .expect("failed to write setup");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // The receiver and the argument in setup.rb stay reference sites.
+    assert_eq!(
+        report["by_kind"]["constant_reference"]["total"], 3,
+        "{report}"
+    );
+    assert_eq!(report["by_kind"]["constant_reference"]["typed"], 3);
+
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let rbs = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        rbs.contains("class Base\n  include Greeting\nend"),
+        "the mixin is still applied: {rbs}"
+    );
+}
+
+#[test]
 fn coverage_types_splat_argument_resolved_from_caller_block() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("packager.rb");
