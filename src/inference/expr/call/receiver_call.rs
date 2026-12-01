@@ -948,6 +948,7 @@ impl<'a> InferenceEngine<'a> {
         let receiver = call_node.receiver().unwrap();
         let wrap = |ty: Type| call.wrap(ty);
         let result = Self::include_optional_control_type(result, block_break_type);
+        let result = self.dispatch_abstract_tail_call(safe_nav_receiver_type, method_name, result);
         self.note_param_call_shape_drop(&call_node, safe_nav_receiver_type, &result);
         self.note_reference_call_shape_drop(&call_node, safe_nav_receiver_type, &result, scope);
         // The call is still walked so its arguments reach a definition in another file.

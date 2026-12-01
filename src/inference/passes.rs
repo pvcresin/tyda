@@ -1395,8 +1395,8 @@ impl<'a> InferenceEngine<'a> {
     }
 
     /// Loads, from the workspace context, the classes of other files that replace this file's
-    /// abstract methods (`raise NotImplementedError`), so self calls to them read the same
-    /// definitions as the workspace does.
+    /// abstract methods (`raise NotImplementedError`) read by self calls, so those calls read
+    /// the same definitions as the workspace does.
     pub fn load_abstract_method_overriders(&mut self) {
         let Some(external) = self.external_rbs else {
             return;
@@ -1407,7 +1407,9 @@ impl<'a> InferenceEngine<'a> {
             .iter()
             .map(Sym::new)
             .collect();
-        let abstract_methods = self.registry.abstract_methods_of(&file_classes);
+        let abstract_methods = self
+            .registry
+            .abstract_methods_read_by_self_calls(&file_classes);
         let mut to_load: Vec<String> = Vec::new();
         for (class_name, method_name) in abstract_methods {
             to_load

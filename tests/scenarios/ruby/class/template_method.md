@@ -416,6 +416,101 @@ class Wrapper
 end
 ```
 
+## A call on one including class reads only that class's method
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+
+class Report
+  def group = GroupTracker.new.run
+  def project = ProjectTracker.new.run
+end
+```
+
+### result
+
+```rbs
+class GroupTracker
+  include Tracker
+
+  def track: -> :group
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track: -> "project"
+end
+
+class Report
+  def group: -> :group
+  def project: -> "project"
+end
+
+module Tracker
+  def run: -> ("project" | :group)
+  def track: -> bot
+end
+```
+
+## A call in another file on one including class reads only that class's method
+
+### update
+
+### file: tracker.rb
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+```
+
+```ruby
+class OtherReport
+  def group = GroupTracker.new.run
+end
+```
+
+### result
+
+```rbs
+class OtherReport
+  def group: -> :group
+end
+```
+
 ## Parent call passes its arguments to a subclass method
 
 ### update

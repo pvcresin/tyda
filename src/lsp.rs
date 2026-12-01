@@ -6784,6 +6784,43 @@ end
     }
 
     #[test]
+    fn display_reads_only_the_receivers_override_of_an_abstract_tail_call() {
+        let mut state = new_test_state();
+        insert_analyzed_test_file(
+            &mut state,
+            "tracker.rb",
+            concat!(
+                "module Tracker\n",
+                "  def run = track\n",
+                "  def track = raise(NotImplementedError)\n",
+                "end\n",
+                "class ProjectTracker\n",
+                "  include Tracker\n",
+                "  def track = \"project\"\n",
+                "end\n",
+                "class GroupTracker\n",
+                "  include Tracker\n",
+                "  def track = :group\n",
+                "end\n",
+            ),
+        );
+        let report_source = "class Report\n  def group = GroupTracker.new.run\nend\n";
+        insert_analyzed_test_file(&mut state, "report.rb", report_source);
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "report.rb", report_source);
+        let (_class_name, sig) = analysis
+            .methods_for_file("report.rb")
+            .into_iter()
+            .find(|(_class_name, sig)| sig.name == "group")
+            .expect("method");
+        // `tests/cli.rs` checks the same files render `-> :group` in the CLI.
+        assert_eq!(
+            format_method_sig_for_lens_with_names(&sig, true),
+            "-> :group"
+        );
+    }
+
+    #[test]
     fn definition_line_method_sig_from_fresh_analysis_uses_same_file_callsites() {
         let loader = stdlib_loader();
         let source = "def foo(x)\n  x\nend\n\nfoo(1.0)\n";

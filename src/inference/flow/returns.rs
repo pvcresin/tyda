@@ -434,6 +434,25 @@ impl<'a> InferenceEngine<'a> {
         *return_type == Type::Untyped && self.is_void_when_unknown_by_name(class_name, method_name)
     }
 
+    /// A call that never returns only because the module method it lands on ends in an abstract
+    /// method: the receiver's own definition of that method answers instead.
+    pub(in crate::inference) fn dispatch_abstract_tail_call(
+        &self,
+        receiver: &Type,
+        method_name: &str,
+        result: Type,
+    ) -> Type {
+        if result != Type::Bot || !matches!(receiver, Type::Class(_) | Type::Generic { .. }) {
+            return result;
+        }
+        self.type_to_class_name(receiver)
+            .and_then(|class_name| {
+                self.registry
+                    .abstract_tail_dispatch(&class_name, method_name)
+            })
+            .unwrap_or(result)
+    }
+
     /// A return that waits on calls, alone or with only `nil` beside them (`if c then x.y end`,
     /// `self.x ||= y`).
     pub(in crate::inference) fn return_waits_on_call(return_type: &Type) -> bool {

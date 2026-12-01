@@ -1731,6 +1731,46 @@ fn abstract_method_overrides_in_other_files_read_the_same_as_the_lsp_display() {
 }
 
 #[test]
+fn a_call_on_one_includer_reads_only_its_override_of_an_abstract_tail_call() {
+    // `lsp::tests::display_reads_only_the_receivers_override_of_an_abstract_tail_call` checks
+    // the LSP display of `report.rb`.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("tracker.rb"),
+        concat!(
+            "module Tracker\n",
+            "  def run = track\n",
+            "  def track = raise(NotImplementedError)\n",
+            "end\n",
+            "class ProjectTracker\n",
+            "  include Tracker\n",
+            "  def track = \"project\"\n",
+            "end\n",
+            "class GroupTracker\n",
+            "  include Tracker\n",
+            "  def track = :group\n",
+            "end\n",
+            "class SameFileReport\n",
+            "  def group = GroupTracker.new.run\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write file");
+    fs::write(
+        dir.path().join("report.rb"),
+        "class Report\n  def group = GroupTracker.new.run\nend\n",
+    )
+    .expect("failed to write file");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for class in ["class Report\n", "class SameFileReport\n"] {
+        let body = stdout.split(class).nth(1).expect("class rendered");
+        assert!(body.starts_with("  def group: -> :group\n"), "{stdout}");
+    }
+}
+
+#[test]
 fn void_by_convention_reads_the_same_as_the_lsp_display() {
     // `lsp::tests::display_reads_void_convention_returns_from_other_files_like_the_cli`
     // checks the same files in the LSP display.
