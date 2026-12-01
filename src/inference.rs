@@ -90,7 +90,7 @@ use node_guard::InferNodeGuard;
 pub use node_guard::set_infer_node_fuel_budget;
 pub(crate) use plugins::builtin_plugin_manifests;
 pub(crate) use scope::Scope;
-use scope::{CorrelatedWorlds, ExceptionEntry, union_jump_locals};
+use scope::{CorrelatedWorlds, ExceptionEntry, merge_identical_scope_maps, union_jump_locals};
 use self_effects::{SelfFactEffect, SelfWriteSummaries, SelfWrites};
 use snapshot::DiagnosticReplayMeta;
 pub(crate) use snapshot::{

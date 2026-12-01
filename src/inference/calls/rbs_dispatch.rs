@@ -146,96 +146,6 @@ impl<'a> InferenceEngine<'a> {
             .collect()
     }
 
-    pub(in crate::inference) fn resolve_block_call_from_enumerator_return(
-        &mut self,
-        ctx: EnumeratorBlockFallback<'_, '_>,
-    ) -> Option<Type> {
-        let mut relation_cache = HashMap::new();
-        for overload in ctx
-            .rbs_overloads
-            .iter()
-            .filter(|mt| mt.method_type.block.is_none())
-        {
-            let rbs_mt = &overload.method_type;
-            if !self.rbs_method_type_accepts_call(
-                rbs_mt,
-                ctx.call_arg_types,
-                ctx.call_kw_arg_types,
-                ctx.receiver_type,
-                &mut relation_cache,
-            ) {
-                continue;
-            }
-
-            let mut type_vars = self.class_type_vars_for_method_owner(
-                ctx.receiver_class,
-                ctx.receiver_type,
-                &overload.owner_class,
-            );
-            for (name, ty) in ctx.base_type_vars {
-                type_vars.entry(name.clone()).or_insert_with(|| ty.clone());
-            }
-            if !rbs_mt.type_params.is_empty() {
-                self.resolve_method_type_params_from_arg_types(
-                    rbs_mt,
-                    ctx.call_arg_types,
-                    ctx.call_kw_arg_types,
-                    ctx.receiver_type,
-                    &mut type_vars,
-                );
-                if !rbs_mt
-                    .type_params
-                    .iter()
-                    .all(|param| type_vars.contains_key(param.as_str()))
-                {
-                    continue;
-                }
-            }
-
-            let method_return = Self::substitute_rbs_return_type_vars(
-                &rbs_mt.function_type.return_type,
-                &type_vars,
-                ctx.receiver_type,
-            );
-            let Some((yield_type, return_type)) =
-                Self::enumerator_yield_and_return_types(&method_return)
-            else {
-                continue;
-            };
-            if !Self::is_concrete(&return_type) || return_type == Type::Untyped {
-                continue;
-            }
-
-            let ruby_param_count = Self::block_positional_param_count(ctx.block);
-            let param_types = if ruby_param_count >= 2 {
-                Self::destructure_single_block_param_type(&yield_type, ruby_param_count)
-                    .unwrap_or_else(|| {
-                        Self::destructure_hash_block_params(
-                            ctx.receiver_type,
-                            &yield_type,
-                            ruby_param_count,
-                        )
-                    })
-            } else {
-                vec![yield_type]
-            };
-            let (block_return_type, control_type) = self.infer_block_return_with_param_types(
-                ctx.class_name,
-                ctx.block,
-                &param_types,
-                ctx.parse_result,
-                ctx.scope,
-            );
-            self.record_hover_block_return(ctx.call_node, block_return_type);
-            return Some(Self::include_optional_control_type(
-                return_type,
-                &control_type,
-            ));
-        }
-
-        None
-    }
-
     pub(in crate::inference) fn rbs_function_type_accepts_positional_arg_count(
         ft: &rbs_ir::FunctionType,
         call_arg_count: usize,
@@ -875,7 +785,9 @@ impl<'a> InferenceEngine<'a> {
         )
     }
 
-    fn enumerator_yield_and_return_types(ty: &Type) -> Option<(Type, Type)> {
+    pub(in crate::inference) fn enumerator_yield_and_return_types(
+        ty: &Type,
+    ) -> Option<(Type, Type)> {
         let base = Self::nominal_base_name(ty)?;
         let base = base.strip_prefix("::").unwrap_or(base);
         if !matches!(base, "Enumerator" | "Enumerator::Lazy") {

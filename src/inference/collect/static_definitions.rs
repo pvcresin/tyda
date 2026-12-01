@@ -109,7 +109,7 @@ impl<'a> InferenceEngine<'a> {
         None
     }
 
-    fn instance_variable_write_name(node: &Node<'_>) -> Option<String> {
+    pub(in crate::inference) fn instance_variable_write_name(node: &Node<'_>) -> Option<String> {
         match node {
             Node::InstanceVariableWriteNode { .. } => {
                 let write = node
@@ -137,27 +137,6 @@ impl<'a> InferenceEngine<'a> {
             }
             _ => None,
         }
-    }
-
-    pub(in crate::inference) fn collect_class_body_singleton_ivar_write(
-        &mut self,
-        class_name: &str,
-        node: &Node<'_>,
-        parse_result: &ParseResult<'_>,
-        class_body_scope: &Scope,
-    ) -> bool {
-        let Some(ivar_name) = Self::instance_variable_write_name(node) else {
-            return false;
-        };
-        let mut singleton_scope = class_body_scope.clone();
-        singleton_scope.singleton_dispatch = true;
-        self.process_statement(class_name, node, parse_result, &mut singleton_scope);
-        if let Some(ty) = self.current_ivar_type(class_name, &singleton_scope, &ivar_name)
-            && !matches!(ty, Type::IvarRef(_))
-        {
-            self.record_class_body_singleton_ivar(class_name, &ivar_name, ty);
-        }
-        true
     }
 
     pub(in crate::inference) fn static_const_set_parts<'b>(

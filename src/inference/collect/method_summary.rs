@@ -979,23 +979,6 @@ impl<'a> InferenceEngine<'a> {
         })
     }
 
-    pub(in crate::inference) fn source_slice_may_contain_late_constant_reference(
-        source: &[u8],
-        start: usize,
-        end: usize,
-        names: &[String],
-        unknown_lookup_change: bool,
-    ) -> bool {
-        if unknown_lookup_change
-            && Self::source_slice_may_contain_constant_reference(source, start, end)
-        {
-            return true;
-        }
-        names
-            .iter()
-            .any(|name| Self::source_slice_may_contain_constant_name(source, start, end, name))
-    }
-
     pub(in crate::inference) fn source_slice_may_contain_constant_name(
         source: &[u8],
         start: usize,
@@ -1034,7 +1017,7 @@ impl<'a> InferenceEngine<'a> {
             })
     }
 
-    pub(in crate::inference) fn is_ruby_identifier_byte(byte: u8) -> bool {
+    fn is_ruby_identifier_byte(byte: u8) -> bool {
         byte.is_ascii_alphanumeric() || byte == b'_'
     }
 }

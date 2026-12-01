@@ -739,6 +739,54 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
+        self.block_call_result_from_block(
+            block,
+            block_scope,
+            call_arg_count,
+            call_node,
+            class_name,
+            each_with_object_accumulator_name,
+            effective_block_param_types,
+            has_source_override,
+            init_type,
+            method_name,
+            mutable_init_type,
+            parse_result,
+            rbs_block,
+            &rbs_mt,
+            receiver_type,
+            scope,
+            tap_block_param_name,
+            tap_receiver_type,
+            type_vars,
+        )
+    }
+
+    /// The call's result once its block was inferred: the RBS return with the block's type
+    /// variables bound, refined for known collection methods (`select`, `partition`, `each_with_object`, ...).
+    #[allow(clippy::too_many_arguments)]
+    fn block_call_result_from_block(
+        &mut self,
+        block: ruby_prism::BlockNode<'_>,
+        mut block_scope: Scope,
+        call_arg_count: usize,
+        call_node: &ruby_prism::CallNode<'_>,
+        class_name: &str,
+        each_with_object_accumulator_name: Option<String>,
+        effective_block_param_types: Vec<Type>,
+        has_source_override: bool,
+        init_type: Option<Type>,
+        method_name: &str,
+        mutable_init_type: Option<Type>,
+        parse_result: &ParseResult<'_>,
+        rbs_block: &rbs_ir::BlockType,
+        rbs_mt: &RbsMethodTypeWithOwner,
+        receiver_type: &Type,
+        scope: &Scope,
+        tap_block_param_name: Option<String>,
+        tap_receiver_type: Type,
+        mut type_vars: HashMap<String, Type>,
+    ) -> Option<Type> {
         if self.in_discarded_block_walk {
             self.value_walked_blocks
                 .insert(block.location().start_offset());
@@ -1030,5 +1078,140 @@ impl<'a> InferenceEngine<'a> {
         } else {
             None
         }
+    }
+
+    fn infer_each_block_without_rbs(
+        &mut self,
+        class_name: &str,
+        block: &ruby_prism::BlockNode<'_>,
+        receiver_type: &Type,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) {
+        let mut block_scope = scope.fork_for_block();
+        let elem_type = Self::extract_element_type(receiver_type);
+        let named_requireds =
+            Self::extract_block_required_param_infos_from_source(block, parse_result);
+
+        if !named_requireds.is_empty() {
+            for (name, _, _) in &named_requireds {
+                block_scope.set(name, elem_type.clone());
+            }
+            Self::set_named_block_param_definition_locations(
+                &mut block_scope,
+                &named_requireds,
+                parse_result.source(),
+            );
+            self.record_named_block_param_hover_snapshots(
+                class_name,
+                scope,
+                &named_requireds,
+                &block_scope,
+                parse_result.source(),
+            );
+        } else if let Some(params_node) = block.parameters() {
+            if let Some(np) = params_node.as_numbered_parameters_node() {
+                let max = np.maximum() as usize;
+                for i in 0..max {
+                    block_scope.set(&format!("_{}", i + 1), elem_type.clone());
+                }
+            } else if params_node.as_it_parameters_node().is_some() {
+                block_scope.set("it", elem_type.clone());
+            }
+        }
+
+        if let Some(body) = block.body() {
+            let _ = self.infer_body_return_type(class_name, &body, parse_result, &mut block_scope);
+        }
+    }
+
+    fn resolve_block_call_from_enumerator_return(
+        &mut self,
+        ctx: EnumeratorBlockFallback<'_, '_>,
+    ) -> Option<Type> {
+        let mut relation_cache = HashMap::new();
+        for overload in ctx
+            .rbs_overloads
+            .iter()
+            .filter(|mt| mt.method_type.block.is_none())
+        {
+            let rbs_mt = &overload.method_type;
+            if !self.rbs_method_type_accepts_call(
+                rbs_mt,
+                ctx.call_arg_types,
+                ctx.call_kw_arg_types,
+                ctx.receiver_type,
+                &mut relation_cache,
+            ) {
+                continue;
+            }
+
+            let mut type_vars = self.class_type_vars_for_method_owner(
+                ctx.receiver_class,
+                ctx.receiver_type,
+                &overload.owner_class,
+            );
+            for (name, ty) in ctx.base_type_vars {
+                type_vars.entry(name.clone()).or_insert_with(|| ty.clone());
+            }
+            if !rbs_mt.type_params.is_empty() {
+                self.resolve_method_type_params_from_arg_types(
+                    rbs_mt,
+                    ctx.call_arg_types,
+                    ctx.call_kw_arg_types,
+                    ctx.receiver_type,
+                    &mut type_vars,
+                );
+                if !rbs_mt
+                    .type_params
+                    .iter()
+                    .all(|param| type_vars.contains_key(param.as_str()))
+                {
+                    continue;
+                }
+            }
+
+            let method_return = Self::substitute_rbs_return_type_vars(
+                &rbs_mt.function_type.return_type,
+                &type_vars,
+                ctx.receiver_type,
+            );
+            let Some((yield_type, return_type)) =
+                Self::enumerator_yield_and_return_types(&method_return)
+            else {
+                continue;
+            };
+            if !Self::is_concrete(&return_type) || return_type == Type::Untyped {
+                continue;
+            }
+
+            let ruby_param_count = Self::block_positional_param_count(ctx.block);
+            let param_types = if ruby_param_count >= 2 {
+                Self::destructure_single_block_param_type(&yield_type, ruby_param_count)
+                    .unwrap_or_else(|| {
+                        Self::destructure_hash_block_params(
+                            ctx.receiver_type,
+                            &yield_type,
+                            ruby_param_count,
+                        )
+                    })
+            } else {
+                vec![yield_type]
+            };
+            let (block_return_type, control_type) = self.infer_block_return_with_param_types(
+                ctx.class_name,
+                ctx.block,
+                &param_types,
+                ctx.parse_result,
+                ctx.scope,
+            );
+            self.record_hover_block_return(ctx.call_node, block_return_type);
+            return Some(Self::include_optional_control_type(
+                return_type,
+                &control_type,
+            ));
+        }
+
+        None
     }
 }

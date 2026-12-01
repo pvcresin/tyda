@@ -1366,34 +1366,6 @@ impl<'a> InferenceEngine<'a> {
         Some(keys)
     }
 
-    pub(in crate::inference) fn call_literal_integer_args(
-        &mut self,
-        class_name: &str,
-        call_node: &ruby_prism::CallNode<'_>,
-        parse_result: &ParseResult<'_>,
-        scope: &Scope,
-    ) -> Option<Vec<i64>> {
-        let Some(args) = call_node.arguments() else {
-            return Some(Vec::new());
-        };
-        let mut indexes = Vec::new();
-        for arg in args.arguments().iter() {
-            if let Node::SplatNode { .. } = &arg {
-                let splat = arg.as_splat_node().expect("must be SplatNode");
-                let expr = splat.expression()?;
-                let ty = self.infer_node_type(class_name, &expr, parse_result, scope);
-                let ty = self.resolve_receiver_method_refs(&ty);
-                indexes.extend(Self::integer_args_from_static_type(&ty)?);
-                continue;
-            }
-
-            let ty = self.infer_node_type(class_name, &arg, parse_result, scope);
-            let index = Self::literal_integer_convertible_value(&ty)?;
-            indexes.push(index);
-        }
-        Some(indexes)
-    }
-
     pub(in crate::inference) fn integer_args_from_static_type(ty: &Type) -> Option<Vec<i64>> {
         match ty {
             Type::Tuple(elems) => elems
@@ -2586,5 +2558,9 @@ impl<'a> InferenceEngine<'a> {
             Some(value) => value.clone().union_with(other),
             None => other,
         }
+    }
+
+    fn compact_hash_bang_call_result(receiver_type: &Type) -> Type {
+        Self::compact_hash_type(receiver_type).union_with(Type::Nil)
     }
 }

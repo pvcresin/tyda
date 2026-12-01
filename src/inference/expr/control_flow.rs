@@ -1699,4 +1699,441 @@ impl<'a> InferenceEngine<'a> {
             result_type.unwrap_or(Type::Nil)
         }
     }
+
+    pub(in crate::inference) fn infer_match_predicate_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        if self.supports_pattern_matching() {
+            let match_node = node
+                .as_match_predicate_node()
+                .expect("must be MatchPredicateNode");
+            self.infer_node_type(class_name, &match_node.value(), parse_result, scope);
+            Type::Bool
+        } else {
+            Type::Untyped
+        }
+    }
+
+    pub(in crate::inference) fn infer_match_required_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        if self.supports_pattern_matching() {
+            let match_node = node
+                .as_match_required_node()
+                .expect("must be MatchRequiredNode");
+            self.infer_node_type(class_name, &match_node.value(), parse_result, scope);
+            Type::Nil
+        } else {
+            Type::Untyped
+        }
+    }
+
+    pub(in crate::inference) fn infer_match_write_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let match_node = node.as_match_write_node().expect("must be MatchWriteNode");
+        self.infer_node_type(
+            class_name,
+            &match_node.call().as_node(),
+            parse_result,
+            scope,
+        );
+        Self::nilable_integer_type()
+    }
+
+    pub(in crate::inference) fn infer_flip_flop_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let flip = node.as_flip_flop_node().expect("must be FlipFlopNode");
+        if let Some(left) = flip.left() {
+            self.infer_node_type(class_name, &left, parse_result, scope);
+        }
+        if let Some(right) = flip.right() {
+            self.infer_node_type(class_name, &right, parse_result, scope);
+        }
+        Type::Bool
+    }
+
+    pub(in crate::inference) fn infer_else_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let else_node = node.as_else_node().expect("must be ElseNode");
+        if let Some(statements) = else_node.statements() {
+            self.infer_statements_return_type(
+                class_name,
+                &statements,
+                parse_result,
+                &mut scope.fork_for_branch(),
+            )
+        } else {
+            Type::Nil
+        }
+    }
+
+    pub(in crate::inference) fn infer_and_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let and_node = node.as_and_node().expect("must be AndNode");
+        let left_type = self.infer_node_type(class_name, &and_node.left(), parse_result, scope);
+        let mut right_scope = scope.fork_for_branch();
+        self.apply_compound_branch_leaf(
+            class_name,
+            &and_node.left(),
+            parse_result,
+            scope,
+            &mut right_scope,
+            true,
+        );
+        self.apply_condition_effects(
+            class_name,
+            &and_node.left(),
+            ConditionOutcome::Truthy,
+            parse_result,
+            &mut right_scope,
+        );
+        if let Some((name, methods)) = self.extract_positive_respond_to_guard(
+            class_name,
+            &and_node.left(),
+            parse_result,
+            scope,
+        ) {
+            right_scope.add_respond_to_guard(&name, methods);
+        }
+        let right_type =
+            self.infer_node_type(class_name, &and_node.right(), parse_result, &right_scope);
+        let mut result_types = Vec::new();
+        if let Some(falsy) = Self::deferred_falsy_only(&left_type) {
+            result_types.push(falsy);
+        }
+        result_types.push(right_type);
+        Type::from_type_vec_preserve_untyped(result_types)
+    }
+
+    pub(in crate::inference) fn infer_or_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let or_node = node.as_or_node().expect("must be OrNode");
+        let left_type = self.infer_node_type(class_name, &or_node.left(), parse_result, scope);
+        let mut right_scope = scope.fork_for_branch();
+        self.apply_compound_branch_leaf(
+            class_name,
+            &or_node.left(),
+            parse_result,
+            scope,
+            &mut right_scope,
+            false,
+        );
+        self.apply_condition_effects(
+            class_name,
+            &or_node.left(),
+            ConditionOutcome::Falsy,
+            parse_result,
+            &mut right_scope,
+        );
+        let right_type =
+            self.infer_node_type(class_name, &or_node.right(), parse_result, &right_scope);
+        let right_type = Self::optional_block_value_type(&or_node.right(), right_type, scope);
+        let mut result_types = Vec::new();
+        if let Some(truthy) = Self::deferred_truthy_only(&left_type) {
+            result_types.push(truthy);
+        }
+        result_types.push(right_type);
+        let preserve_empty_array_shape = result_types.len() == 2
+            && matches!(&result_types[1], Type::Tuple(elements) if elements.is_empty())
+            && Self::is_tuple_shape_union(&result_types[0]);
+        if preserve_empty_array_shape {
+            Type::from_type_vec_preserve_short_circuit_array_shape(result_types)
+        } else {
+            Type::from_type_vec_preserve_untyped(result_types)
+        }
+    }
+
+    pub(in crate::inference) fn infer_parentheses_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let paren = node.as_parentheses_node().expect("must be ParenthesesNode");
+        if let Some(body) = paren.body() {
+            self.infer_body_return_type(
+                class_name,
+                &body,
+                parse_result,
+                &mut scope.fork_for_branch(),
+            )
+        } else {
+            Type::Nil
+        }
+    }
+
+    pub(in crate::inference) fn infer_statements_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let statements = node.as_statements_node().expect("must be StatementsNode");
+        self.infer_statements_return_type(class_name, &statements, parse_result, &mut scope.clone())
+    }
+
+    pub(in crate::inference) fn infer_return_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let return_node = node.as_return_node().expect("must be ReturnNode");
+        self.infer_control_arguments_type(class_name, return_node.arguments(), parse_result, scope)
+    }
+
+    pub(in crate::inference) fn infer_while_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let while_node = node.as_while_node().expect("must be WhileNode");
+        self.infer_loop_type(
+            class_name,
+            &while_node.predicate(),
+            while_node.statements(),
+            while_node.is_begin_modifier(),
+            false,
+            parse_result,
+            scope,
+        )
+    }
+
+    pub(in crate::inference) fn infer_until_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let until_node = node.as_until_node().expect("must be UntilNode");
+        self.infer_loop_type(
+            class_name,
+            &until_node.predicate(),
+            until_node.statements(),
+            until_node.is_begin_modifier(),
+            true,
+            parse_result,
+            scope,
+        )
+    }
+
+    pub(in crate::inference) fn infer_splat_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let splat = node.as_splat_node().expect("must be SplatNode");
+        if let Some(expr) = splat.expression() {
+            let inner = self.infer_node_type(class_name, &expr, parse_result, scope);
+            match inner {
+                Type::Array(_) => inner,
+                _ => Type::Array(Some(Box::new(inner))),
+            }
+        } else {
+            Type::Untyped
+        }
+    }
+
+    pub(in crate::inference) fn infer_forwarding_super_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let block_node = node
+            .as_forwarding_super_node()
+            .and_then(|forwarding_super| forwarding_super.block());
+        if let Some(body) = self.active_method_body.as_mut() {
+            body.has_super_call = true;
+        }
+        let call_has_block = block_node.is_some();
+        let block =
+            self.register_forwarding_super_call_site(class_name, scope, block_node, parse_result);
+        let ty = self
+            .resolve_super_call_return(
+                class_name,
+                scope,
+                None,
+                None,
+                block.as_ref(),
+                call_has_block,
+            )
+            .unwrap_or(Type::Untyped);
+        self.push_super_hover_snapshot(class_name, node, scope, &ty);
+        ty
+    }
+
+    pub(in crate::inference) fn infer_super_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let super_node = node.as_super_node().expect("must be SuperNode");
+        if let Some(body) = self.active_method_body.as_mut() {
+            body.has_super_call = true;
+        }
+        let explicit_empty = super_node.arguments().is_none()
+            && Self::source_slice_contains_explicit_empty_super(
+                parse_result.source(),
+                super_node.location().start_offset(),
+                super_node.location().end_offset(),
+            );
+        let block = if explicit_empty {
+            // `super()` is an explicit zero-argument call; it must not
+            // forward the child method's arguments to the parent.
+            if super_node.block().is_some() {
+                self.register_super_call_site(class_name, node, parse_result, scope)
+            } else {
+                None
+            }
+        } else if super_node.arguments().is_none() {
+            self.register_forwarding_super_call_site(
+                class_name,
+                scope,
+                super_node.block().and_then(|block| block.as_block_node()),
+                parse_result,
+            )
+        } else {
+            self.register_super_call_site(class_name, node, parse_result, scope)
+        };
+        let ty = self
+            .resolve_super_call_return(
+                class_name,
+                scope,
+                Some(node),
+                Some(parse_result),
+                block.as_ref(),
+                super_node.block().is_some(),
+            )
+            .unwrap_or(Type::Untyped);
+        self.push_super_hover_snapshot(class_name, node, scope, &ty);
+        ty
+    }
+
+    pub(in crate::inference) fn infer_yield_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let yield_node = node.as_yield_node().expect("must be YieldNode");
+        let mut arg_types = Vec::new();
+        if let Some(args) = yield_node.arguments() {
+            for arg in args.arguments().iter() {
+                arg_types.push(self.infer_node_type(class_name, &arg, parse_result, scope));
+            }
+        }
+        Type::BlockReturnRef
+    }
+
+    pub(in crate::inference) fn infer_pre_execution_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let pre_node = node
+            .as_pre_execution_node()
+            .expect("must be PreExecutionNode");
+        if let Some(statements) = pre_node.statements() {
+            self.infer_statements_return_type(
+                class_name,
+                &statements,
+                parse_result,
+                &mut scope.clone(),
+            )
+        } else {
+            Type::Nil
+        }
+    }
+
+    pub(in crate::inference) fn infer_post_execution_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let post_node = node
+            .as_post_execution_node()
+            .expect("must be PostExecutionNode");
+        if let Some(statements) = post_node.statements() {
+            self.infer_statements_return_type(
+                class_name,
+                &statements,
+                parse_result,
+                &mut scope.clone(),
+            )
+        } else {
+            Type::Nil
+        }
+    }
+
+    pub(in crate::inference) fn infer_break_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let break_node = node.as_break_node().expect("must be BreakNode");
+        self.infer_control_arguments_type(class_name, break_node.arguments(), parse_result, scope)
+    }
+
+    pub(in crate::inference) fn infer_next_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let next_node = node.as_next_node().expect("must be NextNode");
+        self.infer_control_arguments_type(class_name, next_node.arguments(), parse_result, scope)
+    }
 }

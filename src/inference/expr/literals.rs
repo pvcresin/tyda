@@ -2,13 +2,6 @@
 
 use crate::inference::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnpackCount {
-    Default,
-    Exact(usize),
-    Star,
-}
-
 impl<'a> InferenceEngine<'a> {
     pub(in crate::inference) fn infer_array_type(
         &mut self,
@@ -324,7 +317,7 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    pub(in crate::inference) fn infer_interpolated_string_type(
+    fn infer_interpolated_string_type(
         &mut self,
         class_name: &str,
         parts: ruby_prism::NodeList<'_>,
@@ -338,14 +331,12 @@ impl<'a> InferenceEngine<'a> {
             .unwrap_or(Type::String)
     }
 
-    pub(in crate::inference) fn is_heredoc_interpolated_string(
-        node: &ruby_prism::InterpolatedStringNode<'_>,
-    ) -> bool {
+    fn is_heredoc_interpolated_string(node: &ruby_prism::InterpolatedStringNode<'_>) -> bool {
         node.opening_loc()
             .is_some_and(|loc| loc.as_slice().starts_with(b"<<"))
     }
 
-    pub(in crate::inference) fn infer_interpolated_symbol_type(
+    fn infer_interpolated_symbol_type(
         &mut self,
         class_name: &str,
         parts: ruby_prism::NodeList<'_>,
@@ -434,7 +425,7 @@ impl<'a> InferenceEngine<'a> {
         variants.filter(|values| !values.is_empty())
     }
 
-    pub(in crate::inference) fn infer_interpolated_part(
+    fn infer_interpolated_part(
         &mut self,
         class_name: &str,
         node: &Node<'_>,
@@ -506,219 +497,186 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    pub(in crate::inference) fn string_unpack1_result_from_template_type(
-        template_type: &Type,
-    ) -> Option<Type> {
-        let templates = Self::literal_string_variants(template_type)?;
-        let mut results = Vec::new();
-        for template in templates {
-            Type::merge_into_vec(
-                &mut results,
-                Self::string_unpack1_result_from_template(&template),
-            );
-        }
-        Some(Type::from_type_vec_preserve_untyped(results))
+    pub(in crate::inference) fn infer_integer_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let n = node.as_integer_node().expect("must be IntegerNode");
+        let integer = n.value();
+        let (negative, digits) = integer.to_u32_digits();
+        let ty = Self::literal_integer_type_from_digits(negative, digits);
+        self.push_value_hover_snapshot(class_name, scope, node, || ty.to_string(), ty.clone());
+        ty
     }
 
-    pub(in crate::inference) fn string_unpack_result_from_template_type(
-        template_type: &Type,
-    ) -> Option<Type> {
-        let templates = Self::literal_string_variants(template_type)?;
-        let mut results = Vec::new();
-        for template in templates {
-            Type::merge_into_vec(
-                &mut results,
-                Self::string_unpack_result_from_template(&template),
-            );
-        }
-        Some(Type::from_type_vec_preserve_untyped(results))
+    pub(in crate::inference) fn infer_float_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let n = node.as_float_node().expect("must be FloatNode");
+        let v = n.value();
+        let s = if v.fract() == 0.0 && !v.is_infinite() && !v.is_nan() {
+            format!("{:.1}", v)
+        } else {
+            format!("{}", v)
+        };
+        let ty = Type::LiteralFloat(s.clone());
+        self.push_value_hover_snapshot(class_name, scope, node, || s, ty.clone());
+        ty
     }
 
-    fn string_unpack1_result_from_template(template: &str) -> Type {
-        let mut chars = template.chars().peekable();
-        while let Some(ch) = chars.next() {
-            if ch.is_whitespace() {
-                continue;
-            }
-            if ch == '#' {
-                for comment_ch in chars.by_ref() {
-                    if comment_ch == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if matches!(ch, '@' | 'x' | 'X') {
-                Self::consume_unpack_count(&mut chars);
-                continue;
-            }
+    pub(in crate::inference) fn infer_string_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let n = node.as_string_node().expect("must be StringNode");
+        let s = std::string::String::from_utf8_lossy(n.unescaped()).to_string();
+        let ty = Type::LiteralString(s.clone());
+        self.push_value_hover_snapshot(class_name, scope, node, || ty.to_string(), ty.clone());
+        ty
+    }
 
-            Self::consume_unpack_modifier(&mut chars);
-            let count_is_zero = matches!(
-                Self::consume_unpack_count(&mut chars),
-                UnpackCount::Exact(0)
-            );
-            return Self::string_unpack1_result_from_directive(ch, count_is_zero).unwrap_or_else(
-                || {
-                    Type::Integer
-                        .union_with(Type::Float)
-                        .union_with(Type::String)
-                        .union_with(Type::Nil)
-                },
-            );
+    pub(in crate::inference) fn infer_interpolated_string_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let interpolated = node
+            .as_interpolated_string_node()
+            .expect("must be InterpolatedStringNode");
+        if Self::is_heredoc_interpolated_string(&interpolated) {
+            for part in interpolated.parts().iter() {
+                self.infer_interpolated_part(class_name, &part, parse_result, scope);
+            }
+            Type::String
+        } else {
+            self.infer_interpolated_string_type(
+                class_name,
+                interpolated.parts(),
+                parse_result,
+                scope,
+            )
         }
+    }
+
+    pub(in crate::inference) fn infer_interpolated_x_string_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let interpolated = node
+            .as_interpolated_x_string_node()
+            .expect("must be InterpolatedXStringNode");
+        for part in interpolated.parts().iter() {
+            self.infer_interpolated_part(class_name, &part, parse_result, scope);
+        }
+        Type::String
+    }
+
+    pub(in crate::inference) fn infer_symbol_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let n = node.as_symbol_node().expect("must be SymbolNode");
+        let s = std::string::String::from_utf8_lossy(n.unescaped()).to_string();
+        let ty = Type::LiteralSymbol(Sym::new(&s));
+        self.push_value_hover_snapshot(class_name, scope, node, || ty.to_string(), ty.clone());
+        ty
+    }
+
+    pub(in crate::inference) fn infer_interpolated_symbol_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let interpolated = node
+            .as_interpolated_symbol_node()
+            .expect("must be InterpolatedSymbolNode");
+        self.infer_interpolated_symbol_type(class_name, interpolated.parts(), parse_result, scope)
+    }
+
+    pub(in crate::inference) fn infer_true_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        self.push_value_hover_snapshot(class_name, scope, node, || "true".to_string(), Type::True);
+        Type::True
+    }
+
+    pub(in crate::inference) fn infer_false_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        self.push_value_hover_snapshot(
+            class_name,
+            scope,
+            node,
+            || "false".to_string(),
+            Type::False,
+        );
+        Type::False
+    }
+
+    pub(in crate::inference) fn infer_nil_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        self.push_value_hover_snapshot(class_name, scope, node, || "nil".to_string(), Type::Nil);
         Type::Nil
     }
 
-    fn string_unpack_result_from_template(template: &str) -> Type {
-        const MAX_STATIC_UNPACK_TUPLE_VALUES: usize = 32;
-
-        let mut chars = template.chars().peekable();
-        let mut tuple_values = Vec::new();
-        let mut array_values = Vec::new();
-        while let Some(ch) = chars.next() {
-            if ch.is_whitespace() {
-                continue;
-            }
-            if ch == '#' {
-                for comment_ch in chars.by_ref() {
-                    if comment_ch == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if matches!(ch, '@' | 'x' | 'X') {
-                Self::consume_unpack_count(&mut chars);
-                continue;
-            }
-
-            Self::consume_unpack_modifier(&mut chars);
-            let count = Self::consume_unpack_count(&mut chars);
-            if let Some(value_type) = Self::string_unpack_string_directive_result(ch) {
-                tuple_values.push(value_type);
-                continue;
-            }
-            if let Some(value_type) = Self::string_unpack_numeric_directive_result(ch, count) {
-                match count {
-                    UnpackCount::Exact(0) => {}
-                    UnpackCount::Star => array_values.push(value_type),
-                    UnpackCount::Default => tuple_values.push(Self::nilable(value_type)),
-                    UnpackCount::Exact(count) if count <= MAX_STATIC_UNPACK_TUPLE_VALUES => {
-                        tuple_values.extend((0..count).map(|_| Self::nilable(value_type.clone())));
-                    }
-                    UnpackCount::Exact(_) => array_values.push(Self::nilable(value_type)),
-                }
-                continue;
-            }
-
-            let fallback = Type::Integer
-                .union_with(Type::Float)
-                .union_with(Type::String)
-                .union_with(Type::Nil);
-            match count {
-                UnpackCount::Exact(0) => {}
-                UnpackCount::Default => tuple_values.push(fallback),
-                UnpackCount::Exact(count) if count <= MAX_STATIC_UNPACK_TUPLE_VALUES => {
-                    tuple_values.extend((0..count).map(|_| fallback.clone()));
-                }
-                UnpackCount::Star | UnpackCount::Exact(_) => array_values.push(fallback),
-            }
+    pub(in crate::inference) fn infer_interpolated_match_last_line_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let match_node = node
+            .as_interpolated_match_last_line_node()
+            .expect("must be InterpolatedMatchLastLineNode");
+        for part in match_node.parts().iter() {
+            self.infer_interpolated_part(class_name, &part, parse_result, scope);
         }
-
-        if array_values.is_empty() {
-            Type::Tuple(tuple_values)
-        } else {
-            array_values.extend(tuple_values);
-            Type::Array(Some(Box::new(Type::from_type_vec_preserve_untyped(
-                array_values,
-            ))))
-        }
+        Self::nilable_integer_type()
     }
 
-    fn consume_unpack_modifier(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-        while matches!(chars.peek(), Some('_' | '!' | '<' | '>')) {
-            chars.next();
-        }
-    }
-
-    fn consume_unpack_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> UnpackCount {
-        if matches!(chars.peek(), Some('*')) {
-            chars.next();
-            return UnpackCount::Star;
-        }
-
-        let mut saw_digit = false;
-        let mut count = 0usize;
-        while let Some(ch) = chars.peek().copied() {
-            if !ch.is_ascii_digit() {
-                break;
-            }
-            saw_digit = true;
-            count = count
-                .saturating_mul(10)
-                .saturating_add(ch.to_digit(10).unwrap_or(0) as usize);
-            chars.next();
-        }
-        if saw_digit {
-            UnpackCount::Exact(count)
-        } else {
-            UnpackCount::Default
-        }
-    }
-
-    fn string_unpack1_result_from_directive(directive: char, count_is_zero: bool) -> Option<Type> {
-        if let Some(value_type) = Self::string_unpack_string_directive_result(directive) {
-            return Some(value_type);
-        }
-
-        if count_is_zero {
-            return Some(Type::Nil);
-        }
-
-        Self::string_unpack_numeric_directive_result(directive, UnpackCount::Default)
-            .map(Self::nilable)
-    }
-
-    fn string_unpack_string_directive_result(directive: char) -> Option<Type> {
-        if matches!(
-            directive,
-            'A' | 'a' | 'Z' | 'B' | 'b' | 'H' | 'h' | 'm' | 'M' | 'u' | 'P' | 'p'
-        ) {
-            return Some(Type::String);
-        }
-
-        None
-    }
-
-    fn string_unpack_numeric_directive_result(directive: char, count: UnpackCount) -> Option<Type> {
-        if matches!(directive, 'D' | 'd' | 'F' | 'f' | 'E' | 'e' | 'G' | 'g') {
-            return Some(Type::Float);
-        }
-
-        if matches!(
-            directive,
-            'C' | 'c'
-                | 'S'
-                | 's'
-                | 'L'
-                | 'l'
-                | 'Q'
-                | 'q'
-                | 'J'
-                | 'j'
-                | 'I'
-                | 'i'
-                | 'n'
-                | 'N'
-                | 'v'
-                | 'V'
-                | 'U'
-                | 'w'
-        ) {
-            return (!matches!(count, UnpackCount::Exact(0))).then_some(Type::Integer);
-        }
-
-        None
+    pub(in crate::inference) fn infer_self_node(
+        &mut self,
+        class_name: &str,
+        node: &Node<'_>,
+        scope: &Scope,
+    ) -> Type {
+        let ty = scope.current_self_type(class_name);
+        self.push_hover_snapshot(HoverSnapshot {
+            start: node.location().start_offset(),
+            end: node.location().end_offset(),
+            name: "self".to_string(),
+            target: HoverTarget::Value(ty.clone()),
+            class_context: class_name.to_string(),
+            method_context: scope.method_name.clone(),
+            method_context_singleton_dispatch: scope.method_context_singleton_dispatch,
+        });
+        ty
     }
 }

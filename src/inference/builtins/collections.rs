@@ -310,10 +310,6 @@ impl<'a> InferenceEngine<'a> {
         Self::rebuild_array_with_elem(receiver_type, &elem_type)
     }
 
-    pub(in crate::inference) fn compact_hash_bang_call_result(receiver_type: &Type) -> Type {
-        Self::compact_hash_type(receiver_type).union_with(Type::Nil)
-    }
-
     pub(in crate::inference) fn compact_hash_type(receiver_type: &Type) -> Type {
         match receiver_type {
             Type::Record(fields) => {
