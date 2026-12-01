@@ -434,6 +434,27 @@ impl<'a> InferenceEngine<'a> {
         *return_type == Type::Untyped && self.is_void_when_unknown_by_name(class_name, method_name)
     }
 
+    /// A return that waits on calls, alone or with only `nil` beside them (`if c then x.y end`,
+    /// `self.x ||= y`).
+    pub(in crate::inference) fn return_waits_on_call(return_type: &Type) -> bool {
+        fn is_call(ty: &Type) -> bool {
+            match ty {
+                Type::MethodReturnRef(..)
+                | Type::ReceiverMethodRef(..)
+                | Type::BlockCallRef(..) => true,
+                Type::TruthyProjection(inner) | Type::NonNilProjection(inner) => is_call(inner),
+                _ => false,
+            }
+        }
+        match return_type {
+            Type::Union(parts) => {
+                parts.iter().any(is_call)
+                    && parts.iter().all(|part| is_call(part) || *part == Type::Nil)
+            }
+            ty => is_call(ty),
+        }
+    }
+
     /// Rails callbacks (`set_*`, `assign_*`), migration actions, and job `perform` methods run
     /// for their effect, so one whose return is unknown is `void`.
     pub(in crate::inference) fn is_void_when_unknown_by_name(

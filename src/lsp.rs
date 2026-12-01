@@ -6667,6 +6667,49 @@ end
     }
 
     #[test]
+    fn display_reads_void_convention_returns_from_other_files_like_the_cli() {
+        let mut state = new_test_state();
+        insert_analyzed_test_file(
+            &mut state,
+            "total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        );
+        insert_analyzed_test_file(
+            &mut state,
+            "jobs.rb",
+            concat!(
+                "class TotalJob\n",
+                "  def perform = Total.compute\n",
+                "end\n",
+                "class MysteryJob\n",
+                "  def perform = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        );
+        let report_source = concat!(
+            "class Report\n",
+            "  def total = TotalJob.new.perform\n",
+            "  def mystery = MysteryJob.new.perform\n",
+            "end\n",
+        );
+        insert_analyzed_test_file(&mut state, "report.rb", report_source);
+
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "report.rb", report_source);
+        let lens = |name: &str| {
+            let (_class_name, method) = analysis
+                .methods_for_file("report.rb")
+                .into_iter()
+                .find(|(_class_name, method)| method.name == name)
+                .expect("method");
+            format_method_sig_for_lens_with_names(&method, true)
+        };
+        // `tests/cli.rs` checks the same files render these signatures in the CLI.
+        assert_eq!(lens("total"), "-> Integer");
+        assert_eq!(lens("mystery"), "-> void");
+    }
+
+    #[test]
     fn definition_line_method_sig_from_fresh_analysis_uses_same_file_callsites() {
         let loader = stdlib_loader();
         let source = "def foo(x)\n  x\nend\n\nfoo(1.0)\n";

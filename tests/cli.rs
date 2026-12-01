@@ -1655,6 +1655,76 @@ fn render_rails_project(files: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn void_by_convention_reads_the_same_as_the_lsp_display() {
+    // `lsp::tests::display_reads_void_convention_returns_from_other_files_like_the_cli`
+    // checks the same files in the LSP display.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, content) in [
+        (
+            "total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        ),
+        (
+            "jobs.rb",
+            concat!(
+                "class TotalJob\n",
+                "  def perform = Total.compute\n",
+                "end\n",
+                "class MysteryJob\n",
+                "  def perform = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        ),
+        (
+            "report.rb",
+            concat!(
+                "class Report\n",
+                "  def total = TotalJob.new.perform\n",
+                "  def mystery = MysteryJob.new.perform\n",
+                "end\n",
+            ),
+        ),
+    ] {
+        fs::write(dir.path().join(path), content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in ["  def total: -> Integer\n", "  def mystery: -> void\n"] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn batch_methods_on_a_relation_from_another_file_return_nil_with_a_block() {
+    let stdout = render_rails_project(&[
+        (
+            "app/models/item.rb",
+            "class Item < ApplicationRecord\nend\n",
+        ),
+        (
+            "app/models/sweeper.rb",
+            concat!(
+                "class Sweeper\n",
+                "  def each_item = Item.where(open: true).order(:id).find_each { |item| item }\n",
+                "  def each_batch = Item.where(open: true).order(:id).find_in_batches { |batch| batch }\n",
+                "  def each_relation = Item.where(open: true).order(:id).in_batches { |relation| relation }\n",
+                "  def enumerator = Item.where(open: true).order(:id).find_each\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def each_item: -> nil\n",
+        "  def each_batch: -> nil\n",
+        "  def each_relation: -> nil\n",
+        "  def enumerator: -> Enumerator[Item]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
 fn void_by_convention_follows_the_resolved_return_across_files() {
     let stdout = render_rails_project(&[
         (

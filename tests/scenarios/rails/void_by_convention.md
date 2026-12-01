@@ -66,6 +66,31 @@ class Member < ApplicationRecord
 end
 ```
 
+## A conditional set_ method whose call stays unknown is void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_guarded(flag)
+    if flag
+      mystery_call.frobnicate
+    end
+  end
+
+  def set_unguarded = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_guarded: (untyped flag) -> void
+  def set_unguarded: -> void
+end
+```
+
 ## A caller of a set_ method sees its type
 
 ### update
@@ -76,6 +101,8 @@ class Member < ApplicationRecord
   def reset_mystery = set_mystery
   def set_total = compute_total
   def set_mystery = mystery_call.frobnicate
+  def total_again = set_total
+  def mystery_again = set_mystery
 
   #: -> Integer
   def compute_total = 1
@@ -90,6 +117,8 @@ class Member < ApplicationRecord
   def reset_mystery: -> void
   def set_total: -> Integer
   def set_mystery: -> void
+  def total_again: -> Integer
+  def mystery_again: -> void
   def compute_total: -> Integer
 end
 ```
@@ -120,5 +149,120 @@ end
 class Member < ApplicationRecord
   def set_total: -> Integer
   def reset_total: -> Integer
+end
+```
+
+## A caller in another file sees void
+
+### update
+
+### file: app/models/member.rb
+
+```ruby
+class Member < ApplicationRecord
+  def set_mystery = mystery_call.frobnicate
+  def set_total = Total.compute
+end
+```
+
+### file: app/models/total.rb
+
+```ruby
+class Total
+  #: -> Integer
+  def self.compute = 1
+end
+```
+
+```ruby
+class Report
+  def mystery = Member.new.set_mystery
+  def total = Member.new.set_total
+end
+```
+
+### result
+
+```rbs
+class Report
+  def mystery: -> void
+  def total: -> Integer
+end
+```
+
+## A job perform method follows the same rule
+
+### update
+
+### file: app/models/total.rb
+
+```ruby
+class Total
+  #: -> Integer
+  def self.compute = 1
+end
+```
+
+```ruby
+class TotalJob < ApplicationJob
+  def perform = Total.compute
+end
+
+class MysteryJob < ApplicationJob
+  def perform = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class MysteryJob < ApplicationJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> void
+  def perform: -> void
+end
+
+class TotalJob < ApplicationJob
+  def self.perform_later: -> (false | TotalJob)
+  def self.perform_now: -> (Integer | false)
+  def perform: -> Integer
+end
+```
+
+## A parent job reads the decided perform of its subclasses
+
+### update
+
+```ruby
+class BaseJob < ApplicationJob
+end
+
+class MysteryJob < BaseJob
+  def perform = mystery_call.frobnicate
+end
+
+class NilJob < BaseJob
+  def perform = nil
+end
+```
+
+### result
+
+```rbs
+class BaseJob < ApplicationJob
+  def self.perform_later: -> (false | BaseJob)
+  def self.perform_now: -> void
+end
+
+class MysteryJob < BaseJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> void
+  def perform: -> void
+end
+
+class NilJob < BaseJob
+  def self.perform_later: -> (false | NilJob)
+  def self.perform_now: -> (false | nil)
+  def perform: -> nil
 end
 ```

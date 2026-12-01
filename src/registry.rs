@@ -5800,7 +5800,8 @@ impl TypeRegistry {
             .collect();
         self.resolve_method_return_refs_for_classes(&return_ref_class_names);
         report("resolve_method_return_refs_for_classes", &mut stamp);
-        self.apply_void_when_unknown_returns(Some(&return_ref_class_names));
+        // The current file reads other files' methods too, so each is decided as the CLI does.
+        self.apply_void_when_unknown_returns(None);
         report("apply_void_when_unknown_returns", &mut stamp);
     }
 
@@ -7024,10 +7025,22 @@ impl TypeRegistry {
         }
         let mut types: Vec<Type> = Vec::new();
         for &(owner, is_singleton) in &owners {
-            if let Some(ty) = self.lookup_method_in_class_kind(owner, method_name, is_singleton)
-                && !types.contains(&ty)
-            {
-                types.push(ty);
+            if let Some(ty) = self.lookup_method_in_class_kind(owner, method_name, is_singleton) {
+                // A return still waiting for the `void` convention is read through its method,
+                // so the union sees the decision made once returns resolve.
+                let ty = if !is_singleton
+                    && Self::global_type_contains_ref(&ty)
+                    && self
+                        .void_when_unknown_returns
+                        .contains(&(Sym::new(owner), Sym::new(method_name)))
+                {
+                    Type::MethodReturnRef(Sym::new(owner), Sym::new(method_name))
+                } else {
+                    ty
+                };
+                if !types.contains(&ty) {
+                    types.push(ty);
+                }
             }
         }
         if types.is_empty() {
@@ -10515,7 +10528,7 @@ impl TypeRegistry {
             }
             // The callee's block return reads this call's own block, which the round-based
             // resolution of method returns does not track.
-            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+            Type::BlockCallRef(call, block) if !self.call_reads_own_block(call) => {
                 if let Type::ReceiverMethodRef(receiver, method_name) = &**call {
                     let receiver = self.resolve_global_refs(
                         context_class,
@@ -10531,7 +10544,21 @@ impl TypeRegistry {
                         return result;
                     }
                 }
-                self.resolve_global_refs(context_class, call, visiting, memo, depth + 1, budget)
+                let resolved = self.resolve_global_refs(
+                    context_class,
+                    call,
+                    visiting,
+                    memo,
+                    depth + 1,
+                    budget,
+                );
+                // Until the call resolves, it stays a block call: its receiver may still turn out
+                // to be a relation whose block form differs (`rel.order(:id).find_each { }`).
+                if matches!(resolved, Type::ReceiverMethodRef(..)) {
+                    Type::BlockCallRef(Box::new(resolved), block.clone())
+                } else {
+                    resolved
+                }
             }
             Type::BlockCallRef(..) => {
                 let singleton = budget.cycle_root_singleton.unwrap_or(false);

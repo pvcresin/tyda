@@ -739,12 +739,10 @@ impl<'a> InferenceEngine<'a> {
                 last_is_ivar_assign,
             ) {
                 return_type = Type::Void;
-            } else if matches!(
-                return_type,
-                Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..) | Type::BlockCallRef(..)
-            ) && self.is_void_when_unknown_by_name(class_name, &method_name)
+            } else if Self::return_waits_on_call(&return_type)
+                && self.is_void_when_unknown_by_name(class_name, &method_name)
             {
-                // A deferred return may still resolve to a type.
+                // A deferred return may still resolve to a type, so the rule waits for it.
                 self.registry
                     .note_void_when_unknown_return(class_name, &method_name);
             }
