@@ -2,6 +2,24 @@
 
 use crate::inference::*;
 
+/// What stays fixed while overloads are tried for different argument types.
+#[derive(Clone, Copy)]
+struct OverloadSelection<'s> {
+    overloads: &'s [RbsMethodTypeWithOwner],
+    receiver_type: &'s Type,
+    receiver_class: &'s str,
+    method_name: &'s str,
+    call_has_block: bool,
+    type_vars: &'s HashMap<String, Type>,
+}
+
+enum MemberSelection {
+    /// No overload takes these arguments.
+    Rejected,
+    /// An overload takes them; `None` when its return is not known.
+    Selected(Option<Type>),
+}
+
 impl<'a> InferenceEngine<'a> {
     pub(in crate::inference) fn resolve_binary_op_via_overloads(
         &mut self,
@@ -138,27 +156,20 @@ impl<'a> InferenceEngine<'a> {
         }
         // An optional receiver (`T | nil`) is the call this rule serves. Splitting a union of
         // several values would answer per value where the general rules answer once.
-        if arms.len() != 1 {
+        let [value] = arms[..] else {
             return None;
-        }
-        let mut results = Vec::new();
-        for part in arms {
-            let result = self.resolve_overloaded_call(
-                call_node,
-                part,
-                method_name,
-                class_name,
-                parse_result,
-                scope,
-                collected_args,
-            )?;
-            // An arm that cannot tell leaves the whole call to the general rules.
-            if result == Type::Untyped {
-                return None;
-            }
-            results.push(result);
-        }
-        (!results.is_empty()).then(|| Type::from_type_vec(results))
+        };
+        // The value answers as it does without `nil`, an unknown return included: unknown
+        // arguments that can pick overloads with different returns stay unknown.
+        self.resolve_overloaded_call(
+            call_node,
+            value,
+            method_name,
+            class_name,
+            parse_result,
+            scope,
+            collected_args,
+        )
     }
 
     /// `collected_args` are the call's arguments when the caller has already inferred them and no
@@ -242,44 +253,142 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        let mut relation_cache = HashMap::new();
-        // A `nil` arm that no overload accepts would raise, so the other arms pick the overload.
-        if arg_types
-            .iter()
-            .any(|ty| matches!(ty, Type::Union(parts) if parts.contains(&Type::Nil)))
-            && !overloads.iter().any(|overload| {
-                self.rbs_method_type_accepts_call(
-                    &overload.method_type,
-                    &arg_types,
-                    &kw_arg_types,
-                    receiver_type,
-                    &mut relation_cache,
-                )
-            })
-        {
-            arg_types = arg_types.iter().map(Self::remove_nil).collect();
-        }
-
         let receiver_type_args = Self::extract_type_args(receiver_type);
         let mut type_vars = self.class_type_vars_from_args(&receiver_class, &receiver_type_args);
         Self::seed_enumerable_elem_type_var(&receiver_class, &receiver_type_args, &mut type_vars);
+        let selection = OverloadSelection {
+            overloads: &overloads,
+            receiver_type,
+            receiver_class: &receiver_class,
+            method_name,
+            call_has_block: call_node.block().is_some(),
+            type_vars: &type_vars,
+        };
 
-        let call_has_block = call_node.block().is_some();
+        let mut relation_cache = HashMap::new();
+        if arg_types.iter().any(|ty| matches!(ty, Type::Union(_)))
+            && !self.overload_accepts_any(
+                &selection,
+                &arg_types,
+                &kw_arg_types,
+                &mut relation_cache,
+            )
+        {
+            if let MemberSelection::Selected(Some(ret)) = self.select_overload_return_per_member(
+                &selection,
+                &arg_types,
+                &kw_arg_types,
+                &mut relation_cache,
+            ) {
+                return Some(ret);
+            }
+            // A `nil` arm that no overload accepts would raise, so the other arms pick the
+            // overload.
+            if arg_types
+                .iter()
+                .any(|ty| matches!(ty, Type::Union(parts) if parts.contains(&Type::Nil)))
+            {
+                arg_types = arg_types.iter().map(Self::remove_nil).collect();
+            }
+        }
+        self.select_overload_return(&selection, &arg_types, &kw_arg_types, &mut relation_cache)
+    }
+
+    fn overload_accepts_any(
+        &self,
+        selection: &OverloadSelection<'_>,
+        arg_types: &[Type],
+        kw_arg_types: &HashMap<String, Type>,
+        relation_cache: &mut RbsRelationCache,
+    ) -> bool {
+        selection.overloads.iter().any(|overload| {
+            self.rbs_method_type_accepts_call(
+                &overload.method_type,
+                arg_types,
+                kw_arg_types,
+                selection.receiver_type,
+                relation_cache,
+            )
+        })
+    }
+
+    /// A union argument that no overload takes whole picks an overload for each member, and the
+    /// call returns what those overloads return. A member that no overload takes raises, so it
+    /// adds nothing. Members of later union arguments split the same way when still needed.
+    fn select_overload_return_per_member(
+        &mut self,
+        selection: &OverloadSelection<'_>,
+        arg_types: &[Type],
+        kw_arg_types: &HashMap<String, Type>,
+        relation_cache: &mut RbsRelationCache,
+    ) -> MemberSelection {
+        if self.overload_accepts_any(selection, arg_types, kw_arg_types, relation_cache) {
+            return MemberSelection::Selected(self.select_overload_return(
+                selection,
+                arg_types,
+                kw_arg_types,
+                relation_cache,
+            ));
+        }
+        let Some((index, Type::Union(members))) = arg_types
+            .iter()
+            .enumerate()
+            .find(|(_, ty)| matches!(ty, Type::Union(_)))
+        else {
+            return MemberSelection::Rejected;
+        };
+        let mut member_args = arg_types.to_vec();
+        let mut returns = Vec::new();
+        for member in members.iter() {
+            member_args[index] = member.clone();
+            match self.select_overload_return_per_member(
+                selection,
+                &member_args,
+                kw_arg_types,
+                relation_cache,
+            ) {
+                MemberSelection::Rejected => {}
+                MemberSelection::Selected(Some(ret)) if ret != Type::Untyped => returns.push(ret),
+                MemberSelection::Selected(_) => return MemberSelection::Selected(None),
+            }
+        }
+        if returns.is_empty() {
+            MemberSelection::Rejected
+        } else {
+            MemberSelection::Selected(Some(Type::from_type_vec(returns)))
+        }
+    }
+
+    fn select_overload_return(
+        &mut self,
+        selection: &OverloadSelection<'_>,
+        arg_types: &[Type],
+        kw_arg_types: &HashMap<String, Type>,
+        relation_cache: &mut RbsRelationCache,
+    ) -> Option<Type> {
+        let OverloadSelection {
+            overloads,
+            receiver_type,
+            receiver_class,
+            method_name,
+            call_has_block,
+            type_vars,
+        } = *selection;
         let mut skipped_required_block_match = false;
         let args_are_unknown = arg_types.iter().chain(kw_arg_types.values()).any(|ty| {
             Self::is_unresolved_call_arg_type(ty)
                 || (!matches!(ty, Type::Union(_)) && Self::type_contains_untyped(ty))
         });
         let mut unknown_arg_return: Option<(String, Type)> = None;
-        for overload in &overloads {
+        for overload in overloads {
             let mt = &overload.method_type;
             if !call_has_block && !Self::rbs_method_type_callable_without_block(mt) {
                 if self.rbs_method_type_accepts_call(
                     mt,
-                    &arg_types,
-                    &kw_arg_types,
+                    arg_types,
+                    kw_arg_types,
                     receiver_type,
-                    &mut relation_cache,
+                    relation_cache,
                 ) {
                     skipped_required_block_match = true;
                 }
@@ -287,28 +396,28 @@ impl<'a> InferenceEngine<'a> {
             }
             if !self.rbs_method_type_accepts_call(
                 mt,
-                &arg_types,
-                &kw_arg_types,
+                arg_types,
+                kw_arg_types,
                 receiver_type,
-                &mut relation_cache,
+                relation_cache,
             ) {
                 continue;
             }
 
             let mut local_vars = self.class_type_vars_for_method_owner(
-                &receiver_class,
+                receiver_class,
                 receiver_type,
                 &overload.owner_class,
             );
-            for (name, ty) in &type_vars {
+            for (name, ty) in type_vars {
                 local_vars.entry(name.clone()).or_insert_with(|| ty.clone());
             }
 
             if !mt.type_params.is_empty() {
                 self.resolve_method_type_params_from_arg_types(
                     mt,
-                    &arg_types,
-                    &kw_arg_types,
+                    arg_types,
+                    kw_arg_types,
                     receiver_type,
                     &mut local_vars,
                 );
@@ -371,7 +480,7 @@ impl<'a> InferenceEngine<'a> {
                     || self
                         .registry
                         .resolve_method_call_owners(
-                            &receiver_class,
+                            receiver_class,
                             method_name,
                             matches!(receiver_type, Type::Singleton(_)),
                         )

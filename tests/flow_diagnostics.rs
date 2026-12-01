@@ -2025,6 +2025,71 @@ fn known_issue_correlated_conditions_do_not_narrow_a_local() {
 }
 
 #[test]
+fn date_minus_a_nullable_date_reads_the_date_overload() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Span\n",
+        "  def initialize(from, to)\n",
+        "    @from = from\n",
+        "    @to = to\n",
+        "  end\n",
+        "  def from = @from\n",
+        "  def to = @to\n",
+        "  def days = (to - from + 1) * 2\n",
+        "end\n",
+        "Span.new(Date.today, Date.today)\n",
+        "Span.new(nil, Date.today)\n",
+    );
+    // `Date#-` with a Date gives a Rational, so `*` exists on the result.
+    for compact in [false, true] {
+        let found: Vec<(u32, &str, String)> = diagnostics(source, compact)
+            .into_iter()
+            .map(|diagnostic| (diagnostic.line, diagnostic.code, diagnostic.message))
+            .collect();
+        assert!(found.is_empty(), "compact={compact}: {found:?}");
+    }
+}
+
+#[test]
+fn deferred_operator_call_does_not_guess_an_overload_that_needs_its_argument() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Span\n",
+        "  def initialize(from, to)\n",
+        "    @from = from\n",
+        "    @to = to\n",
+        "  end\n",
+        "  def days = (@to - @from) * 2\n",
+        "end\n",
+        "Span.new(Date.today, Date.today)\n",
+    );
+    // The first walk keeps `@to - @from` without its argument. Every `Date#-` overload takes
+    // one and they return different types, so the first overload's `Date` is not the receiver.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
+    }
+}
+
+#[test]
+fn instance_variable_receiver_picks_the_operator_overload_by_argument() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Calendar\n",
+        "  def initialize\n",
+        "    @from = Date.civil(2020, 1, 1)\n",
+        "    @to = Date.civil(2020, 2, 1)\n",
+        "  end\n",
+        "  def days = (@to - @from).floor\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
+    }
+}
+
+#[test]
 fn known_issue_pathname_expand_path_rejects_a_pathname_directory() {
     let source = concat!(
         "require \"pathname\"\n",

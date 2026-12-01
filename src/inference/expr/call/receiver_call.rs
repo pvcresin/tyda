@@ -772,6 +772,24 @@ impl<'a> InferenceEngine<'a> {
             {
                 break 'recv wrap(result);
             }
+            // The resolved receiver picks its overload by argument, as a known receiver does.
+            if effective_receiver != *safe_nav_receiver_type
+                && let Some(overload_result) = self.resolve_overloaded_call(
+                    &call_node,
+                    &effective_receiver,
+                    method_name,
+                    class_name,
+                    parse_result,
+                    scope,
+                    (arg_state.call_args_collected && self.class_loads == class_loads_before_args)
+                        .then_some((
+                            arg_state.call_arg_types_for_generic.as_slice(),
+                            &arg_state.call_kw_arg_types_for_generic,
+                        )),
+                )
+            {
+                break 'recv wrap(overload_result);
+            }
             let resolved =
                 self.resolve_method_on_call(&effective_receiver, method_name, &call_node);
             let resolved = if call_node.block().is_some() {

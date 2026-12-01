@@ -8745,6 +8745,35 @@ impl TypeRegistry {
         })
     }
 
+    /// Whether a call whose arguments are unknown has an unknown return: every RBS overload
+    /// takes an argument, so the call had one, and the overloads give different returns.
+    pub(crate) fn return_needs_unknown_arguments(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        prefer_singleton: bool,
+    ) -> bool {
+        let Some((owner, is_singleton)) =
+            self.resolve_first_method_call_owner_ref(class_name, method_name, prefer_singleton)
+        else {
+            return false;
+        };
+        let Some(method) = self
+            .class_data
+            .get(owner)
+            .and_then(|data| Self::method_for_lookup_kind(data, method_name, Some(is_singleton)))
+        else {
+            return false;
+        };
+        let overloads = &method.rbs_method_types;
+        overloads.iter().all(|overload| {
+            let ft = &overload.function_type;
+            !ft.required_positionals.is_empty()
+                || !ft.trailing_positionals.is_empty()
+                || !ft.required_keywords.is_empty()
+        }) && Self::rbs_overload_returns_disagree(overloads)
+    }
+
     fn rbs_overload_returns_disagree(overloads: &[rbs_ir::MethodType]) -> bool {
         let Some((first, rest)) = overloads.split_first() else {
             return false;
