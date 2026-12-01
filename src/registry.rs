@@ -9767,7 +9767,7 @@ impl TypeRegistry {
 
     /// The classes and modules that mix in or inherit from `name`, read from the subclass index,
     /// or from the class bodies when this registry has no index (a materialized file snapshot).
-    fn direct_descendants(&self, name: &str) -> Vec<&str> {
+    pub(crate) fn direct_descendants(&self, name: &str) -> Vec<&str> {
         let tail = self.tail();
         if tail.subclass_index.is_some() || tail.module_includer_index.is_some() {
             return self
@@ -9792,6 +9792,88 @@ impl TypeRegistry {
             .collect();
         children.sort_unstable();
         children
+    }
+
+    /// The abstract methods (`note_abstract_method`) of `classes`, in a stable order.
+    pub(crate) fn abstract_methods_of(&self, classes: &FxHashSet<Sym>) -> Vec<(Sym, Sym)> {
+        let mut methods: Vec<(Sym, Sym)> = self
+            .abstract_methods
+            .iter()
+            .filter(|(class_name, _)| classes.contains(class_name))
+            .copied()
+            .collect();
+        methods.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+        });
+        methods
+    }
+
+    /// The classes that replace `class_name#method_name` by mixing in or inheriting from it,
+    /// with the ones in between that do not define it.
+    pub(crate) fn overriding_descendants(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut queue: Vec<&str> = self.direct_descendants(class_name);
+        let mut visited: FxHashSet<&str> = FxHashSet::default();
+        visited.insert(class_name);
+        while let Some(child) = queue.pop() {
+            if !visited.insert(child) {
+                continue;
+            }
+            found.push(child.to_string());
+            let defines = self
+                .class_data
+                .get(child)
+                .and_then(|data| Self::method_for_lookup_kind(data, method_name, Some(false)))
+                .is_some();
+            if !defines {
+                queue.extend(self.direct_descendants(child));
+            }
+        }
+        found
+    }
+
+    /// Writes, for the module methods of `classes` that end in an abstract self call and never
+    /// return, the return of the definitions that replace the abstract method. A file snapshot
+    /// keeps only its own classes, so the result is kept before the replacing classes go.
+    pub(crate) fn settle_abstract_self_call_returns(&mut self, classes: &FxHashSet<Sym>) {
+        let mut keys: Vec<(Sym, Sym)> = self
+            .tail_self_calls
+            .keys()
+            .filter(|(class_name, _)| classes.contains(class_name))
+            .copied()
+            .collect();
+        keys.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+        });
+        let updates: Vec<(Sym, Sym, Type)> = keys
+            .into_iter()
+            .filter_map(|(class_name, method_name)| {
+                let method = self.class_data.get(&class_name).and_then(|data| {
+                    Self::method_for_lookup_kind(data, &method_name, Some(false))
+                })?;
+                let resolved = self.resolve_deferred_refs_for_context(
+                    &class_name,
+                    false,
+                    &method.raw_return_type,
+                );
+                if resolved != Type::Bot {
+                    return None;
+                }
+                let replaced = self.abstract_self_call_override_return(&class_name, method)?;
+                Some((class_name, method_name, replaced))
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        for (class_name, method_name, replaced) in updates {
+            self.update_method_return_type_variant(&class_name, &method_name, false, replaced);
+        }
+        self.invalidate_resolve_cache();
     }
 
     pub(crate) fn note_tail_self_call(

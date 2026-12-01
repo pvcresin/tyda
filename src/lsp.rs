@@ -6737,15 +6737,32 @@ end
     }
 
     #[test]
-    fn known_issue_display_misses_overrides_in_other_files() {
-        for (base, child) in [
+    fn display_reads_abstract_method_overrides_in_other_files_like_the_cli() {
+        // `tests/cli.rs` checks the same files render these signatures in the CLI.
+        for (base, child, method, expected) in [
             (
-                "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
                 "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+                "run",
+                "-> \"project\"",
             ),
             (
-                "class StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+                "run",
+                "-> untyped",
+            ),
+            (
+                "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+                "perform",
+                "-> void",
+            ),
+            (
+                "class StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
                 "class ProjectWorker < StuckJob\n  def track = \"project\"\nend\n",
+                "run",
+                "-> \"project\"",
             ),
         ] {
             let mut state = new_test_state();
@@ -6753,18 +6770,15 @@ end
             insert_analyzed_test_file(&mut state, "project_worker.rb", child);
             let (analysis, _registry) =
                 TydaLsp::analyze_current_file_for_display(&mut state, "stuck_job.rb", base);
-            let (_class_name, method) = analysis
+            let (_class_name, sig) = analysis
                 .methods_for_file("stuck_job.rb")
                 .into_iter()
-                .find(|(_class_name, method)| method.name == "perform")
+                .find(|(_class_name, sig)| sig.name == method)
                 .expect("method");
-            // Known issue: the CLI and the workspace projection read the override in the other
-            // file (`-> "project"`), but the display analysis of the current file does not see
-            // the subclasses or includers of other files.
             assert_eq!(
-                format_method_sig_for_lens_with_names(&method, true),
-                "-> bot",
-                "known issue fixed; assert `-> \"project\"` instead"
+                format_method_sig_for_lens_with_names(&sig, true),
+                expected,
+                "{base}{child}"
             );
         }
     }

@@ -3134,6 +3134,8 @@ fn build_engine_from_parse<'a>(
         timings.definition_collection = top_level_collection_started.elapsed();
 
         if !resolution_depth.keeps_only_exported_facts() {
+            engine.load_abstract_method_overriders();
+
             let build_subclass_index_started = Instant::now();
             engine.build_subclass_index();
             timings.build_subclass_index = build_subclass_index_started.elapsed();
@@ -3215,6 +3217,7 @@ fn build_engine_from_parse<'a>(
             engine.preload_receiver_reference_types();
             timings.receiver_reference_preload = receiver_reference_preload_started.elapsed();
 
+            engine.settle_abstract_self_call_returns();
             engine.apply_void_when_unknown_returns();
         }
 

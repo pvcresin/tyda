@@ -1690,27 +1690,43 @@ fn render_rails_project(files: &[(&str, &str)]) -> String {
 }
 
 #[test]
-fn module_method_ending_in_an_abstract_method_reads_overrides_in_other_files() {
-    // `lsp::tests::known_issue_display_misses_overrides_in_other_files` pins the display of the
-    // same files, which does not see the override yet.
-    let dir = tempfile::tempdir().expect("failed to create tempdir");
-    for (path, content) in [
+fn abstract_method_overrides_in_other_files_read_the_same_as_the_lsp_display() {
+    // `lsp::tests::display_reads_abstract_method_overrides_in_other_files_like_the_cli` checks
+    // the same files in the LSP display.
+    for (base, child, expected) in [
         (
-            "stuck_job.rb",
-            "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+            "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+            "  def run: -> \"project\"\n",
         ),
         (
-            "project_worker.rb",
-            "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+            "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+            "  def run: -> untyped\n",
+        ),
+        (
+            "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+            "  def perform: -> void\n",
+        ),
+        (
+            "class StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker < StuckJob\n  def track = \"project\"\nend\n",
+            "  def run: -> \"project\"\n",
         ),
     ] {
-        fs::write(dir.path().join(path), content).expect("failed to write file");
-    }
-    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in ["  def perform: -> \"project\"\n", "  def track: -> bot\n"] {
-        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        fs::write(dir.path().join("stuck_job.rb"), base).expect("failed to write file");
+        fs::write(dir.path().join("project_worker.rb"), child).expect("failed to write file");
+        let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected),
+            "missing `{}`: {stdout}",
+            expected.trim()
+        );
+        assert!(stdout.contains("  def track: -> bot\n"), "{stdout}");
     }
 }
 

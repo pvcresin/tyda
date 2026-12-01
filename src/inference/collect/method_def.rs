@@ -737,6 +737,10 @@ impl<'a> InferenceEngine<'a> {
             self.registry.note_abstract_method(class_name, &method_name);
         }
         if !is_singleton
+            && self
+                .registry
+                .class_data_for(class_name)
+                .is_some_and(|data| data.is_module)
             && let Some(called) = def_node
                 .body()
                 .and_then(|body| Self::last_statement_self_call_name(&body))

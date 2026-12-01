@@ -1394,6 +1394,43 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    /// Loads, from the workspace context, the classes of other files that replace this file's
+    /// abstract methods (`raise NotImplementedError`), so self calls to them read the same
+    /// definitions as the workspace does.
+    pub fn load_abstract_method_overriders(&mut self) {
+        let Some(external) = self.external_rbs else {
+            return;
+        };
+        let file_classes: FxHashSet<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        let abstract_methods = self.registry.abstract_methods_of(&file_classes);
+        let mut to_load: Vec<String> = Vec::new();
+        for (class_name, method_name) in abstract_methods {
+            to_load
+                .extend(external.overriding_descendants(class_name.as_str(), method_name.as_str()));
+        }
+        for class_name in to_load {
+            self.ensure_external_class(&class_name);
+        }
+    }
+
+    /// Settles this file's module methods that end in an abstract self call (see
+    /// `TypeRegistry::settle_abstract_self_call_returns`).
+    pub fn settle_abstract_self_call_returns(&mut self) {
+        let file_classes: FxHashSet<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        self.registry
+            .settle_abstract_self_call_returns(&file_classes);
+    }
+
     /// `void` for this file's convention methods whose return stays unknown.
     pub fn apply_void_when_unknown_returns(&mut self) {
         let class_names: Vec<Sym> = self
