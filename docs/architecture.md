@@ -319,7 +319,9 @@ snapshot は `first_walk_call_snapshots` に残し、`missing_method` 診断は�
 文の走査がその呼び出しを文と同じように 1 回走査する。受け手が後で決まると呼び出し元の型で再走査するが、
 coverage は hover と同じく型の付いた走査の結果を数えるので、重なっても悪いほうにならない。
 引数なしの self 呼び出しへの nil ガードは、後続の文が self facts を無効化するまで同じ呼び出しに効く。定義が後方にある
-メソッドも遅延参照のまま絞り込む。
+メソッドも遅延参照のまま絞り込む。`x` と `self.x` は同じ subject で、片方のガードはもう片方の読み出しにも効き、
+どちらへの書き込みも両方の fact を消す。括弧で囲んだ条件（`(a && b) ? ... : ...`）も括弧なしと同じく絞る。
+`def` で上書きしていない Active Record の column reader は self に書かない pure reader として扱う。
 
 self facts（ivar と引数なし self 呼び出しの絞り込み）は、ivar に書く可能性のある文で終わる
 （`inference/self_effects.rs`）。文の ivar 代入と、self 呼び出しの呼び先が書く ivar を見る。呼び先は
