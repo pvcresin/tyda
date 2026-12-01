@@ -191,7 +191,7 @@ warning が継続する場合や runner 環境が変わった場合は、まず�
 | `subject/mastodon` | 中 | 0.88s（3 runs、2026-08-27） | 147–161MB |
 | `subject/gitlab/app` | 大、6,455 files | 1.84s（6 runs 中央、2026-08-27、compact-scan 0.75s） | 283–297MB（6 runs、range） |
 | `subject/optcarrot` | 小、42 files | 0.30s（3 runs 中央、2026-09-05、worker 2） | 54–61MB（3 runs、range） |
-| `subject/gitlab`（全体） | 大、11,735 files | 4.4s（1 run、2026-11-08） | 475MB（1 run） |
+| `subject/gitlab`（全体） | 大、11,735 files | 3.2s（1 run、2026-11-30、user CPU 12.0s） | 530MB（1 run） |
 
 gitlab 全体は CI の対象外で、2026-11 時点の main では 120 秒以内に終わらなかった。原因は
 `resolve_method_param_refs_from_call_sites_for_classes` が呼び出し元の文脈をたどって引数の型を
@@ -199,6 +199,16 @@ gitlab 全体は CI の対象外で、2026-11 時点の main では 120 秒以�
 解き直し、hop ごとに分岐が増えていたこと。クラスごとの読み取り専用区間に `DeferredHopMemoScope`
 を張ると、gitlab/app・mastodon の RBS 出力は byte-identical のまま全体が 4.4 秒になった。
 `app/services` と `lib/gitlab`・`lib/api` が揃うと発生し、各ディレクトリ単体では再現しない。
+
+2026-11-30 には gitlab 全体が user CPU 36 秒・peak RSS 14–15.6GB に悪化した（gitlab/app・mastodon は
+正常）。`TruthyProjection` などの射影は、中身を解いた結果がまだ参照なら一段深く解き直す。ivar の保存値が
+別メソッドの引数（`params.delete(:user)` の `params`）を読んでいると、その文脈では決して具体型に
+ならないのに、解き直すたびに呼び出し元の引数に残った `@user` を展開し、型が段ごとに倍になっていた。
+これまでは `DEFERRED_REF_MAX_DEPTH` = 16 で打ち切られて見えなかったが、上限を 256 に上げた変更で
+表に出た（`Users::UpdateService#synced_attributes`）。引数参照を含む射影は解き直さず call-site の
+replay に任せると、gitlab 全体は 3.2 秒・530MB に戻り、`TYDA_GUARD_STATS=1` の `DeferredRefDepth` は
+0 回になった。RBS 出力は gitlab 全体以外の subject で byte-identical。gitlab 全体は修正前の
+binary が完走しないため、修正前が書き出せた先頭 96.5% が一致することを確認した。
 
 `--diagnostics` は targets に加えて workspace context を読むため、通常の RBS render と別軸で
 比較する。
