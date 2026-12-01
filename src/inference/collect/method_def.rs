@@ -729,6 +729,21 @@ impl<'a> InferenceEngine<'a> {
         if let Some(body) = def_node.body() {
             last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
         }
+        if !is_singleton
+            && def_node
+                .body()
+                .is_some_and(|body| Self::body_only_raises_not_implemented(&body))
+        {
+            self.registry.note_abstract_method(class_name, &method_name);
+        }
+        if !is_singleton
+            && let Some(called) = def_node
+                .body()
+                .and_then(|body| Self::last_statement_self_call_name(&body))
+        {
+            self.registry
+                .note_tail_self_call(class_name, &method_name, &called);
+        }
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
         if !is_singleton && !return_is_replay_placeholder {

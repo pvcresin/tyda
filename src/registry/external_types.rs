@@ -201,6 +201,14 @@ impl TypeRegistry {
         self.carry_source_namespaces(rbs_registry);
         self.void_when_unknown_returns
             .extend(rbs_registry.void_when_unknown_returns.iter().copied());
+        self.abstract_methods
+            .extend(rbs_registry.abstract_methods.iter().copied());
+        self.tail_self_calls.extend(
+            rbs_registry
+                .tail_self_calls
+                .iter()
+                .map(|(key, called)| (*key, *called)),
+        );
         // carry over unresolved method aliases; finalize once ancestors are complete.
         for pending in &rbs_registry.pending_method_aliases {
             self.push_pending_method_alias(pending.clone());

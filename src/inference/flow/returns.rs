@@ -479,6 +479,66 @@ impl<'a> InferenceEngine<'a> {
         method_name == "perform" && (class_name.ends_with("Worker") || class_name.ends_with("Job"))
     }
 
+    /// The method named by a body's last statement when it is a call on implicit or explicit
+    /// `self` without a block.
+    pub(in crate::inference) fn last_statement_self_call_name(body: &Node<'_>) -> Option<String> {
+        let statement = body.as_statements_node()?.body().iter().last()?;
+        let call = statement.as_call_node()?;
+        if call.block().is_some()
+            || call
+                .receiver()
+                .is_some_and(|receiver| receiver.as_self_node().is_none())
+        {
+            return None;
+        }
+        Some(String::from_utf8_lossy(call.name().as_slice()).into_owned())
+    }
+
+    /// A body that is only `raise NotImplementedError` (or `fail`, with a message or `.new`):
+    /// a method left for the including or inheriting class to define.
+    pub(in crate::inference) fn body_only_raises_not_implemented(body: &Node<'_>) -> bool {
+        let statement = match body.as_statements_node() {
+            Some(statements) => {
+                let mut nodes = statements.body().iter();
+                match (nodes.next(), nodes.next()) {
+                    (Some(node), None) => node,
+                    _ => return false,
+                }
+            }
+            None => return false,
+        };
+        let Some(call) = statement.as_call_node() else {
+            return false;
+        };
+        if call.receiver().is_some() || !matches!(call.name().as_slice(), b"raise" | b"fail") {
+            return false;
+        }
+        let Some(first) = call
+            .arguments()
+            .and_then(|args| args.arguments().iter().next())
+        else {
+            return false;
+        };
+        let first = match first.as_call_node() {
+            Some(new_call) if new_call.name().as_slice() == b"new" => match new_call.receiver() {
+                Some(receiver) => receiver,
+                None => return false,
+            },
+            _ => first,
+        };
+        let name = if let Some(constant) = first.as_constant_read_node() {
+            constant.name()
+        } else if let Some(path) = first.as_constant_path_node() {
+            match path.name() {
+                Some(name) => name,
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        name.as_slice() == b"NotImplementedError"
+    }
+
     pub(in crate::inference) fn last_statement_is_ivar_assign(body: &Node<'_>) -> bool {
         match body {
             Node::StatementsNode { .. } => {

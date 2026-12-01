@@ -266,3 +266,39 @@ class NilJob < BaseJob
   def perform: -> nil
 end
 ```
+
+## A job module perform ending in an abstract method with unknown overrides is void
+
+### update
+
+```ruby
+module StuckJob
+  def perform
+    count = 1
+    track_metrics(count)
+  end
+
+  def track_metrics(count) = raise(NotImplementedError)
+end
+
+class ProjectStuckWorker
+  include StuckJob
+
+  def track_metrics(count) = Metrics.add_event(:stuck, count: count)
+end
+```
+
+### result
+
+```rbs
+class ProjectStuckWorker
+  include StuckJob
+
+  def track_metrics: (untyped count) -> untyped
+end
+
+module StuckJob
+  def perform: -> void
+  def track_metrics: (Integer count) -> bot
+end
+```

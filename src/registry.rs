@@ -3021,6 +3021,10 @@ pub struct TypeRegistry {
     /// Instance methods whose names make them `void` by convention, but whose returns were still
     /// deferred when collected. Each is `void` only if its return stays unknown.
     void_when_unknown_returns: FxHashSet<(Sym, Sym)>,
+    /// Instance methods whose body is only `raise NotImplementedError`: a definition to replace.
+    abstract_methods: FxHashSet<(Sym, Sym)>,
+    /// Instance methods of modules whose last statement is a self call, with the method called.
+    tail_self_calls: FxHashMap<(Sym, Sym), Sym>,
     /// resolved-param cache: valid because the registry is immutable during resolution. Call `invalidate_resolve_cache` after mutation.
     resolve_params_cache: ParamCache,
     /// frozen param cache: write-locked to make parallel render deterministic. Inserting under the degraded guard would leak scheduling-dependent signatures.
@@ -3147,6 +3151,8 @@ impl Clone for TypeRegistry {
             has_dirty_patterns: self.has_dirty_patterns,
             param_dependent_returns: self.param_dependent_returns.clone(),
             void_when_unknown_returns: self.void_when_unknown_returns.clone(),
+            abstract_methods: self.abstract_methods.clone(),
+            tail_self_calls: self.tail_self_calls.clone(),
             resolve_params_cache: ParamCache::default(),
             resolve_params_cache_frozen: std::sync::atomic::AtomicBool::new(false),
             owner_lookup_cache: OwnerLookupCache::default(),
@@ -9754,6 +9760,112 @@ impl TypeRegistry {
         }
     }
 
+    pub(crate) fn note_abstract_method(&mut self, class_name: &str, method_name: &str) {
+        self.abstract_methods
+            .insert((Sym::new(class_name), Sym::new(method_name)));
+    }
+
+    /// The classes and modules that mix in or inherit from `name`, read from the subclass index,
+    /// or from the class bodies when this registry has no index (a materialized file snapshot).
+    fn direct_descendants(&self, name: &str) -> Vec<&str> {
+        let tail = self.tail();
+        if tail.subclass_index.is_some() || tail.module_includer_index.is_some() {
+            return self
+                .includers_of(name)
+                .iter()
+                .chain(self.subclasses_of(name))
+                .map(|child| child.as_ref())
+                .collect();
+        }
+        let mut children: Vec<&str> = self
+            .class_data
+            .iter()
+            .filter(|(class_name, data)| {
+                data.mixins.iter().any(|mixin| {
+                    self.resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
+                        == name
+                }) || data.superclass.as_ref().is_some_and(|superclass| {
+                    self.resolve_superclass_ref_borrow(class_name, superclass.as_ref()) == name
+                })
+            })
+            .map(|(class_name, _)| class_name.as_str())
+            .collect();
+        children.sort_unstable();
+        children
+    }
+
+    pub(crate) fn note_tail_self_call(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        called: &str,
+    ) {
+        self.tail_self_calls.insert(
+            (Sym::new(class_name), Sym::new(method_name)),
+            Sym::new(called),
+        );
+    }
+
+    /// The return of a module method that never returns only because it ends in a self call to an
+    /// abstract method of the module (`raise NotImplementedError`): the union of the definitions in
+    /// the classes that mix the module in, which replace it. `None` when no includer defines it.
+    pub(crate) fn abstract_self_call_override_return(
+        &self,
+        module_name: &str,
+        method: &MethodDef,
+    ) -> Option<Type> {
+        let module_key = Sym::new(module_name);
+        let called = self.tail_self_calls.get(&(module_key, method.name))?;
+        if method.is_singleton
+            || !self
+                .class_data
+                .get(module_name)
+                .is_some_and(|data| data.is_module)
+            || !self.abstract_methods.contains(&(module_key, *called))
+        {
+            return None;
+        }
+        let mut owners: Vec<&str> = Vec::new();
+        let mut queue: Vec<&str> = self.direct_descendants(module_name);
+        let mut visited: FxHashSet<&str> = FxHashSet::default();
+        visited.insert(module_name);
+        while let Some(class_name) = queue.pop() {
+            if !visited.insert(class_name) {
+                continue;
+            }
+            let Some(data) = self.class_data.get(class_name) else {
+                continue;
+            };
+            if Self::method_for_lookup_kind(data, called.as_str(), Some(false)).is_some() {
+                owners.push(class_name);
+            } else {
+                queue.extend(self.direct_descendants(class_name));
+            }
+        }
+        if owners.is_empty() {
+            return None;
+        }
+        owners.sort_unstable();
+        let returns: Vec<Type> = owners
+            .into_iter()
+            .filter_map(|owner| {
+                let data = self.class_data.get(owner)?;
+                let definition = Self::method_for_lookup_kind(data, called.as_str(), Some(false))?;
+                let resolved = self.resolve_deferred_refs_for_context(
+                    owner,
+                    false,
+                    &definition.raw_return_type,
+                );
+                Some(if Self::is_concrete_for_global_resolve(&resolved) {
+                    resolved
+                } else {
+                    Type::Untyped
+                })
+            })
+            .collect();
+        (!returns.is_empty()).then(|| Type::from_type_vec_preserve_untyped(returns))
+    }
+
     pub(crate) fn note_void_when_unknown_return(&mut self, class_name: &str, method_name: &str) {
         self.void_when_unknown_returns
             .insert((Sym::new(class_name), Sym::new(method_name)));
@@ -9782,7 +9894,9 @@ impl TypeRegistry {
                 method.origin.is_user_source()
                     && method.attr_ivar.is_none()
                     && !method.has_annotation()
-                    && !Self::is_concrete_for_global_resolve(&method.raw_return_type)
+                    // A `bot` ending in an abstract method renders the replacing definitions.
+                    && (method.raw_return_type == Type::Bot
+                        || !Self::is_concrete_for_global_resolve(&method.raw_return_type))
                     && self
                         .build_method_sig_for_receiver(&class_name, &class_name, method)
                         .return_type

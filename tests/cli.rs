@@ -1690,6 +1690,31 @@ fn render_rails_project(files: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn module_method_ending_in_an_abstract_method_reads_overrides_in_other_files() {
+    // `lsp::tests::known_issue_display_misses_overrides_in_other_files` pins the display of the
+    // same files, which does not see the override yet.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, content) in [
+        (
+            "stuck_job.rb",
+            "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+        ),
+        (
+            "project_worker.rb",
+            "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+        ),
+    ] {
+        fs::write(dir.path().join(path), content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in ["  def perform: -> \"project\"\n", "  def track: -> bot\n"] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
 fn void_by_convention_reads_the_same_as_the_lsp_display() {
     // `lsp::tests::display_reads_void_convention_returns_from_other_files_like_the_cli`
     // checks the same files in the LSP display.

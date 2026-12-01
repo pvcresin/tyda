@@ -202,6 +202,146 @@ class Child < Base
 end
 ```
 
+## A module method ending in an abstract method returns what the including classes define
+
+### update
+
+```ruby
+module Tracker
+  def run
+    prepare
+    track
+  end
+
+  def prepare = nil
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+```
+
+### result
+
+```rbs
+class GroupTracker
+  include Tracker
+
+  def track: -> :group
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track: -> "project"
+end
+
+module Tracker
+  def run: -> ("project" | :group)
+  def prepare: -> nil
+  def track: -> bot
+end
+```
+
+## A module method ending in an abstract method with an unknown override is untyped
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise NotImplementedError, "define track"
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = Metrics.add_event(:project)
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+
+  def track: -> untyped
+end
+
+module Tracker
+  def run: -> untyped
+  def track: -> bot
+end
+```
+
+## An abstract method inside a union adds nothing from the including classes
+
+### update
+
+```ruby
+module Tracker
+  def run(cached)
+    cached || track
+  end
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = Metrics.add_event(:project)
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+
+  def track: -> untyped
+end
+
+module Tracker
+  def run: (untyped cached) -> untyped
+  def track: -> bot
+end
+```
+
+## A module method ending in an abstract method nobody defines never returns
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+```
+
+### result
+
+```rbs
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+```
+
 ## Parent call passes its arguments to a subclass method
 
 ### update

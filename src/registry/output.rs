@@ -1267,8 +1267,16 @@ impl TypeRegistry {
                 method.is_singleton,
                 substituted,
             );
-            if Self::type_contains_param_ref(&resolved) {
+            let resolved = if Self::type_contains_param_ref(&resolved) {
                 self.resolve_param_refs_from_resolved(&resolved, &params)
+            } else {
+                resolved
+            };
+            // Ending in an abstract method does not make the module method always raise: the
+            // classes that mix the module in replace that method.
+            if resolved == Type::Bot {
+                self.abstract_self_call_override_return(owner_class, method)
+                    .unwrap_or(resolved)
             } else {
                 resolved
             }

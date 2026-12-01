@@ -6710,6 +6710,66 @@ end
     }
 
     #[test]
+    fn display_reads_abstract_method_overrides_in_the_same_file() {
+        let mut state = new_test_state();
+        let source = concat!(
+            "module StuckJob\n",
+            "  def perform = track\n",
+            "  def track = raise(NotImplementedError)\n",
+            "end\n",
+            "class ProjectWorker\n",
+            "  include StuckJob\n",
+            "  def track = \"project\"\n",
+            "end\n",
+        );
+        insert_analyzed_test_file(&mut state, "stuck_job.rb", source);
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "stuck_job.rb", source);
+        let (_class_name, method) = analysis
+            .methods_for_file("stuck_job.rb")
+            .into_iter()
+            .find(|(class_name, method)| class_name == "StuckJob" && method.name == "perform")
+            .expect("method");
+        assert_eq!(
+            format_method_sig_for_lens_with_names(&method, true),
+            "-> \"project\""
+        );
+    }
+
+    #[test]
+    fn known_issue_display_misses_overrides_in_other_files() {
+        for (base, child) in [
+            (
+                "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+            ),
+            (
+                "class StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker < StuckJob\n  def track = \"project\"\nend\n",
+            ),
+        ] {
+            let mut state = new_test_state();
+            insert_analyzed_test_file(&mut state, "stuck_job.rb", base);
+            insert_analyzed_test_file(&mut state, "project_worker.rb", child);
+            let (analysis, _registry) =
+                TydaLsp::analyze_current_file_for_display(&mut state, "stuck_job.rb", base);
+            let (_class_name, method) = analysis
+                .methods_for_file("stuck_job.rb")
+                .into_iter()
+                .find(|(_class_name, method)| method.name == "perform")
+                .expect("method");
+            // Known issue: the CLI and the workspace projection read the override in the other
+            // file (`-> "project"`), but the display analysis of the current file does not see
+            // the subclasses or includers of other files.
+            assert_eq!(
+                format_method_sig_for_lens_with_names(&method, true),
+                "-> bot",
+                "known issue fixed; assert `-> \"project\"` instead"
+            );
+        }
+    }
+
+    #[test]
     fn definition_line_method_sig_from_fresh_analysis_uses_same_file_callsites() {
         let loader = stdlib_loader();
         let source = "def foo(x)\n  x\nend\n\nfoo(1.0)\n";
