@@ -1283,4 +1283,21 @@ impl<'a> InferenceEngine<'a> {
             new_return_type,
         );
     }
+
+    fn source_slice_may_contain_late_constant_reference(
+        source: &[u8],
+        start: usize,
+        end: usize,
+        names: &[String],
+        unknown_lookup_change: bool,
+    ) -> bool {
+        if unknown_lookup_change
+            && Self::source_slice_may_contain_constant_reference(source, start, end)
+        {
+            return true;
+        }
+        names
+            .iter()
+            .any(|name| Self::source_slice_may_contain_constant_name(source, start, end, name))
+    }
 }

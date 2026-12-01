@@ -57,7 +57,8 @@ receiver 候補が ivar 参照だけなら再推論を起動しない。receiver
 `InferenceEngine`（`inference.rs`）は 1 つの struct で、メソッドは責務ごとの子モジュールに分けて
 実装する。各ファイルは `use super::*;`（または `use crate::inference::*;`）と `impl InferenceEngine`
 を持ち、ほかのモジュールから呼ぶメソッドだけを `pub(in crate::inference)` にする。1 つのモジュールだけが
-使う型や関数はそのモジュールに置き、複数のモジュールが使うものだけを `inference.rs` に残す。
+使う型や関数はそのモジュールに置き、複数のモジュールが使うものだけを `inference.rs` に残す。各ファイルの
+先頭の `//!` が責務を 1 行で示すので、読むファイルはこの表と `//!` で絞る。
 
 | モジュール | 責務 |
 | --- | --- |
@@ -65,20 +66,36 @@ receiver 候補が ivar 参照だけなら再推論を起動しない。receiver
 | `setup.rs` / `finalize.rs` | 構築と設定 / registry・file analysis snapshot への書き出し |
 | `scope.rs` / `snapshot.rs` | walk が持ち回る scope / engine より長く残るファイル単位の結果と診断箇所 |
 | `node_guard.rs` / `source_location.rs` | 再帰推論の深さ・fuel 上限 / offset から位置への変換 |
-| `collect/` | 収集パス: top level、class body、静的なメタプログラミング、method 定義と summary |
-| `expr/` | 式ノードの型: `infer_node_type*` の入口（`infer_node.rs`）、呼び出し（`call_node.rs`）、制御構文（`control_flow.rs`）、リテラル |
-| `flow/` | 文の処理、分岐の合流、ループ、脱出、yield、rescue、代入、破壊的変更、再推論（replay） |
+| `collect/` | 収集パス: top level（`top_level.rs`）、class body（`class_body.rs`）、静的なメタプログラミング、method 定義（`method_def.rs`）と summary |
+| `expr/` | 式ノードの型。`infer_node.rs` はノードの種類ごとの振り分けだけを持ち、各ノードは `literals.rs`、`variable_nodes.rs`、`constant_nodes.rs`、`call_writes.rs`、`control_flow.rs` に置く |
+| `expr/call/` | 呼び出し（`CallNode`）: receiver なし（`self_call.rs`）、receiver あり（`receiver_call.rs`）、core メソッドの段（`receiver_core.rs`）、block 付き / なしの段（`receiver_blocks.rs`） |
+| `flow/` | 文の処理（`statements.rs`、代入文は `statement_writes.rs`）、分岐の合流、ループ、脱出、yield、rescue、代入、破壊的変更、再推論（replay） |
 | `narrowing/` | 条件、`case` / `when`、パターンマッチ、`is_a?`、self fact による絞り込み |
-| `calls/` | 呼び出しの解決: receiver、method lookup、overload、block、`super`、symbol proc、method object |
+| `calls/` | 呼び出しの解決: method lookup、未解決 receiver、overload、RBS の block 付き呼び出し、`super`、symbol proc、method object |
 | `builtins/` | core library メソッドの精密な結果（Array / Hash / String リテラル / Regexp / Set / Enumerator / Active Support） |
 | `rbs_types/` | RBS 型の型変数置換、構造一致、subtype 関係、interface 充足 |
 | `constants.rs` / `variables.rs` / `class_loading.rs` / `refinements.rs` / `annotations.rs` / `hover_snapshots.rs` | 定数解決 / 変数 / class の遅延ロード / refinement / inline 注釈 / hover 記録 |
 
-explicit receiver の呼び出しは `expr/call_node.rs` の `infer_receiver_call` が段を順に試す。静的な
-reflection（`infer_static_reflection_receiver_call`）、core メソッド（`infer_core_receiver_call`）、
-block 付き / なしの呼び出し（`infer_receiver_block_call` / `infer_receiver_blockless_call`）の各段は
-結果が決まれば `Some` を返す。新しい特殊ケースは該当する段に呼び出しを 1 つ足し、実装は `builtins/` や
-`calls/` などの該当モジュールに置く。
+#### 変更の置き場所（逆引き）
+
+| 変えたいこと | 見るところ |
+| --- | --- |
+| 特定のノード（`if`、`x ||= 1`、`@a`、定数など）の型 | `expr/infer_node.rs` の振り分けから該当メソッドへ。scope を更新する文としての扱いは `flow/statements.rs` と `flow/statement_writes.rs` |
+| explicit receiver の core メソッドの結果（`Array#zip`、`Hash#fetch`、`Struct.new` など） | `expr/call/receiver_core.rs` または `receiver_blocks.rs` の段に呼び出しを 1 つ足し、実装は `builtins/` の該当ファイルに置く |
+| receiver なしの呼び出し（`define_method`、`send`、Kernel メソッド） | `expr/call/self_call.rs` |
+| メソッド探索・overload の選択・未解決 receiver の遅延 | `calls/method_lookup.rs`、`calls/overloads.rs`、`calls/receiver_resolution.rs`、`calls/receiver_refs.rs` |
+| block の引数型・戻り値（RBS 経由） | `calls/block_generic.rs`、`calls/block_param_refinement.rs`、`flow/block_params.rs` |
+| 条件による絞り込み | `narrowing/conditions.rs`（入口）、種類ごとに `equality.rs` / `predicates.rs` / `kind_of.rs` / `patterns.rs` |
+| 分岐・ループの合流、到達しない文 | `flow/merge.rs`、`flow/loops.rs`、`flow/exits.rs` |
+| class body・method 定義の収集 | `collect/class_body.rs`、`collect/method_def.rs`、メタプログラミングは `collect/static_definitions.rs` |
+| 再推論（replay、backward propagation） | `flow/replay.rs` |
+| gem / framework の DSL | `plugins/`（core には入れない） |
+
+explicit receiver の呼び出しは `expr/call/receiver_call.rs` の `infer_receiver_call` が段を順に試す。
+各段は `ReceiverCall`（receiver の型、safe navigation、scope）を受け取り、結果が決まれば `Some` を
+返す。receiver なしの呼び出しは `self_call.rs` の `infer_receiverless_call` が `SelfCall` を使って
+同様に段を試す。新しい特殊ケースは該当する段に呼び出しを 1 つ足し、実装は `builtins/` や `calls/` などの
+該当モジュールに置く。
 
 Sorbet `sig { ... }` のブロック本体は型 DSL として扱い、通常コードとして推論しない。ブロック内の
 `returns` / `void` / `params` を enclosing class のメソッド呼び出しとして診断しない（実行時の

@@ -7326,6 +7326,42 @@ fn mutual_recursion_through_safe_navigation_finishes() {
 }
 
 #[test]
+fn narrowed_ivar_reading_callers_own_ivars_finishes() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(dir.path().join("Gemfile"), "").expect("failed to write Gemfile");
+    fs::write(
+        dir.path().join("s.rb"),
+        concat!(
+            "class S\n",
+            "  def initialize(params)\n",
+            "    @user = params.delete(:user)\n",
+            "  end\n",
+            "  def m\n",
+            "    if (x = @user.foo)\n",
+            "      x\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(dir.path().join("a.rb"), "S.new(user: @user, n: 1)\n").expect("failed to write a");
+    fs::write(dir.path().join("b.rb"), "S.new(user: @user)\n").expect("failed to write b");
+    fs::write(
+        dir.path().join("c.rb"),
+        "def self.c(user)\n  S.new(user: user)\nend\n",
+    )
+    .expect("failed to write c");
+    // The shape of gitlab `Users::UpdateService#synced_attributes`: the stored `@user` reads
+    // `params`, whose callers pass their own `@user`, so each re-resolution of the narrowed
+    // ivar unfolds it again and the type doubles at each level.
+    assert!(finishes_within(
+        dir.path(),
+        std::time::Duration::from_secs(5)
+    ));
+}
+
+#[test]
 fn known_issue_singleton_calling_same_named_instance_method_does_not_finish() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(dir.path().join("Gemfile"), "").expect("failed to write Gemfile");

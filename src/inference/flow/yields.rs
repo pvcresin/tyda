@@ -26,51 +26,6 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    pub(in crate::inference) fn source_defined_each_info(
-        &self,
-        class_name: &str,
-        collection_type: &Type,
-    ) -> Option<(IterationCardinality, Type)> {
-        let receiver_class = self.type_to_class_name(collection_type)?;
-        let receiver_class = self
-            .registry
-            .resolve_class_name_for_type_name(&receiver_class, class_name)
-            .unwrap_or(receiver_class);
-        let (owner, is_singleton) = self
-            .registry
-            .resolve_method_call_owners(&receiver_class, "each", false)
-            .into_iter()
-            .next()?;
-        let method = self
-            .registry
-            .lookup_method_def(&owner, "each", is_singleton)?;
-        if method.origin.is_rbs_file_source() || method.origin.is_synthetic_dsl() {
-            return None;
-        }
-        let meta = self
-            .registry
-            .lookup_method_block_meta(&owner, "each", is_singleton)?;
-        let can_yield =
-            meta.yields || !meta.yield_param_types.is_empty() || meta.forwarded_block.is_some();
-        let cardinality = if meta.yields_at_least_once {
-            IterationCardinality::AtLeastOnce
-        } else if can_yield {
-            IterationCardinality::Maybe
-        } else {
-            IterationCardinality::Never
-        };
-        let target_type = if meta.forwarded_block.is_some() && meta.yield_param_types.is_empty() {
-            Type::Untyped
-        } else {
-            match meta.yield_param_types.as_slice() {
-                [] => Type::Nil,
-                [single] => single.clone(),
-                params => Type::Tuple(params.to_vec()),
-            }
-        };
-        Some((cardinality, target_type))
-    }
-
     pub(in crate::inference) fn method_body_yields_at_least_once(
         body: &Node<'_>,
         block_param_name: Option<&str>,

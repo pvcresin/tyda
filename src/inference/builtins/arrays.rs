@@ -1695,4 +1695,85 @@ impl<'a> InferenceEngine<'a> {
             other => vec![other.clone()],
         }
     }
+
+    fn call_literal_integer_args(
+        &mut self,
+        class_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Option<Vec<i64>> {
+        let Some(args) = call_node.arguments() else {
+            return Some(Vec::new());
+        };
+        let mut indexes = Vec::new();
+        for arg in args.arguments().iter() {
+            if let Node::SplatNode { .. } = &arg {
+                let splat = arg.as_splat_node().expect("must be SplatNode");
+                let expr = splat.expression()?;
+                let ty = self.infer_node_type(class_name, &expr, parse_result, scope);
+                let ty = self.resolve_receiver_method_refs(&ty);
+                indexes.extend(Self::integer_args_from_static_type(&ty)?);
+                continue;
+            }
+
+            let ty = self.infer_node_type(class_name, &arg, parse_result, scope);
+            let index = Self::literal_integer_convertible_value(&ty)?;
+            indexes.push(index);
+        }
+        Some(indexes)
+    }
+
+    pub(in crate::inference) fn infer_array_new_type(
+        &mut self,
+        class_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Option<Type> {
+        let arg_nodes: Vec<_> = call_node
+            .arguments()
+            .map(|args| args.arguments().iter().collect())
+            .unwrap_or_default();
+        if arg_nodes.len() > 2 {
+            return None;
+        }
+
+        if let Some(block) = call_node.block().and_then(|block| block.as_block_node()) {
+            if arg_nodes.len() > 1 {
+                return None;
+            }
+            let (elem_type, control_type) = self.infer_block_return_with_param_types(
+                class_name,
+                &block,
+                &[Type::Integer],
+                parse_result,
+                scope,
+            );
+            return Some(Type::Array(Some(Box::new(
+                Self::include_optional_control_type(elem_type, &control_type),
+            ))));
+        }
+
+        match arg_nodes.as_slice() {
+            [] => Some(Type::Array(None)),
+            [size] => {
+                let element_type = Type::Nil;
+                if Self::literal_singleton_type_from_node(size) == Some(Type::LiteralInteger(1)) {
+                    Some(Type::Tuple(vec![element_type]))
+                } else {
+                    Some(Type::Array(Some(Box::new(element_type))))
+                }
+            }
+            [_size, default] => {
+                let default_type = self.infer_node_type(class_name, default, parse_result, scope);
+                if Self::literal_singleton_type_from_node(_size) == Some(Type::LiteralInteger(1)) {
+                    Some(Type::Tuple(vec![default_type]))
+                } else {
+                    Some(Type::Array(Some(Box::new(default_type))))
+                }
+            }
+            _ => None,
+        }
+    }
 }

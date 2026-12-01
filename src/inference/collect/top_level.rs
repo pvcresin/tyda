@@ -12,233 +12,19 @@ impl<'a> InferenceEngine<'a> {
     ) {
         match node {
             Node::DefNode { .. } => {
-                let sigs = sig_source.map(|s| vec![s]);
-                let owner_class = node
-                    .as_def_node()
-                    .and_then(|d| d.receiver())
-                    .map(|recv| Self::def_receiver_expression(&recv).unwrap_or(recv))
-                    .and_then(|recv| match recv {
-                        Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
-                            let raw = self.resolve_constant_path(&recv, parse_result);
-                            (raw != "Unknown").then(|| raw.trim_scope_prefix().to_string())
-                        }
-                        _ => None,
-                    });
-                if let Some(owner) = owner_class {
-                    let owner = self
-                        .canonicalize_namespace(&owner, "Object")
-                        .unwrap_or(owner);
-                    self.collect_method_def_with_singleton(
-                        &owner,
-                        node,
-                        parse_result,
-                        comments,
-                        MethodCollectionOptions {
-                            sig_sources: sigs,
-                            annotation_anchor_offset: None,
-                            force_singleton: true,
-                            singleton_class_constants: false,
-                            cvar_owner: None,
-                        },
-                    );
-                } else {
-                    self.collect_method_def("Object", node, parse_result, comments, sigs);
-                }
+                self.collect_top_level_def_node(node, parse_result, comments, sig_source)
             }
             Node::ClassNode { .. } => {
-                let class_node = node.as_class_node().expect("must be ClassNode");
-                let class_name = self.resolve_nested_definition_name(
-                    "Object",
-                    &class_node.constant_path(),
-                    parse_result,
-                );
-                self.record_definition(&class_name);
-                let class_loc =
-                    offset_to_location(parse_result.source(), class_node.location().start_offset());
-                self.record_source_class_definition(&class_name, class_loc);
-                if let Some(ref fp) = self.file_path {
-                    self.registry.set_file_path(&class_name, fp);
-                }
-                self.push_class_or_module_definition_hover(
-                    &class_node.constant_path(),
-                    &class_name,
-                );
-                if let Some(superclass) = class_node.superclass() {
-                    if Self::is_struct_new_call(&superclass, parse_result) {
-                        let call = superclass.as_call_node().expect("must be CallNode");
-                        self.collect_struct_new_members(
-                            &class_name,
-                            &call,
-                            parse_result,
-                            comments,
-                            true,
-                        );
-                    } else if self.supports_data_define()
-                        && Self::is_data_define_call(&superclass, parse_result)
-                    {
-                        let call = superclass.as_call_node().expect("must be CallNode");
-                        self.collect_struct_new_members(
-                            &class_name,
-                            &call,
-                            parse_result,
-                            comments,
-                            false,
-                        );
-                    } else {
-                        let superclass_name = self.resolve_constant_path(&superclass, parse_result);
-                        if superclass_name != "Unknown" {
-                            let superclass_is_absolute = superclass_name.starts_with("::");
-                            let superclass_name = self
-                                .follow_namespace_alias(&superclass_name, "Object")
-                                .unwrap_or(superclass_name);
-                            self.record_reference(&superclass_name);
-                            self.set_source_superclass(
-                                &class_name,
-                                &superclass_name,
-                                superclass_is_absolute,
-                            );
-                            self.push_class_or_module_definition_hover(
-                                &superclass,
-                                &superclass_name,
-                            );
-                        } else {
-                            self.registry.mark_superclass_unknown(&class_name);
-                        }
-                    }
-                }
-                let inherits_active_job =
-                    self.register_rails_framework_methods(&class_name, class_loc);
-                self.dsl_plugin_register_on_class(&class_name, class_loc);
-                self.extract_sorbet_class_modifiers(&class_name, node, parse_result, comments);
-                self.extract_class_type_params(&class_name, node, parse_result, comments);
-                if let Some(body) = class_node.body() {
-                    self.with_definition_nesting("Object", &class_name, |engine| {
-                        engine.collect_class_body(&class_name, &body, parse_result, comments);
-                    });
-                }
-                if self.rails_feature_enabled() && self.is_active_record_model_class(&class_name) {
-                    self.register_active_record_relation_model_methods(&class_name, class_loc);
-                }
-                self.register_active_job_helpers(&class_name, class_loc, inherits_active_job);
+                self.collect_top_level_class_node(node, parse_result, comments)
             }
             Node::ModuleNode { .. } => {
-                let module_node = node.as_module_node().expect("must be ModuleNode");
-                let module_name = self.resolve_nested_definition_name(
-                    "Object",
-                    &module_node.constant_path(),
-                    parse_result,
-                );
-                self.record_definition(&module_name);
-                let module_loc = offset_to_location(
-                    parse_result.source(),
-                    module_node.location().start_offset(),
-                );
-                self.record_source_class_definition(&module_name, module_loc);
-                if let Some(ref fp) = self.file_path {
-                    self.registry.set_file_path(&module_name, fp);
-                }
-                self.registry.set_is_module(&module_name, true);
-                self.push_class_or_module_definition_hover(
-                    &module_node.constant_path(),
-                    &module_name,
-                );
-                self.extract_sorbet_class_modifiers(&module_name, node, parse_result, comments);
-                self.extract_class_type_params(&module_name, node, parse_result, comments);
-                if let Some(body) = module_node.body() {
-                    self.with_definition_nesting("Object", &module_name, |engine| {
-                        engine.collect_class_body(&module_name, &body, parse_result, comments);
-                    });
-                }
+                self.collect_top_level_module_node(node, parse_result, comments)
             }
             Node::SingletonClassNode { .. } => {
-                // Top-level `class << SomeConst` — open the constant's singleton class. Body methods land on `SomeConst`'s singleton; constants land on `SomeConst`.
-                // Without this handler the body would be silently dropped.
-                let sc_node = node
-                    .as_singleton_class_node()
-                    .expect("must be SingletonClassNode");
-                let expr = sc_node.expression();
-                let owner = match expr {
-                    Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
-                        let raw = self.resolve_constant_path(&expr, parse_result);
-                        if raw == "Unknown" {
-                            None
-                        } else {
-                            Some(raw.trim_scope_prefix().to_string())
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(owner) = owner
-                    && let Some(body) = sc_node.body()
-                {
-                    self.collect_class_body_inner(
-                        &owner,
-                        &body,
-                        parse_result,
-                        comments,
-                        ClassBodyCollectionOptions::new(true, Scope::default()),
-                    );
-                }
+                self.collect_top_level_singleton_class_node(node, parse_result, comments)
             }
             Node::ConstantWriteNode { .. } => {
-                let write_node = node
-                    .as_constant_write_node()
-                    .expect("must be ConstantWriteNode");
-                let const_name = String::from_utf8_lossy(write_node.name().as_slice()).to_string();
-                let loc =
-                    offset_to_location(parse_result.source(), write_node.location().start_offset());
-                if self.collect_struct_class_constant(
-                    "Object",
-                    &const_name,
-                    &write_node.value(),
-                    loc,
-                    parse_result,
-                    comments,
-                ) || self.collect_dynamic_namespace_constant(
-                    "Object",
-                    &const_name,
-                    &write_node.value(),
-                    parse_result,
-                    comments,
-                    self.top_level_scope.clone(),
-                ) {
-                } else if let Some(alias_type) =
-                    self.try_extract_type_alias(&write_node.value(), parse_result)
-                {
-                    self.constants
-                        .insert(const_name.clone(), alias_type.clone());
-                } else {
-                    let scope = self.top_level_scope.clone();
-                    let unresolved_before = self.unresolved_constant_reads;
-                    let value_type =
-                        self.infer_node_type("Object", &write_node.value(), parse_result, &scope);
-                    self.note_pending_constant_write(node, unresolved_before, &scope);
-                    let value_type = self.forward_namespace_alias_type(
-                        &const_name,
-                        &write_node.value(),
-                        parse_result,
-                        value_type,
-                    );
-                    self.constants
-                        .insert(const_name.clone(), value_type.clone());
-                    let alias = self.constant_write_alias(
-                        "Object",
-                        &write_node.value(),
-                        &value_type,
-                        parse_result,
-                    );
-                    self.registry.set_constant_entry(
-                        "Object",
-                        &const_name,
-                        value_type,
-                        Some(offset_to_location(
-                            parse_result.source(),
-                            write_node.location().start_offset(),
-                        )),
-                        self.file_path.as_deref(),
-                        alias,
-                    );
-                }
+                self.collect_top_level_constant_write_node(node, parse_result, comments)
             }
             Node::ConstantOrWriteNode { .. }
                 if self.collect_struct_or_write_constant(
@@ -264,136 +50,7 @@ impl<'a> InferenceEngine<'a> {
                 let _ = self.process_multi_write("Object", node, parse_result, &mut scope);
                 self.note_pending_constant_write(node, unresolved_before, &Scope::default());
             }
-            Node::CallNode { .. } => {
-                let call_node = node.as_call_node().expect("must be CallNode");
-                if self.collect_refinement_call("Object", &call_node, parse_result) {
-                    return;
-                }
-                let scope = self.top_level_scope.clone();
-                let collected_static_send_definition = if let Some(sent_method_name) =
-                    self.static_send_target_method_name("Object", &call_node, parse_result, &scope)
-                {
-                    match sent_method_name.as_str() {
-                        "alias_method" => {
-                            if let Some(target) = self.class_body_send_definition_target(
-                                "Object",
-                                &call_node,
-                                parse_result,
-                                false,
-                            ) {
-                                self.collect_alias_method_scoped(
-                                    &target.owner,
-                                    &call_node,
-                                    parse_result,
-                                    target.in_singleton_class,
-                                    1,
-                                    &scope,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        "define_method" => {
-                            if let Some(target) = self.class_body_send_definition_target(
-                                "Object",
-                                &call_node,
-                                parse_result,
-                                false,
-                            ) {
-                                self.collect_define_method_scoped(
-                                    &target.owner,
-                                    &call_node,
-                                    parse_result,
-                                    comments,
-                                    target.in_singleton_class,
-                                    1,
-                                    &scope,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        "define_singleton_method" => {
-                            if let Some(owner) = self.resolve_static_definition_receiver_owner(
-                                "Object",
-                                call_node.receiver().as_ref(),
-                                parse_result,
-                            ) {
-                                self.collect_define_method_scoped(
-                                    &owner,
-                                    &call_node,
-                                    parse_result,
-                                    comments,
-                                    true,
-                                    1,
-                                    &scope,
-                                );
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if !(self.collect_static_eval_block(
-                    "Object",
-                    &call_node,
-                    parse_result,
-                    comments,
-                    StaticEvalCollectionOptions {
-                        in_singleton_class: false,
-                        class_body_scope: &scope,
-                        allow_implicit_receiver: false,
-                    },
-                ) || self.collect_static_singleton_class_definition_call(
-                    "Object",
-                    &call_node,
-                    parse_result,
-                    comments,
-                ) || self.collect_static_class_define_method(
-                    "Object",
-                    &call_node,
-                    parse_result,
-                    comments,
-                ) || self.collect_static_define_singleton_method(
-                    "Object",
-                    &call_node,
-                    parse_result,
-                    comments,
-                    false,
-                    false,
-                ) || collected_static_send_definition
-                    || self.collect_static_const_set(
-                        "Object",
-                        &call_node,
-                        parse_result,
-                        comments,
-                        &scope,
-                    ))
-                {
-                    self.collect_top_level_calls_with_scope(
-                        "Object",
-                        node,
-                        parse_result,
-                        false,
-                        &scope,
-                    );
-                    if call_node.block().is_some() {
-                        let mut scope = scope;
-                        self.process_call_block_side_effects(
-                            "Object",
-                            &call_node,
-                            parse_result,
-                            &mut scope,
-                        );
-                    }
-                }
-            }
+            Node::CallNode { .. } => self.collect_top_level_call_node(node, parse_result, comments),
             Node::PreExecutionNode { .. } => {
                 let pre_node = node
                     .as_pre_execution_node()
@@ -456,6 +113,367 @@ impl<'a> InferenceEngine<'a> {
                     parse_result,
                     false,
                     &scope,
+                );
+            }
+        }
+    }
+
+    /// A method definition at the top level, on `Object` or on an explicit owner.
+    fn collect_top_level_def_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+        sig_source: Option<String>,
+    ) {
+        let sigs = sig_source.map(|s| vec![s]);
+        let owner_class = node
+            .as_def_node()
+            .and_then(|d| d.receiver())
+            .map(|recv| Self::def_receiver_expression(&recv).unwrap_or(recv))
+            .and_then(|recv| match recv {
+                Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
+                    let raw = self.resolve_constant_path(&recv, parse_result);
+                    (raw != "Unknown").then(|| raw.trim_scope_prefix().to_string())
+                }
+                _ => None,
+            });
+        if let Some(owner) = owner_class {
+            let owner = self
+                .canonicalize_namespace(&owner, "Object")
+                .unwrap_or(owner);
+            self.collect_method_def_with_singleton(
+                &owner,
+                node,
+                parse_result,
+                comments,
+                MethodCollectionOptions {
+                    sig_sources: sigs,
+                    annotation_anchor_offset: None,
+                    force_singleton: true,
+                    singleton_class_constants: false,
+                    cvar_owner: None,
+                },
+            );
+        } else {
+            self.collect_method_def("Object", node, parse_result, comments, sigs);
+        }
+    }
+
+    /// A class definition at the top level.
+    fn collect_top_level_class_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+    ) {
+        let class_node = node.as_class_node().expect("must be ClassNode");
+        let class_name = self.resolve_nested_definition_name(
+            "Object",
+            &class_node.constant_path(),
+            parse_result,
+        );
+        self.record_definition(&class_name);
+        let class_loc =
+            offset_to_location(parse_result.source(), class_node.location().start_offset());
+        self.record_source_class_definition(&class_name, class_loc);
+        if let Some(ref fp) = self.file_path {
+            self.registry.set_file_path(&class_name, fp);
+        }
+        self.push_class_or_module_definition_hover(&class_node.constant_path(), &class_name);
+        if let Some(superclass) = class_node.superclass() {
+            if Self::is_struct_new_call(&superclass, parse_result) {
+                let call = superclass.as_call_node().expect("must be CallNode");
+                self.collect_struct_new_members(&class_name, &call, parse_result, comments, true);
+            } else if self.supports_data_define()
+                && Self::is_data_define_call(&superclass, parse_result)
+            {
+                let call = superclass.as_call_node().expect("must be CallNode");
+                self.collect_struct_new_members(&class_name, &call, parse_result, comments, false);
+            } else {
+                let superclass_name = self.resolve_constant_path(&superclass, parse_result);
+                if superclass_name != "Unknown" {
+                    let superclass_is_absolute = superclass_name.starts_with("::");
+                    let superclass_name = self
+                        .follow_namespace_alias(&superclass_name, "Object")
+                        .unwrap_or(superclass_name);
+                    self.record_reference(&superclass_name);
+                    self.set_source_superclass(
+                        &class_name,
+                        &superclass_name,
+                        superclass_is_absolute,
+                    );
+                    self.push_class_or_module_definition_hover(&superclass, &superclass_name);
+                } else {
+                    self.registry.mark_superclass_unknown(&class_name);
+                }
+            }
+        }
+        let inherits_active_job = self.register_rails_framework_methods(&class_name, class_loc);
+        self.dsl_plugin_register_on_class(&class_name, class_loc);
+        self.extract_sorbet_class_modifiers(&class_name, node, parse_result, comments);
+        self.extract_class_type_params(&class_name, node, parse_result, comments);
+        if let Some(body) = class_node.body() {
+            self.with_definition_nesting("Object", &class_name, |engine| {
+                engine.collect_class_body(&class_name, &body, parse_result, comments);
+            });
+        }
+        if self.rails_feature_enabled() && self.is_active_record_model_class(&class_name) {
+            self.register_active_record_relation_model_methods(&class_name, class_loc);
+        }
+        self.register_active_job_helpers(&class_name, class_loc, inherits_active_job);
+    }
+
+    /// A module definition at the top level.
+    fn collect_top_level_module_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+    ) {
+        let module_node = node.as_module_node().expect("must be ModuleNode");
+        let module_name = self.resolve_nested_definition_name(
+            "Object",
+            &module_node.constant_path(),
+            parse_result,
+        );
+        self.record_definition(&module_name);
+        let module_loc =
+            offset_to_location(parse_result.source(), module_node.location().start_offset());
+        self.record_source_class_definition(&module_name, module_loc);
+        if let Some(ref fp) = self.file_path {
+            self.registry.set_file_path(&module_name, fp);
+        }
+        self.registry.set_is_module(&module_name, true);
+        self.push_class_or_module_definition_hover(&module_node.constant_path(), &module_name);
+        self.extract_sorbet_class_modifiers(&module_name, node, parse_result, comments);
+        self.extract_class_type_params(&module_name, node, parse_result, comments);
+        if let Some(body) = module_node.body() {
+            self.with_definition_nesting("Object", &module_name, |engine| {
+                engine.collect_class_body(&module_name, &body, parse_result, comments);
+            });
+        }
+    }
+
+    /// A `class << obj` block at the top level.
+    fn collect_top_level_singleton_class_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+    ) {
+        // Top-level `class << SomeConst` — open the constant's singleton class. Body methods land on `SomeConst`'s singleton; constants land on `SomeConst`.
+        // Without this handler the body would be silently dropped.
+        let sc_node = node
+            .as_singleton_class_node()
+            .expect("must be SingletonClassNode");
+        let expr = sc_node.expression();
+        let owner = match expr {
+            Node::ConstantReadNode { .. } | Node::ConstantPathNode { .. } => {
+                let raw = self.resolve_constant_path(&expr, parse_result);
+                if raw == "Unknown" {
+                    None
+                } else {
+                    Some(raw.trim_scope_prefix().to_string())
+                }
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner
+            && let Some(body) = sc_node.body()
+        {
+            self.collect_class_body_inner(
+                &owner,
+                &body,
+                parse_result,
+                comments,
+                ClassBodyCollectionOptions::new(true, Scope::default()),
+            );
+        }
+    }
+
+    /// A constant assignment at the top level, including Struct and Data definitions.
+    fn collect_top_level_constant_write_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+    ) {
+        let write_node = node
+            .as_constant_write_node()
+            .expect("must be ConstantWriteNode");
+        let const_name = String::from_utf8_lossy(write_node.name().as_slice()).to_string();
+        let loc = offset_to_location(parse_result.source(), write_node.location().start_offset());
+        if self.collect_struct_class_constant(
+            "Object",
+            &const_name,
+            &write_node.value(),
+            loc,
+            parse_result,
+            comments,
+        ) || self.collect_dynamic_namespace_constant(
+            "Object",
+            &const_name,
+            &write_node.value(),
+            parse_result,
+            comments,
+            self.top_level_scope.clone(),
+        ) {
+        } else if let Some(alias_type) =
+            self.try_extract_type_alias(&write_node.value(), parse_result)
+        {
+            self.constants
+                .insert(const_name.clone(), alias_type.clone());
+        } else {
+            let scope = self.top_level_scope.clone();
+            let unresolved_before = self.unresolved_constant_reads;
+            let value_type =
+                self.infer_node_type("Object", &write_node.value(), parse_result, &scope);
+            self.note_pending_constant_write(node, unresolved_before, &scope);
+            let value_type = self.forward_namespace_alias_type(
+                &const_name,
+                &write_node.value(),
+                parse_result,
+                value_type,
+            );
+            self.constants
+                .insert(const_name.clone(), value_type.clone());
+            let alias =
+                self.constant_write_alias("Object", &write_node.value(), &value_type, parse_result);
+            self.registry.set_constant_entry(
+                "Object",
+                &const_name,
+                value_type,
+                Some(offset_to_location(
+                    parse_result.source(),
+                    write_node.location().start_offset(),
+                )),
+                self.file_path.as_deref(),
+                alias,
+            );
+        }
+    }
+
+    /// A call at the top level: DSL calls, mixins into `Object`, and metaprogramming.
+    fn collect_top_level_call_node(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        comments: &[RbsComment],
+    ) {
+        let call_node = node.as_call_node().expect("must be CallNode");
+        if self.collect_refinement_call("Object", &call_node, parse_result) {
+            return;
+        }
+        let scope = self.top_level_scope.clone();
+        let collected_static_send_definition = if let Some(sent_method_name) =
+            self.static_send_target_method_name("Object", &call_node, parse_result, &scope)
+        {
+            match sent_method_name.as_str() {
+                "alias_method" => {
+                    if let Some(target) = self.class_body_send_definition_target(
+                        "Object",
+                        &call_node,
+                        parse_result,
+                        false,
+                    ) {
+                        self.collect_alias_method_scoped(
+                            &target.owner,
+                            &call_node,
+                            parse_result,
+                            target.in_singleton_class,
+                            1,
+                            &scope,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "define_method" => {
+                    if let Some(target) = self.class_body_send_definition_target(
+                        "Object",
+                        &call_node,
+                        parse_result,
+                        false,
+                    ) {
+                        self.collect_define_method_scoped(
+                            &target.owner,
+                            &call_node,
+                            parse_result,
+                            comments,
+                            target.in_singleton_class,
+                            1,
+                            &scope,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "define_singleton_method" => {
+                    if let Some(owner) = self.resolve_static_definition_receiver_owner(
+                        "Object",
+                        call_node.receiver().as_ref(),
+                        parse_result,
+                    ) {
+                        self.collect_define_method_scoped(
+                            &owner,
+                            &call_node,
+                            parse_result,
+                            comments,
+                            true,
+                            1,
+                            &scope,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+        if !(self.collect_static_eval_block(
+            "Object",
+            &call_node,
+            parse_result,
+            comments,
+            StaticEvalCollectionOptions {
+                in_singleton_class: false,
+                class_body_scope: &scope,
+                allow_implicit_receiver: false,
+            },
+        ) || self.collect_static_singleton_class_definition_call(
+            "Object",
+            &call_node,
+            parse_result,
+            comments,
+        ) || self.collect_static_class_define_method(
+            "Object",
+            &call_node,
+            parse_result,
+            comments,
+        ) || self.collect_static_define_singleton_method(
+            "Object",
+            &call_node,
+            parse_result,
+            comments,
+            false,
+            false,
+        ) || collected_static_send_definition
+            || self.collect_static_const_set("Object", &call_node, parse_result, comments, &scope))
+        {
+            self.collect_top_level_calls_with_scope("Object", node, parse_result, false, &scope);
+            if call_node.block().is_some() {
+                let mut scope = scope;
+                self.process_call_block_side_effects(
+                    "Object",
+                    &call_node,
+                    parse_result,
+                    &mut scope,
                 );
             }
         }

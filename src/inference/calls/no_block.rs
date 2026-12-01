@@ -3,51 +3,6 @@
 use crate::inference::*;
 
 impl<'a> InferenceEngine<'a> {
-    pub(in crate::inference) fn infer_each_block_without_rbs(
-        &mut self,
-        class_name: &str,
-        block: &ruby_prism::BlockNode<'_>,
-        receiver_type: &Type,
-        parse_result: &ParseResult<'_>,
-        scope: &Scope,
-    ) {
-        let mut block_scope = scope.fork_for_block();
-        let elem_type = Self::extract_element_type(receiver_type);
-        let named_requireds =
-            Self::extract_block_required_param_infos_from_source(block, parse_result);
-
-        if !named_requireds.is_empty() {
-            for (name, _, _) in &named_requireds {
-                block_scope.set(name, elem_type.clone());
-            }
-            Self::set_named_block_param_definition_locations(
-                &mut block_scope,
-                &named_requireds,
-                parse_result.source(),
-            );
-            self.record_named_block_param_hover_snapshots(
-                class_name,
-                scope,
-                &named_requireds,
-                &block_scope,
-                parse_result.source(),
-            );
-        } else if let Some(params_node) = block.parameters() {
-            if let Some(np) = params_node.as_numbered_parameters_node() {
-                let max = np.maximum() as usize;
-                for i in 0..max {
-                    block_scope.set(&format!("_{}", i + 1), elem_type.clone());
-                }
-            } else if params_node.as_it_parameters_node().is_some() {
-                block_scope.set("it", elem_type.clone());
-            }
-        }
-
-        if let Some(body) = block.body() {
-            let _ = self.infer_body_return_type(class_name, &body, parse_result, &mut block_scope);
-        }
-    }
-
     pub(in crate::inference) fn resolve_no_block_generic(
         &mut self,
         receiver_type: &Type,

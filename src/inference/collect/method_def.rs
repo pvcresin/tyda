@@ -2,6 +2,22 @@
 
 use crate::inference::*;
 
+/// A method definition with an inline RBS or Sorbet signature, as the annotated paths of
+/// `collect_method_def_with_singleton` register it.
+struct AnnotatedMethodDef {
+    method_name: String,
+    method_loc: SourceLocation,
+    is_singleton: bool,
+    param_infos: Vec<ParamInfo>,
+    sorbet_modifier_comments: Vec<String>,
+    rbs_inline_annotated: bool,
+    sig_annotated: bool,
+    rbs_param_annotations: Vec<(usize, RbsParamAnnotation)>,
+    rbs_block_meta: Option<MethodBlockMeta>,
+    explicit_return_contract: Option<Type>,
+    saved_ctx: MethodBodyContext,
+}
+
 fn def_origin(rbs_inline_annotated: bool, sig_annotated: bool) -> MethodOrigin {
     if rbs_inline_annotated {
         MethodOrigin::RbsInline
@@ -164,19 +180,9 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    pub(in crate::inference) fn wrapped_method_def_argument<'b>(
+    pub(in crate::inference) fn wrapped_call_argument<'b>(
         call_node: &ruby_prism::CallNode<'b>,
     ) -> Option<Node<'b>> {
-        let args = call_node.arguments()?;
-        let mut arguments = args.arguments().iter();
-        let wrapped = arguments.next()?;
-        if arguments.next().is_some() || !matches!(wrapped, Node::DefNode { .. }) {
-            return None;
-        }
-        Some(wrapped)
-    }
-
-    fn wrapped_call_argument<'b>(call_node: &ruby_prism::CallNode<'b>) -> Option<Node<'b>> {
         let args = call_node.arguments()?;
         let mut arguments = args.arguments().iter();
         let wrapped = arguments.next()?;
@@ -184,152 +190,6 @@ impl<'a> InferenceEngine<'a> {
             return None;
         }
         Some(wrapped)
-    }
-
-    pub(in crate::inference) fn collect_wrapped_class_body_call(
-        &mut self,
-        class_name: &str,
-        wrapper_method_name: &str,
-        call_node: &ruby_prism::CallNode<'_>,
-        parse_result: &ParseResult<'_>,
-        comments: &[RbsComment],
-        in_singleton_class: bool,
-    ) -> bool {
-        let Some(wrapped) = Self::wrapped_call_argument(call_node) else {
-            return false;
-        };
-        let wrapped_call = wrapped.as_call_node().expect("must be CallNode");
-        let wrapped_method_name = String::from_utf8_lossy(wrapped_call.name().as_slice());
-
-        if matches!(wrapper_method_name, "private" | "protected" | "public") {
-            let wrapper_visibility = match wrapper_method_name {
-                "private" => Some(Visibility::Private),
-                "protected" => Some(Visibility::Protected),
-                _ => None,
-            };
-            match wrapped_method_name.as_ref() {
-                "attr_reader" | "attr_accessor" => {
-                    self.collect_attr_methods(
-                        class_name,
-                        &wrapped_call,
-                        true,
-                        wrapped_method_name == "attr_accessor",
-                        parse_result,
-                        comments,
-                        in_singleton_class,
-                    );
-                    self.apply_attr_visibility(
-                        class_name,
-                        &wrapped_call,
-                        true,
-                        wrapped_method_name == "attr_accessor",
-                        in_singleton_class,
-                        wrapper_visibility,
-                    );
-                    true
-                }
-                "attr_writer" => {
-                    self.collect_attr_methods(
-                        class_name,
-                        &wrapped_call,
-                        false,
-                        true,
-                        parse_result,
-                        comments,
-                        in_singleton_class,
-                    );
-                    self.apply_attr_visibility(
-                        class_name,
-                        &wrapped_call,
-                        false,
-                        true,
-                        in_singleton_class,
-                        wrapper_visibility,
-                    );
-                    true
-                }
-                "attr" => {
-                    let generate_writer = Self::attr_generates_writer(&wrapped_call);
-                    self.collect_attr_methods(
-                        class_name,
-                        &wrapped_call,
-                        true,
-                        generate_writer,
-                        parse_result,
-                        comments,
-                        in_singleton_class,
-                    );
-                    self.apply_attr_visibility(
-                        class_name,
-                        &wrapped_call,
-                        true,
-                        generate_writer,
-                        in_singleton_class,
-                        wrapper_visibility,
-                    );
-                    true
-                }
-                "define_method" => {
-                    self.collect_define_method(
-                        class_name,
-                        &wrapped_call,
-                        parse_result,
-                        comments,
-                        in_singleton_class,
-                    );
-                    true
-                }
-                "alias_method" => {
-                    self.collect_alias_method(
-                        class_name,
-                        &wrapped_call,
-                        parse_result,
-                        in_singleton_class,
-                    );
-                    true
-                }
-                _ => false,
-            }
-        } else if wrapper_method_name == "module_function"
-            && !in_singleton_class
-            && self.current_scope_is_module(class_name)
-        {
-            match wrapped_method_name.as_ref() {
-                "define_method" => {
-                    let Some(defined_names) = self.define_method_static_names(
-                        class_name,
-                        &wrapped_call,
-                        parse_result,
-                        &Scope::default(),
-                    ) else {
-                        return false;
-                    };
-                    self.collect_define_method(
-                        class_name,
-                        &wrapped_call,
-                        parse_result,
-                        comments,
-                        false,
-                    );
-                    for defined_name in defined_names {
-                        self.mirror_instance_method_as_singleton(class_name, &defined_name);
-                    }
-                    true
-                }
-                "alias_method" => {
-                    let method_names = Self::extract_symbol_args(&wrapped_call);
-                    let Some(new_name) = method_names.first() else {
-                        return false;
-                    };
-                    self.collect_alias_method(class_name, &wrapped_call, parse_result, false);
-                    self.mirror_instance_method_as_singleton(class_name, new_name);
-                    true
-                }
-                _ => false,
-            }
-        } else {
-            false
-        }
     }
 
     /// A `def` run inside a method body defines its method on the class that lexically
@@ -534,231 +394,50 @@ impl<'a> InferenceEngine<'a> {
 
         if !rbs_lines.is_empty() || return_annotation.is_some() || has_rbs_param_annotations {
             if let Some(shorthand) = first_shorthand {
-                let mut method_def = MethodDef {
-                    name: Sym::new(&method_name),
-                    param_infos,
-                    raw_return_type: shorthand.return_type,
-                    sorbet_modifier_comments: sorbet_modifier_comments.clone(),
-                    rbs_annotated: rbs_inline_annotated,
-                    origin: def_origin(rbs_inline_annotated, sig_annotated),
-                    attr_ivar: None,
-                    is_singleton,
-                    rbs_method_types: std::sync::Arc::new(all_method_types),
-                    extra_overloads: Vec::new(),
-                    loc: Some(method_loc),
-                };
-
-                for (i, (ty, _kind)) in shorthand.param_types.into_iter().enumerate() {
-                    if method_def.param_name_at(i).is_some() {
-                        self.set_scoped_annotated_param_type(
-                            class_name,
-                            &method_def.name,
-                            method_def.is_singleton,
-                            i,
-                            ty,
-                        );
-                    }
-                }
-                if let Some(block_ty) = shorthand.block_type {
-                    for (i, pi) in method_def.param_infos.iter().enumerate() {
-                        if pi.kind == ParamKind::Block {
-                            self.set_scoped_annotated_param_type(
-                                class_name,
-                                &method_def.name,
-                                method_def.is_singleton,
-                                i,
-                                block_ty.clone(),
-                            );
-                            break;
-                        }
-                    }
-                }
-                self.record_rbs_param_annotations(
+                self.register_shorthand_method_def(
                     class_name,
-                    &method_def.name,
-                    method_def.is_singleton,
-                    &rbs_param_annotations,
-                );
-                if let Some(meta) = rbs_block_meta.clone() {
-                    self.registry.set_method_block_meta(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        meta,
-                    );
-                }
-
-                let proxy_param_infos = method_def.param_infos.clone();
-                self.collect_plain_mixin_hook_mixins(
-                    class_name,
-                    &method_name,
-                    is_singleton,
                     &def_node,
                     parse_result,
-                    &method_def.param_infos,
-                );
-                self.resolve_scoped_annotated_return_type(class_name, &mut method_def);
-                self.registry.add_method_def_with_file_path(
-                    class_name,
-                    method_def,
-                    if class_name == "Object" {
-                        self.file_path.as_deref()
-                    } else {
-                        None
-                    },
-                );
-                let declared_returns = explicit_return_contract.as_ref().map(|fallback| {
-                    self.declared_method_return_types(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        fallback,
-                    )
-                });
-                self.record_annotated_method_param_hover_snapshots(
-                    class_name,
-                    &method_name,
-                    &def_node,
-                    parse_result,
-                    is_singleton,
-                );
-                self.record_method_definition_hover_snapshot(
-                    class_name,
-                    &method_name,
-                    parse_result.source(),
-                    def_node.location().start_offset(),
-                    is_singleton,
-                );
-                if let Some(body) = def_node.body() {
-                    let actual = self.record_annotated_method_body_hover_snapshots(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        &proxy_param_infos,
-                        &body,
-                        parse_result,
-                    );
-                    self.record_method_return_site(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        &body,
-                        actual,
-                        declared_returns,
-                    );
-                }
-                if !is_singleton {
-                    self.register_mailer_action_proxy(
-                        class_name,
-                        &method_name,
-                        &proxy_param_infos,
+                    AnnotatedMethodDef {
+                        method_name,
                         method_loc,
-                    );
-                }
-                self.enter_method_body_context(saved_ctx.clone());
+                        is_singleton,
+                        param_infos,
+                        sorbet_modifier_comments,
+                        rbs_inline_annotated,
+                        sig_annotated,
+                        rbs_param_annotations,
+                        rbs_block_meta,
+                        explicit_return_contract,
+                        saved_ctx,
+                    },
+                    shorthand,
+                    all_method_types,
+                );
                 return;
             }
 
             if let Some(return_type) = return_annotation {
-                let mut method_def = MethodDef {
-                    name: Sym::new(&method_name),
-                    param_infos,
-                    raw_return_type: return_type,
-                    sorbet_modifier_comments: sorbet_modifier_comments.clone(),
-                    rbs_annotated: rbs_inline_annotated || has_rbs_param_annotations,
-                    origin: def_origin(
-                        rbs_inline_annotated || has_rbs_param_annotations,
-                        sig_annotated,
-                    ),
-                    attr_ivar: None,
-                    is_singleton,
-                    rbs_method_types: Default::default(),
-                    extra_overloads: Vec::new(),
-                    loc: Some(method_loc),
-                };
-                self.record_rbs_param_annotations(
+                self.register_return_annotated_method_def(
                     class_name,
-                    &method_def.name,
-                    method_def.is_singleton,
-                    &rbs_param_annotations,
-                );
-                if let Some(meta) = rbs_block_meta.clone() {
-                    self.registry.set_method_block_meta(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        meta,
-                    );
-                }
-
-                let proxy_param_infos = method_def.param_infos.clone();
-                self.collect_plain_mixin_hook_mixins(
-                    class_name,
-                    &method_name,
-                    is_singleton,
                     &def_node,
                     parse_result,
-                    &method_def.param_infos,
-                );
-                self.resolve_scoped_annotated_return_type(class_name, &mut method_def);
-                self.registry.add_method_def_with_file_path(
-                    class_name,
-                    method_def,
-                    if class_name == "Object" {
-                        self.file_path.as_deref()
-                    } else {
-                        None
-                    },
-                );
-                let declared_returns = explicit_return_contract.as_ref().map(|fallback| {
-                    self.declared_method_return_types(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        fallback,
-                    )
-                });
-                self.record_annotated_method_param_hover_snapshots(
-                    class_name,
-                    &method_name,
-                    &def_node,
-                    parse_result,
-                    is_singleton,
-                );
-                self.record_method_definition_hover_snapshot(
-                    class_name,
-                    &method_name,
-                    parse_result.source(),
-                    def_node.location().start_offset(),
-                    is_singleton,
-                );
-                if let Some(body) = def_node.body() {
-                    let actual = self.record_annotated_method_body_hover_snapshots(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        &proxy_param_infos,
-                        &body,
-                        parse_result,
-                    );
-                    self.record_method_return_site(
-                        class_name,
-                        &method_name,
-                        is_singleton,
-                        &body,
-                        actual,
-                        declared_returns,
-                    );
-                }
-                if !is_singleton {
-                    self.register_mailer_action_proxy(
-                        class_name,
-                        &method_name,
-                        &proxy_param_infos,
+                    AnnotatedMethodDef {
+                        method_name,
                         method_loc,
-                    );
-                }
-                self.enter_method_body_context(saved_ctx.clone());
+                        is_singleton,
+                        param_infos,
+                        sorbet_modifier_comments,
+                        rbs_inline_annotated,
+                        sig_annotated,
+                        rbs_param_annotations,
+                        rbs_block_meta,
+                        explicit_return_contract,
+                        saved_ctx,
+                    },
+                    return_type,
+                    has_rbs_param_annotations,
+                );
                 return;
             }
         }
@@ -1208,6 +887,40 @@ impl<'a> InferenceEngine<'a> {
             });
         }
 
+        self.register_method_block_meta(
+            blockless_return,
+            body_scan_summary,
+            class_name,
+            def_node,
+            is_singleton,
+            method_loc,
+            method_name,
+            parse_result,
+            proxy_param_infos,
+            rbs_block_meta,
+            saved_ctx,
+            scope,
+        );
+    }
+
+    /// Records the block a method takes or yields to: the block parameter and return types,
+    /// whether it needs a block, and the hover of the definition.
+    #[allow(clippy::too_many_arguments)]
+    fn register_method_block_meta(
+        &mut self,
+        blockless_return: Option<Type>,
+        body_scan_summary: Option<BodyScanSummary>,
+        class_name: &str,
+        def_node: ruby_prism::DefNode<'_>,
+        is_singleton: bool,
+        method_loc: SourceLocation,
+        method_name: String,
+        parse_result: &ParseResult<'_>,
+        proxy_param_infos: Vec<ParamInfo>,
+        rbs_block_meta: Option<MethodBlockMeta>,
+        saved_ctx: MethodBodyContext,
+        scope: Scope,
+    ) {
         if method_name == "===" {
             self.source_case_equality_defs.insert(
                 (class_name.to_string(), is_singleton),
@@ -1338,77 +1051,260 @@ impl<'a> InferenceEngine<'a> {
         self.enter_method_body_context(saved_ctx);
     }
 
-    pub(in crate::inference) fn refine_active_model_initializer_attributes(
+    /// Registers a method whose `#:` method type gives its signature, and records hover for
+    /// its parameters and body.
+    #[allow(clippy::too_many_arguments)]
+    fn register_shorthand_method_def(
         &mut self,
         class_name: &str,
-        node: &Node<'_>,
+        def_node: &ruby_prism::DefNode<'_>,
         parse_result: &ParseResult<'_>,
+        def: AnnotatedMethodDef,
+        shorthand: RbsShorthandResult,
+        all_method_types: Vec<rbs_ir::MethodType>,
     ) {
-        let def_node = node.as_def_node().expect("must be DefNode");
-        let Some(body) = def_node.body() else {
-            return;
-        };
-
-        let mut scope = Scope {
-            method_name: Some("initialize".to_string()),
-            singleton_dispatch: false,
-            method_context_singleton_dispatch: Some(false),
-            ..Default::default()
-        };
-        scope.active_refinements =
-            self.active_refinement_set_at(def_node.location().start_offset());
-        let (_, param_infos) = self.collect_param_info(&def_node, class_name, parse_result);
-        let method_loc =
-            offset_to_location(parse_result.source(), def_node.location().start_offset());
-        let param_definition_locations =
-            Self::method_param_definition_locations(&def_node, parse_result.source(), method_loc);
-        let mut pos_idx = 0;
-        for pi in &param_infos {
-            match pi.kind {
-                ParamKind::Required | ParamKind::Optional => {
-                    if !pi.name.is_empty() {
-                        scope.set(&pi.name, Type::ParamRef(pos_idx));
-                    }
-                    pos_idx += 1;
-                }
-                ParamKind::Rest => {
-                    if !pi.name.is_empty() {
-                        scope.set(
-                            &pi.name,
-                            Type::Array(Some(Box::new(Type::ParamRef(pos_idx)))),
-                        );
-                    }
-                    pos_idx += 1;
-                }
-                ParamKind::KeywordRequired | ParamKind::KeywordOptional => {
-                    if !pi.name.is_empty() {
-                        scope.set(&pi.name, Type::KeywordParamRef(Sym::new(&pi.name)));
-                    }
-                }
-                ParamKind::DoubleRest if !pi.name.is_empty() => {
-                    scope.set(
-                        &pi.name,
-                        Type::Hash(Some(Box::new(Type::Symbol)), Some(Box::new(Type::Untyped))),
-                    );
-                }
-                _ => {}
-            }
-        }
-        for (name, loc) in param_definition_locations {
-            if scope.get(&name).is_some() {
-                scope.set_definition(&name, loc);
-            }
-        }
-
-        self.infer_body_return_type(class_name, &body, parse_result, &mut scope);
-        let method_loc =
-            offset_to_location(parse_result.source(), def_node.location().start_offset());
-        self.refine_active_model_attributes_from_initialize(
-            class_name,
-            &body,
-            parse_result,
-            &scope,
+        let AnnotatedMethodDef {
+            method_name,
             method_loc,
+            is_singleton,
+            param_infos,
+            sorbet_modifier_comments,
+            rbs_inline_annotated,
+            sig_annotated,
+            rbs_param_annotations,
+            rbs_block_meta,
+            explicit_return_contract,
+            saved_ctx,
+        } = def;
+        let mut method_def = MethodDef {
+            name: Sym::new(&method_name),
+            param_infos,
+            raw_return_type: shorthand.return_type,
+            sorbet_modifier_comments: sorbet_modifier_comments.clone(),
+            rbs_annotated: rbs_inline_annotated,
+            origin: def_origin(rbs_inline_annotated, sig_annotated),
+            attr_ivar: None,
+            is_singleton,
+            rbs_method_types: std::sync::Arc::new(all_method_types),
+            extra_overloads: Vec::new(),
+            loc: Some(method_loc),
+        };
+
+        for (i, (ty, _kind)) in shorthand.param_types.into_iter().enumerate() {
+            if method_def.param_name_at(i).is_some() {
+                self.set_scoped_annotated_param_type(
+                    class_name,
+                    &method_def.name,
+                    method_def.is_singleton,
+                    i,
+                    ty,
+                );
+            }
+        }
+        if let Some(block_ty) = shorthand.block_type {
+            for (i, pi) in method_def.param_infos.iter().enumerate() {
+                if pi.kind == ParamKind::Block {
+                    self.set_scoped_annotated_param_type(
+                        class_name,
+                        &method_def.name,
+                        method_def.is_singleton,
+                        i,
+                        block_ty.clone(),
+                    );
+                    break;
+                }
+            }
+        }
+        self.record_rbs_param_annotations(
+            class_name,
+            &method_def.name,
+            method_def.is_singleton,
+            &rbs_param_annotations,
         );
+        if let Some(meta) = rbs_block_meta.clone() {
+            self.registry
+                .set_method_block_meta(class_name, &method_name, is_singleton, meta);
+        }
+
+        let proxy_param_infos = method_def.param_infos.clone();
+        self.collect_plain_mixin_hook_mixins(
+            class_name,
+            &method_name,
+            is_singleton,
+            def_node,
+            parse_result,
+            &method_def.param_infos,
+        );
+        self.resolve_scoped_annotated_return_type(class_name, &mut method_def);
+        self.registry.add_method_def_with_file_path(
+            class_name,
+            method_def,
+            if class_name == "Object" {
+                self.file_path.as_deref()
+            } else {
+                None
+            },
+        );
+        let declared_returns = explicit_return_contract.as_ref().map(|fallback| {
+            self.declared_method_return_types(class_name, &method_name, is_singleton, fallback)
+        });
+        self.record_annotated_method_param_hover_snapshots(
+            class_name,
+            &method_name,
+            def_node,
+            parse_result,
+            is_singleton,
+        );
+        self.record_method_definition_hover_snapshot(
+            class_name,
+            &method_name,
+            parse_result.source(),
+            def_node.location().start_offset(),
+            is_singleton,
+        );
+        if let Some(body) = def_node.body() {
+            let actual = self.record_annotated_method_body_hover_snapshots(
+                class_name,
+                &method_name,
+                is_singleton,
+                &proxy_param_infos,
+                &body,
+                parse_result,
+            );
+            self.record_method_return_site(
+                class_name,
+                &method_name,
+                is_singleton,
+                &body,
+                actual,
+                declared_returns,
+            );
+        }
+        if !is_singleton {
+            self.register_mailer_action_proxy(
+                class_name,
+                &method_name,
+                &proxy_param_infos,
+                method_loc,
+            );
+        }
+        self.enter_method_body_context(saved_ctx.clone());
+    }
+
+    /// Registers a method whose return type comes from an annotation (`# @rbs return:`,
+    /// a Sorbet `sig`), and records hover for its parameters and body.
+    #[allow(clippy::too_many_arguments)]
+    fn register_return_annotated_method_def(
+        &mut self,
+        class_name: &str,
+        def_node: &ruby_prism::DefNode<'_>,
+        parse_result: &ParseResult<'_>,
+        def: AnnotatedMethodDef,
+        return_type: Type,
+        has_rbs_param_annotations: bool,
+    ) {
+        let AnnotatedMethodDef {
+            method_name,
+            method_loc,
+            is_singleton,
+            param_infos,
+            sorbet_modifier_comments,
+            rbs_inline_annotated,
+            sig_annotated,
+            rbs_param_annotations,
+            rbs_block_meta,
+            explicit_return_contract,
+            saved_ctx,
+        } = def;
+        let mut method_def = MethodDef {
+            name: Sym::new(&method_name),
+            param_infos,
+            raw_return_type: return_type,
+            sorbet_modifier_comments: sorbet_modifier_comments.clone(),
+            rbs_annotated: rbs_inline_annotated || has_rbs_param_annotations,
+            origin: def_origin(
+                rbs_inline_annotated || has_rbs_param_annotations,
+                sig_annotated,
+            ),
+            attr_ivar: None,
+            is_singleton,
+            rbs_method_types: Default::default(),
+            extra_overloads: Vec::new(),
+            loc: Some(method_loc),
+        };
+        self.record_rbs_param_annotations(
+            class_name,
+            &method_def.name,
+            method_def.is_singleton,
+            &rbs_param_annotations,
+        );
+        if let Some(meta) = rbs_block_meta.clone() {
+            self.registry
+                .set_method_block_meta(class_name, &method_name, is_singleton, meta);
+        }
+
+        let proxy_param_infos = method_def.param_infos.clone();
+        self.collect_plain_mixin_hook_mixins(
+            class_name,
+            &method_name,
+            is_singleton,
+            def_node,
+            parse_result,
+            &method_def.param_infos,
+        );
+        self.resolve_scoped_annotated_return_type(class_name, &mut method_def);
+        self.registry.add_method_def_with_file_path(
+            class_name,
+            method_def,
+            if class_name == "Object" {
+                self.file_path.as_deref()
+            } else {
+                None
+            },
+        );
+        let declared_returns = explicit_return_contract.as_ref().map(|fallback| {
+            self.declared_method_return_types(class_name, &method_name, is_singleton, fallback)
+        });
+        self.record_annotated_method_param_hover_snapshots(
+            class_name,
+            &method_name,
+            def_node,
+            parse_result,
+            is_singleton,
+        );
+        self.record_method_definition_hover_snapshot(
+            class_name,
+            &method_name,
+            parse_result.source(),
+            def_node.location().start_offset(),
+            is_singleton,
+        );
+        if let Some(body) = def_node.body() {
+            let actual = self.record_annotated_method_body_hover_snapshots(
+                class_name,
+                &method_name,
+                is_singleton,
+                &proxy_param_infos,
+                &body,
+                parse_result,
+            );
+            self.record_method_return_site(
+                class_name,
+                &method_name,
+                is_singleton,
+                &body,
+                actual,
+                declared_returns,
+            );
+        }
+        if !is_singleton {
+            self.register_mailer_action_proxy(
+                class_name,
+                &method_name,
+                &proxy_param_infos,
+                method_loc,
+            );
+        }
+        self.enter_method_body_context(saved_ctx.clone());
     }
 }

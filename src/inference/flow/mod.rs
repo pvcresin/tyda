@@ -9,6 +9,7 @@ mod mutation;
 mod replay;
 mod rescue;
 mod returns;
+mod statement_writes;
 mod statements;
 mod static_conditions;
 mod yields;
