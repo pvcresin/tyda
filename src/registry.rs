@@ -4673,6 +4673,48 @@ impl TypeRegistry {
             .is_some()
     }
 
+    /// The column's schema type when every class `class_name` reaches (a module reaches its
+    /// includers) has the generated reader and writer of one table, so the reader returns what
+    /// the writer stored. Mixins this registry lacks are read from `external`.
+    pub(crate) fn generated_column_pair_type(
+        &self,
+        class_name: &str,
+        column: &str,
+        external: Option<&TypeRegistry>,
+    ) -> Option<Type> {
+        let writer = format!("{column}=");
+        let (_, owners) = self.owner_list_entry(class_name, &writer, false)?;
+        let (_, reader_owners) = self.owner_list_entry(class_name, column, false)?;
+        if owners != reader_owners {
+            return None;
+        }
+        let mut types: Vec<Type> = Vec::new();
+        for &(owner, is_singleton) in owners.iter() {
+            let paired = !is_singleton
+                && self.is_generated_column_accessor(owner.as_str(), &writer, false)
+                && self.is_generated_column_accessor(owner.as_str(), column, false)
+                && self.class_data.get(owner.as_str()).is_some_and(|data| {
+                    !data
+                        .cold()
+                        .replaced_column_accessors
+                        .iter()
+                        .any(|name| name.as_str() == column)
+                })
+                // Active Record defines the accessors in a module that later mixins override.
+                && ![column, writer.as_str()].iter().any(|name| {
+                    self.mixin_defines_instance_method(external, owner.as_str(), name, &mut Vec::new())
+                });
+            if !paired {
+                return None;
+            }
+            let ty = self.schema_column_accessor_type(owner.as_str(), column)?;
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        (!types.is_empty()).then(|| Type::from_type_vec(types))
+    }
+
     fn generated_column_accessor_slot(
         &self,
         class_name: &str,
@@ -4685,6 +4727,43 @@ impl TypeRegistry {
             .get(method_name)
             .and_then(|slots| slots.get(is_singleton))
             .filter(|&idx| data.is_generated_column_accessor(idx))
+    }
+
+    /// Whether a module mixed into `class_name`, directly or through another module, defines
+    /// the instance method `name`. A module this registry lacks is read from `external`; one
+    /// neither has counts as not defining it, as in method lookup.
+    fn mixin_defines_instance_method(
+        &self,
+        external: Option<&TypeRegistry>,
+        class_name: &str,
+        name: &str,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        if seen.iter().any(|seen| seen == class_name) {
+            return false;
+        }
+        seen.push(class_name.to_string());
+        let data = self
+            .class_data
+            .get(class_name)
+            .or_else(|| external.and_then(|registry| registry.class_data.get(class_name)));
+        let Some(data) = data else {
+            return false;
+        };
+        data.mixins
+            .iter()
+            .filter(|mixin| mixin.kind != MixinKind::Extend)
+            .any(|mixin| {
+                let module = self
+                    .resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
+                    .to_string();
+                let module_data = self.class_data.get(module.as_str()).or_else(|| {
+                    external.and_then(|registry| registry.class_data.get(module.as_str()))
+                });
+                module_data.is_some_and(|module_data| {
+                    Self::method_for_lookup_kind(module_data, name, Some(false)).is_some()
+                }) || self.mixin_defines_instance_method(external, &module, name, seen)
+            })
     }
 
     /// A DSL replaced this column's accessor, so the schema type no longer describes its value.

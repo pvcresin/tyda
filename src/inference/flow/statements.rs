@@ -13,13 +13,29 @@ impl<'a> InferenceEngine<'a> {
         let ProcessedStatement {
             exits: statement_exits,
             deferred_effect,
+            stored_reader,
             ..
         } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
+        self.finish_statement_self_facts(class_name, node, deferred_effect, stored_reader, scope);
+        statement_exits
+    }
+
+    /// Applies what a statement does to self facts once it ends.
+    pub(in crate::inference) fn finish_statement_self_facts(
+        &self,
+        class_name: &str,
+        node: &Node<'_>,
+        deferred_effect: Option<SelfFactEffect>,
+        stored_reader: Option<(String, Type)>,
+        scope: &mut Scope,
+    ) {
         if let Some(effect) = deferred_effect {
             scope.apply_self_fact_effect(&effect);
         }
         self.apply_self_call_non_nil_facts(class_name, node, scope);
-        statement_exits
+        if let Some((reader, ty)) = stored_reader {
+            scope.set_self_fact(&reader, ty);
+        }
     }
 
     /// After a self call whose callee always leaves an ivar non-nil, reads of it are non-nil.
@@ -66,47 +82,141 @@ impl<'a> InferenceEngine<'a> {
         ))
     }
 
-    /// `self.conn = value` through an `attr_writer` writes `@conn` like `@conn = value`.
-    fn record_self_attr_writer_call(
+    /// `self.conn = value` through an `attr_writer` writes `@conn` like `@conn = value`. A
+    /// generated writer only stores the value, so its paired reader returns it until self facts
+    /// are invalidated; returns that reader and the type it reads.
+    fn record_self_writer_call(
         &mut self,
         class_name: &str,
         call_node: &ruby_prism::CallNode<'_>,
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
-    ) {
+    ) -> Option<(String, Type)> {
         if !call_node
             .receiver()
             .is_some_and(|receiver| matches!(receiver, Node::SelfNode { .. }))
             || call_node.block().is_some()
         {
-            return;
+            return None;
         }
         let method_name = String::from_utf8_lossy(call_node.name().as_slice());
-        if !method_name.ends_with('=') || method_name == "[]=" {
-            return;
-        }
-        let Some(arguments) = call_node.arguments() else {
-            return;
-        };
+        let reader = method_name
+            .strip_suffix('=')
+            .filter(|_| method_name != "[]=")?;
+        let arguments = call_node.arguments()?;
         let mut values = arguments.arguments().iter();
         let (Some(value), None) = (values.next(), values.next()) else {
-            return;
+            return None;
         };
-        let Some(ivar_name) = self
+        self.ensure_class_available(class_name);
+        let ivar_name = self
             .registry
             .first_method_call_owner_cached(class_name, &method_name, scope.singleton_dispatch)
             .and_then(|(owner, is_singleton)| {
                 self.registry
                     .lookup_method_def(&owner, &method_name, is_singleton)
                     .and_then(|method| method.attr_ivar.clone())
-            })
-        else {
-            return;
+            });
+        let column_type = match (&ivar_name, scope.singleton_dispatch) {
+            (None, false) => Some(self.self_column_pair_type(class_name, reader)?),
+            _ => None,
         };
         let value_type = self.infer_node_type(class_name, &value, parse_result, scope);
-        if value_type != Type::Untyped {
-            self.record_ivar_type(class_name, &ivar_name, value_type, scope);
+        if let Some(ivar_name) = &ivar_name
+            && value_type != Type::Untyped
+        {
+            self.record_ivar_type(class_name, ivar_name, value_type.clone(), scope);
         }
+        if scope.singleton_dispatch || value.as_splat_node().is_some() {
+            return None;
+        }
+        let read_type = match column_type {
+            Some(column_type) => self.column_value_after_write(&value_type, &column_type),
+            None => {
+                let ivar = ivar_name?;
+                let paired = [method_name.as_ref(), reader].iter().all(|name| {
+                    receiver_attr_flow::generated_attr_ivar(&self.registry, class_name, name)
+                        == Some(ivar.as_str())
+                });
+                if !paired {
+                    return None;
+                }
+                value_type
+            }
+        };
+        receiver_attr_flow::stable_attribute_type(&read_type).map(|ty| (reader.to_string(), ty))
+    }
+
+    /// The column type when every class whose instances run this body pairs the generated
+    /// reader and writer of the column. A module body runs on its includers, so the module
+    /// itself must not reach either method.
+    fn self_column_pair_type(&mut self, class_name: &str, column: &str) -> Option<Type> {
+        if let Some(ty) =
+            self.registry
+                .generated_column_pair_type(class_name, column, self.external_rbs)
+        {
+            return Some(ty);
+        }
+        if !self
+            .registry
+            .class_data_for(class_name)
+            .is_some_and(|data| data.is_module)
+        {
+            return None;
+        }
+        let writer = format!("{column}=");
+        if [column, writer.as_str()].iter().any(|name| {
+            self.registry
+                .first_method_call_owner_cached(class_name, name, false)
+                .is_some()
+        }) {
+            return None;
+        }
+        let mut includers: Vec<String> = Vec::new();
+        let registries = std::iter::once(&self.registry).chain(self.external_rbs);
+        for registry in registries {
+            for includer in registry.includers_of(class_name) {
+                if **includer != *class_name && !includers.iter().any(|name| name == &**includer) {
+                    includers.push(includer.to_string());
+                }
+            }
+        }
+        if includers.is_empty() {
+            return None;
+        }
+        let mut types: Vec<Type> = Vec::new();
+        for includer in &includers {
+            self.ensure_class_available(includer);
+            let ty =
+                self.registry
+                    .generated_column_pair_type(includer, column, self.external_rbs)?;
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        Some(Type::from_type_vec(types))
+    }
+
+    /// What a column reads after a write: each part of the value that fits the column type,
+    /// and the column type for any other part, which Active Record casts to it.
+    fn column_value_after_write(&mut self, value: &Type, column_type: &Type) -> Type {
+        let column_type = Type::project_non_nil(column_type);
+        if column_type == Type::Untyped {
+            return Type::Untyped;
+        }
+        let parts = match value {
+            Type::Union(parts) => parts.clone(),
+            other => vec![other.clone()],
+        };
+        let parts: Vec<Type> = parts
+            .into_iter()
+            .map(|part| match part {
+                Type::Nil | Type::Untyped => part,
+                _ if self.arg_compat(&part, &column_type) == hover::ArgCompat::Yes => part,
+                _ => column_type.clone(),
+            })
+            .collect();
+        Type::from_type_vec_preserve_untyped(parts)
     }
 
     /// Facts on self that the statement invalidates still hold while its own value is inferred,
@@ -179,10 +289,12 @@ impl<'a> InferenceEngine<'a> {
                 exits: false,
                 deferred_effect,
                 value: Some(value),
+                stored_reader: None,
             };
         }
         let mut statement_exits = false;
         let mut value = None;
+        let mut stored_reader = None;
         match node {
             Node::DefNode { .. } => {
                 if let Some(def_node) = node.as_def_node() {
@@ -410,6 +522,9 @@ impl<'a> InferenceEngine<'a> {
                 self.process_index_operator_write_statement(class_name, node, parse_result, scope)
             }
             Node::CallNode { .. } => {
+                let call_node = node.as_call_node().expect("must be CallNode");
+                stored_reader =
+                    self.record_self_writer_call(class_name, &call_node, parse_result, scope);
                 value = self.process_call_statement(class_name, node, parse_result, scope);
             }
             Node::ReturnNode { .. } => {
@@ -508,6 +623,7 @@ impl<'a> InferenceEngine<'a> {
             exits: statement_exits,
             deferred_effect,
             value,
+            stored_reader,
         }
     }
 
@@ -522,7 +638,6 @@ impl<'a> InferenceEngine<'a> {
         let mut value = None;
         let call_node = node.as_call_node().expect("must be CallNode");
         let method_name = String::from_utf8_lossy(call_node.name().as_slice()).to_string();
-        self.record_self_attr_writer_call(class_name, &call_node, parse_result, scope);
         if Self::call_sets_regexp_match_globals(&method_name) {
             scope.regexp_match_captures = true;
             scope.regexp_required_captures = 0;

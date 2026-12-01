@@ -448,6 +448,8 @@ struct ProcessedStatement {
     deferred_effect: Option<SelfFactEffect>,
     /// The statement's value, when processing inferred it.
     value: Option<Type>,
+    /// A reader whose value the statement's writer stored, with the type it reads.
+    stored_reader: Option<(String, Type)>,
 }
 
 struct IndexWriteKey<'n, 'pr> {

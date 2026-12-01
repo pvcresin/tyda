@@ -435,23 +435,116 @@ fn nil_guarded_self_readers_are_not_reported() {
 }
 
 #[test]
-fn known_issue_reader_after_a_column_write_keeps_the_schema_nil() {
-    // Known issue: `self.lft = value` with an `Integer` value does not narrow the later
-    // `lft` read, so it keeps the nullable schema type. A plain `attr_accessor` is fine.
-    let missing = missing_methods(&[(
+fn reader_after_a_column_write_reads_the_written_value() {
+    let missing = missing_method_lines(&[(
         "app/models/task.rb",
         concat!(
             "class Task < ApplicationRecord\n",
+            "  attr_accessor :note\n",
             "  def target_lft = rand(10)\n",
+            "  def untyped_lft = Object.const_get(:Lft).call\n",
+            "  def maybe_lft = rand > 0.5 ? 1 : nil\n",
+            "  def clear_note\n",
+            "    self.note = nil\n",
+            "  end\n",
             "  def move\n",
             "    self.lft = target_lft\n",
             "    self.rgt = lft + 1\n",
             "  end\n",
+            "  def move_explicit_self\n",
+            "    self.lft = target_lft\n",
+            "    self.rgt = self.lft + 1\n",
+            "  end\n",
+            "  def move_untyped\n",
+            "    self.lft = untyped_lft\n",
+            "    self.rgt = lft + 1\n",
+            "  end\n",
+            "  def cast_to_column\n",
+            "    self.lft = \"3\"\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def attr_writer_pair\n",
+            "    self.note = \"text\"\n",
+            "    note.upcase\n",
+            "  end\n",
+            "  def maybe_nil\n",
+            "    self.lft = maybe_lft\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def after_reload\n",
+            "    self.lft = target_lft\n",
+            "    reload\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def after_another_write\n",
+            "    self.lft = target_lft\n",
+            "    self.rgt = 1\n",
+            "    lft + 1\n",
+            "  end\n",
+            "  def account=(value)\n",
+            "    super(value.presence)\n",
+            "  end\n",
+            "  def source_writer\n",
+            "    self.account = \"x\"\n",
+            "    account.upcase\n",
+            "  end\n",
             "end\n",
         ),
     )]);
-    assert!(
-        missing.contains("NilClass#+"),
-        "the column reader now reads the written value; drop this check and assert no report: {missing:?}"
+    assert_eq!(
+        missing,
+        [
+            (31, "NilClass#+".to_string()),
+            (36, "NilClass#+".to_string()),
+            (41, "NilClass#+".to_string()),
+            (48, "NilClass#upcase".to_string()),
+        ],
+        "a read after a generated writer has the written value; other reads keep the reader type"
+    );
+}
+
+#[test]
+fn reader_after_a_column_write_in_an_included_module() {
+    let missing = missing_method_lines(&[
+        (
+            "app/models/concerns/nested_set.rb",
+            concat!(
+                "module NestedSet\n",
+                "  def target_lft = rand(10)\n",
+                "  def move\n",
+                "    self.lft = target_lft\n",
+                "    self.rgt = lft + 1\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/concerns/rgt_override.rb",
+            concat!(
+                "module RgtOverride\n",
+                "  def rgt=(value)\n",
+                "    super(value.presence)\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/task.rb",
+            concat!(
+                "class Task < ApplicationRecord\n",
+                "  include NestedSet\n",
+                "  include RgtOverride\n",
+                "  def widen\n",
+                "    self.rgt = 2\n",
+                "    rgt + 1\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        missing,
+        [(6, "NilClass#+".to_string())],
+        "a module writes the includer's column; a mixin writer may do anything"
     );
 }

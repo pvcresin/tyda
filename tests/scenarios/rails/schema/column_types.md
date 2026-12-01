@@ -1405,3 +1405,92 @@ class AuthSourceLdap < AuthSource
   def use_self: (String value) -> Integer
 end
 ```
+
+## A column reader after its generated writer reads the written value
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "issues", force: :cascade do |t|
+    t.integer "lft"
+    t.decimal "amount", precision: 10, scale: 2
+    t.date "due_on"
+    t.string "title"
+    t.string "subject"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Issue < ApplicationRecord
+  def written
+    self.lft = rand(10)
+    lft
+  end
+
+  def written_explicit_self
+    self.title = "draft"
+    self.title
+  end
+
+  def cast_to_column
+    self.due_on = "2024-01-01"
+    due_on
+  end
+
+  def cast_number_to_column
+    self.amount = 1
+    amount
+  end
+
+  def written_maybe_nil(flag)
+    self.lft = flag ? 1 : nil
+    lft
+  end
+
+  def after_reload
+    self.lft = 1
+    reload
+    lft
+  end
+
+  def after_another_write
+    self.lft = 1
+    self.title = "x"
+    lft
+  end
+
+  def subject=(value)
+    super(value.presence)
+  end
+
+  def written_through_source_writer
+    self.subject = "x"
+    subject
+  end
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Issue < ApplicationRecord
+  def written: -> Integer
+  def written_explicit_self: -> String
+  def cast_to_column: -> Date
+  def cast_number_to_column: -> BigDecimal
+  def written_maybe_nil: (untyped flag) -> 1?
+  def after_reload: -> Integer?
+  def after_another_write: -> Integer?
+  def subject=: (untyped value) -> String?
+  def written_through_source_writer: -> String?
+end
+```

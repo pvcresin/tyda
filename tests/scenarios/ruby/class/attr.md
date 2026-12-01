@@ -837,3 +837,68 @@ class ProcFilterHolder
   def self.filter=: (Proc filter) -> Proc
 end
 ```
+
+## A self writer refines the paired reader until self facts end
+
+### update
+
+```ruby
+class SelfStore
+  attr_accessor :value, :other
+  attr_reader :custom
+
+  def custom=(value)
+    @custom = value.to_s
+  end
+
+  def clear
+    self.value = nil
+    self.custom = nil
+  end
+
+  def direct
+    self.value = 1
+    value
+  end
+
+  def explicit_self
+    self.value = :two
+    self.value
+  end
+
+  def string_keeps_class
+    self.value = "text"
+    value
+  end
+
+  def another_write_ends_fact
+    self.value = 1
+    self.other = 2
+    value
+  end
+
+  def source_writer_keeps_reader
+    self.custom = 1
+    custom
+  end
+end
+```
+
+### result
+
+```rbs
+class SelfStore
+  def value: -> (Integer | String | Symbol)?
+  def value=: ((Integer | String | Symbol)? value) -> (Integer | String | Symbol)?
+  def other: -> Integer
+  def other=: (Integer other) -> Integer
+  def custom: -> untyped
+  def custom=: (Integer? value) -> String
+  def clear: -> nil
+  def direct: -> 1
+  def explicit_self: -> :two
+  def string_keeps_class: -> String
+  def another_write_ends_fact: -> (1 | "text" | :two)?
+  def source_writer_keeps_reader: -> untyped
+end
+```
