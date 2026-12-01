@@ -345,6 +345,18 @@ fn local_reader_fact_key(node: &Node<'_>) -> Option<String> {
     ))
 }
 
+/// `name` or `self.name` with no arguments or block: both read the same self method, so they
+/// share narrowing subjects and self facts.
+fn is_self_reader_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    call.arguments().is_none()
+        && call.block().is_none()
+        && match call.receiver() {
+            None => true,
+            Some(Node::SelfNode { .. }) => call.call_operator_loc().is_some(),
+            Some(_) => false,
+        }
+}
+
 /// `recorded_breaks`: the scope holds this loop's `break` types, so statement-level ones are
 /// accounted for. `nexts_leave`: reaching the predicate again could end the loop.
 #[derive(Clone, Copy)]

@@ -180,9 +180,8 @@ impl<'a> InferenceEngine<'a> {
             Node::CallNode { .. } => {
                 let call = predicate.as_call_node()?;
                 let method = String::from_utf8_lossy(call.name().as_slice()).to_string();
-                let Some(receiver) = call.receiver() else {
-                    if call.arguments().is_some()
-                        || call.block().is_some()
+                if call.receiver().is_none() || is_self_reader_call(&call) {
+                    if !is_self_reader_call(&call)
                         || !self.self_call_is_narrowable(
                             class_name,
                             scope.singleton_dispatch,
@@ -197,7 +196,8 @@ impl<'a> InferenceEngine<'a> {
                     return Some(
                         self.narrowing_with_default_negation(class_name, scope, subject, truthy),
                     );
-                };
+                }
+                let receiver = call.receiver()?;
 
                 // The condition walk already observed the read; this query sees it again.
                 let observations = self.suspend_source_observations();
@@ -781,6 +781,14 @@ impl<'a> InferenceEngine<'a> {
             target_scope.set_array_first_fact(key, element_type);
         }
         match predicate {
+            Node::ParenthesesNode { .. } => self.apply_compound_branch_leaf(
+                class_name,
+                predicate,
+                parse_result,
+                base_scope,
+                target_scope,
+                is_true_branch,
+            ),
             Node::CallNode { .. } => {
                 if is_true_branch {
                     self.apply_source_predicate_effect(class_name, predicate, target_scope);

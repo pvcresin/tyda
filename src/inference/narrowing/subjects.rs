@@ -40,7 +40,7 @@ impl<'a> InferenceEngine<'a> {
             ));
         }
         let call = node.as_call_node()?;
-        if call.receiver().is_some() || call.arguments().is_some() || call.block().is_some() {
+        if !is_self_reader_call(&call) {
             return None;
         }
         Some(NarrowSubject::SelfMethod(

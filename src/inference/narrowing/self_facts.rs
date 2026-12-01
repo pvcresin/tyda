@@ -8,6 +8,19 @@ fn has_local_reader_fact(name: &[u8], fact_keys: &HashMap<String, Type>) -> bool
     fact_keys.keys().any(|key| key.starts_with(&prefix))
 }
 
+/// The only statement of `(expr)`.
+fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    let body = node.as_parentheses_node()?.body()?;
+    let Some(statements) = body.as_statements_node() else {
+        return Some(body);
+    };
+    let mut statements = statements.body().iter();
+    match (statements.next(), statements.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// Any other call on a constant that holds index facts may change what its index reads return.
 fn is_const_index_fact_receiver(receiver: &Node<'_>, fact_keys: &HashMap<String, Type>) -> bool {
     if !matches!(
@@ -59,7 +72,7 @@ impl<'pr> ruby_prism::Visit<'pr> for SelfFactReadScan<'_> {
     }
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if node.receiver().is_none() {
+        if node.receiver().is_none() || is_self_reader_call(node) {
             self.found |= self
                 .fact_keys
                 .contains_key(String::from_utf8_lossy(node.name().as_slice()).as_ref());
@@ -272,8 +285,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> SelfFactEffect {
         let name = String::from_utf8_lossy(call.name().as_slice());
         let mut effect = match call.receiver() {
-            None if call.arguments().is_none()
-                && call.block().is_none()
+            _ if is_self_reader_call(call)
                 && (fact_keys.contains_key(name.as_ref())
                     || self.is_pure_ivar_reader(class_name, singleton_dispatch, &name)) =>
             {
@@ -342,6 +354,9 @@ impl<'a> InferenceEngine<'a> {
             Node::ArrayNode { .. } => node
                 .as_array_node()
                 .is_some_and(|array| array.elements().iter().all(ordered)),
+            Node::ParenthesesNode { .. } if let Some(inner) = single_parenthesized(node) => {
+                ordered(inner)
+            }
             _ => !self.statement_invalidates_self_facts(
                 class_name,
                 scope.singleton_dispatch,
@@ -390,6 +405,7 @@ impl<'a> InferenceEngine<'a> {
                 .into_iter()
                 .flat_map(|array| array.elements().iter().collect::<Vec<_>>())
                 .collect(),
+            Node::ParenthesesNode { .. } => single_parenthesized(node).into_iter().collect(),
             _ => return false,
         };
         operands.iter().enumerate().any(|(index, operand)| {
@@ -479,9 +495,7 @@ impl<'a> InferenceEngine<'a> {
         result: Type,
     ) -> Type {
         if !scope.self_facts.is_empty()
-            && call_node.receiver().is_none()
-            && call_node.arguments().is_none()
-            && call_node.block().is_none()
+            && is_self_reader_call(call_node)
             && let Some(fact) = scope.self_facts.get(method_name)
         {
             fact.clone()
