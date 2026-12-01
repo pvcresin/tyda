@@ -136,9 +136,6 @@ end
 
 ## A hash with unknown keys merged with a literal keeps the unknown keys
 
-`merge: [A, B] (*Hash[A, B]) -> Hash[K | A, V | B]` with `K` and `V` untyped. The
-builtin merge reads an untyped key or value type like the one of an empty `{}`.
-
 ### update
 
 ```ruby

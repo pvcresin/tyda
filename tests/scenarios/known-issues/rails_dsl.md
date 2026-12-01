@@ -88,8 +88,6 @@ end
 
 ## read_attribute without a receiver reads the column type
 
-`self.read_attribute(:title)` and `self[:title]` already give the column type.
-
 ```yaml
 rails_version: 7.1.0
 ```
