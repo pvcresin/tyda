@@ -85,3 +85,42 @@ module Traversing
   def root?: -> bool
 end
 ```
+
+## read_attribute without a receiver reads the column type
+
+`self.read_attribute(:title)` and `self[:title]` already give the column type.
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "posts", force: :cascade do |t|
+    t.string "title"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Post < ApplicationRecord
+  def raw_title = read_attribute(:title)
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Post < ApplicationRecord
+  def raw_title: -> String?
+end
+```
