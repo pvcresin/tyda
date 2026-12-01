@@ -623,3 +623,140 @@ class Jitter
   def constant: -> Float
 end
 ```
+
+## A nilable argument that only some overloads take reads the overload of the value
+
+### update
+
+```ruby
+require "date"
+
+class Span
+  def initialize(from, to)
+    @from = from
+    @to = to
+  end
+
+  def from = @from
+  def to = @to
+  def days = to - from
+end
+
+Span.new(Date.today, Date.today)
+Span.new(nil, Date.today)
+```
+
+### result
+
+```rbs
+class Span
+  def initialize: (Date? from, Date to) -> void
+  def from: -> Date?
+  def to: -> Date
+  def days: -> Rational
+end
+```
+
+## A union argument picks an overload for each member
+
+### update
+
+```ruby
+require "date"
+
+class Mixed
+  def date_or_days(flag) = Date.today - (flag ? 1 : Date.today)
+  def scaled(flag) = 3 * (flag ? 1 : 2.0)
+  def scaled_or_error(flag) = 3 * (flag ? 1 : "a")
+end
+```
+
+### result
+
+```rbs
+class Mixed
+  def date_or_days: (untyped flag) -> (Date | Rational)
+  def scaled: (untyped flag) -> (Integer | Float)
+  def scaled_or_error: (untyped flag) -> Integer
+end
+```
+
+## An instance variable receiver picks the operator overload by argument
+
+### update
+
+```ruby
+require "date"
+
+class Calendar
+  def initialize
+    @from = Date.civil(2020, 1, 1)
+    @to = Date.civil(2020, 2, 1)
+  end
+
+  def days = @to - @from
+  def shifted = @to - 1
+end
+```
+
+### result
+
+```rbs
+class Calendar
+  def initialize: -> void
+  def days: -> Rational
+  def shifted: -> Date
+end
+```
+
+## An instance variable receiver picks the numeric overload by argument
+
+### update
+
+```ruby
+class Gauge
+  def initialize
+    @level = 0
+  end
+
+  def scaled = @level * 256
+  def ratio = @level * 0.5
+end
+```
+
+### result
+
+```rbs
+class Gauge
+  def initialize: -> void
+  def scaled: -> Integer
+  def ratio: -> Float
+end
+```
+
+## An indexed instance variable read waits for elements written later
+
+### update
+
+```ruby
+class Ticks
+  def initialize
+    @log = [0] * 11
+  end
+
+  def tick(clock)
+    previous = @log[0]
+    @log[0] = clock.now
+    previous + 1
+  end
+end
+```
+
+### result
+
+```rbs
+class Ticks
+  def initialize: -> void
+  def tick: (untyped clock) -> untyped
+end
+```

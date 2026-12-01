@@ -52,3 +52,26 @@ class Cli
   def collect: (Array[String] args) -> Array[String]
 end
 ```
+
+## An unknown value written at an unknown index stays in the element type
+
+### update
+
+```ruby
+class Slots
+  def fill(index)
+    names = ["a"]
+    slots = [1, 2]
+    slots[index] = names[index]
+    slots
+  end
+end
+```
+
+### result
+
+```rbs
+class Slots
+  def fill: (untyped index) -> Array[untyped]
+end
+```

@@ -3990,6 +3990,15 @@ impl<'a> InferenceEngine<'a> {
                 let class_name = TypeRegistry::type_to_class_name_pub(&lookup_receiver);
                 if let Some(cls) = class_name {
                     let prefer_singleton = matches!(lookup_receiver, Type::Singleton(_));
+                    // A reference does not keep the call's arguments, so it cannot pick among
+                    // overloads that each need one.
+                    if self.registry.return_needs_unknown_arguments(
+                        &cls,
+                        method_name,
+                        prefer_singleton,
+                    ) {
+                        return Type::Untyped;
+                    }
                     self.resolve_hover_method_return(&cls, method_name, prefer_singleton)
                 } else {
                     Type::Untyped
