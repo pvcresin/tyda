@@ -80,6 +80,7 @@ impl<'a> InferenceEngine<'a> {
                         .registry
                         .resolve_attr_reader_return_type(class_name, name, false)
                     && !Self::contains_unresolved_ref(&ty)
+                    && ty != Type::Untyped
                 {
                     return Some(if self.reader_has_other_writers(class_name, name) {
                         deferred
@@ -90,11 +91,16 @@ impl<'a> InferenceEngine<'a> {
                 let Some(sig) = self.registry.lookup_method_sig(class_name, name) else {
                     return Some(deferred);
                 };
-                Some(if Self::contains_unresolved_ref(&sig.return_type) {
-                    deferred
-                } else {
-                    sig.return_type
-                })
+                // An untyped return stays deferred, so a read narrows what its call infers.
+                Some(
+                    if Self::contains_unresolved_ref(&sig.return_type)
+                        || sig.return_type == Type::Untyped
+                    {
+                        deferred
+                    } else {
+                        sig.return_type
+                    },
+                )
             }),
             NarrowSubject::SourceRead(key) => scope.self_facts.get(key).cloned(),
             NarrowSubject::HashKey(..) => None,

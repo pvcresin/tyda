@@ -1269,6 +1269,7 @@ impl<'a> InferenceEngine<'a> {
                     } else {
                         Self::override_result_with_self_fact(
                             scope,
+                            class_name,
                             &call_node,
                             &method_name,
                             Type::MethodReturnRef(class_name.into(), method_name.clone().into()),
@@ -1277,6 +1278,7 @@ impl<'a> InferenceEngine<'a> {
                 } else {
                     Self::override_result_with_self_fact(
                         scope,
+                        class_name,
                         &call_node,
                         &method_name,
                         Type::MethodReturnRef(class_name.into(), method_name.clone().into()),

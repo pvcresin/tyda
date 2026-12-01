@@ -322,6 +322,8 @@ coverage は hover と同じく型の付いた走査の結果を数えるので�
 メソッドも遅延参照のまま絞り込む。`x` と `self.x` は同じ subject で、片方のガードはもう片方の読み出しにも効き、
 どちらへの書き込みも両方の fact を消す。括弧で囲んだ条件（`(a && b) ? ... : ...`）も括弧なしと同じく絞る。
 `def` で上書きしていない Active Record の column reader は self に書かない pure reader として扱う。
+メソッドの戻り値から決めた fact（戻り値が `untyped` なら遅延参照の projection）は、読み出しのたびにその呼び出し自身が
+推論した型へ同じ絞り込みをかけ直す。ガードがあっても、ガードなしの同じ呼び出しより弱い型にはならない。
 
 self facts（ivar と引数なし self 呼び出しの絞り込み）は、ivar に書く可能性のある文で終わる
 （`inference/self_effects.rs`）。文の ivar 代入と、self 呼び出しの呼び先が書く ivar を見る。呼び先は

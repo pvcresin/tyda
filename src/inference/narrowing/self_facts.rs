@@ -488,19 +488,69 @@ impl<'a> InferenceEngine<'a> {
                 .is_none_or(|method| method.param_infos.is_empty())
     }
 
+    /// A fact narrowed from the reader's deferred return (`TruthyProjection(reader)`) narrows
+    /// what this call infers instead, which can be more precise than the method's return.
     pub(in crate::inference) fn override_result_with_self_fact(
         scope: &Scope,
+        class_name: &str,
         call_node: &ruby_prism::CallNode<'_>,
         method_name: &str,
         result: Type,
     ) -> Type {
-        if !scope.self_facts.is_empty()
-            && is_self_reader_call(call_node)
-            && let Some(fact) = scope.self_facts.get(method_name)
-        {
-            fact.clone()
-        } else {
-            result
+        if scope.self_facts.is_empty() || !is_self_reader_call(call_node) {
+            return result;
+        }
+        let Some(fact) = scope.self_facts.get(method_name) else {
+            return result;
+        };
+        if Self::type_contains_untyped(&result) {
+            return fact.clone();
+        }
+        let reader = Type::MethodReturnRef(Sym::new(class_name), Sym::new(method_name));
+        if result == reader {
+            return fact.clone();
+        }
+        Self::narrow_reader_result(fact, &reader, &result).unwrap_or_else(|| fact.clone())
+    }
+
+    /// `fact` with `reader` replaced by `result` and its projections applied; `None` when the
+    /// fact does not narrow `reader` or leaves nothing.
+    fn narrow_reader_result(fact: &Type, reader: &Type, result: &Type) -> Option<Type> {
+        match fact {
+            _ if fact == reader => Some(result.clone()),
+            Type::TruthyProjection(inner) => {
+                Type::project_truthy(&Self::narrow_reader_result(inner, reader, result)?)
+            }
+            Type::FalsyProjection(inner) => {
+                Type::project_falsy(&Self::narrow_reader_result(inner, reader, result)?)
+            }
+            Type::NonNilProjection(inner) => Some(Type::project_non_nil(
+                &Self::narrow_reader_result(inner, reader, result)?,
+            ))
+            .filter(|ty| *ty != Type::Bot),
+            Type::Union(parts) if parts.iter().any(|part| Self::narrows_reader(part, reader)) => {
+                let narrowed: Vec<Type> = parts
+                    .iter()
+                    .filter_map(|part| {
+                        if Self::narrows_reader(part, reader) {
+                            Self::narrow_reader_result(part, reader, result)
+                        } else {
+                            Some(part.clone())
+                        }
+                    })
+                    .collect();
+                (!narrowed.is_empty()).then(|| Type::from_type_vec_preserve_untyped(narrowed))
+            }
+            _ => None,
+        }
+    }
+
+    fn narrows_reader(ty: &Type, reader: &Type) -> bool {
+        match ty {
+            Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => Self::narrows_reader(inner, reader),
+            _ => ty == reader,
         }
     }
 }

@@ -917,7 +917,13 @@ impl<'a> InferenceEngine<'a> {
             }
         };
         let result = Self::include_optional_control_type(result, &block_break_type);
-        let result = Self::override_result_with_self_fact(scope, &call_node, &method_name, result);
+        let result = Self::override_result_with_self_fact(
+            scope,
+            class_name,
+            &call_node,
+            &method_name,
+            result,
+        );
         let original_result = result;
         let assignment_result = if self_overridden {
             None
@@ -1788,7 +1794,13 @@ impl<'a> InferenceEngine<'a> {
                 Sym::new(&method_name),
             )),
         };
-        let result = Self::override_result_with_self_fact(scope, &call_node, &method_name, result);
+        let result = Self::override_result_with_self_fact(
+            scope,
+            class_name,
+            &call_node,
+            &method_name,
+            result,
+        );
         let original_result = result;
         let assignment_result = self.setter_assigned_value_type(
             class_name,
