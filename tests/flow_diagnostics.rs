@@ -2054,6 +2054,37 @@ fn known_issue_date_minus_a_nullable_date_reports_a_date_method() {
 }
 
 #[test]
+fn known_issue_argument_appended_to_a_string_local_is_not_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def text\n",
+        "    s = +\"\"\n",
+        "    s << suffix.upcase\n",
+        "    s << \" (#{suffix.upcase})\"\n",
+        "    s\n",
+        "  end\n",
+        "  def list\n",
+        "    items = []\n",
+        "    items << suffix.upcase\n",
+        "    items\n",
+        "  end\n",
+        "end\n",
+    );
+    // Known issue: the argument of `<<` on a String local is not inferred, so lines 5 and 6
+    // are not reported (and hold no reference sites for coverage). The same call on an Array
+    // is checked.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [(11, "NilClass#upcase".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert lines 5, 6 and 11"
+        );
+    }
+}
+
+#[test]
 fn known_issue_pathname_expand_path_rejects_a_pathname_directory() {
     let source = concat!(
         "require \"pathname\"\n",
