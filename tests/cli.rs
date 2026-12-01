@@ -2212,6 +2212,127 @@ fn known_issue_self_call_into_a_module_from_another_file_drops_ivar_facts() {
     );
 }
 
+/// A helper whose memoized reader renders `untyped`, read after `&.` guards. The other file
+/// names a `Gitlab` constant, which turns on the plugin that types `strong_memoize`.
+fn write_memoized_reader_project(dir: &std::path::Path) {
+    let files = [
+        (
+            "helpers/appearances_helper.rb",
+            concat!(
+                "module AppearancesHelper\n",
+                "  include Gitlab::Utils::StrongMemoize\n",
+                "\n",
+                "  def brand_image_path\n",
+                "    return current_appearance.logo_path if current_appearance&.logo?\n",
+                "\n",
+                "    \"logo.svg\"\n",
+                "  end\n",
+                "\n",
+                "  def brand_image_path_self\n",
+                "    return self.current_appearance.logo_path if self.current_appearance&.logo?\n",
+                "\n",
+                "    \"logo.svg\"\n",
+                "  end\n",
+                "\n",
+                "  def unguarded_logo_path\n",
+                "    current_appearance.logo_path\n",
+                "  end\n",
+                "\n",
+                "  def current_appearance\n",
+                "    strong_memoize(:current_appearance) do\n",
+                "      Appearance.current\n",
+                "    end\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "models/appearance.rb",
+            concat!(
+                "class Appearance < ApplicationRecord\n",
+                "  include CacheableAttributes\n",
+                "\n",
+                "  def logo_path = \"x\"\n",
+                "\n",
+                "  def logo? = true\n",
+                "end\n",
+            ),
+        ),
+        (
+            "models/project_level.rb",
+            concat!(
+                "class ProjectLevel\n",
+                "  def initialize(options:)\n",
+                "    @summary ||= ::Gitlab::StageSummary.new(\n",
+                "      current_user: options[:current_user]\n",
+                "    ).data\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ];
+    for (path, content) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write source");
+    }
+}
+
+fn missing_method_lines_in(dir: &std::path::Path, file: &str) -> Vec<(u64, String)> {
+    let output = tyda_bin()
+        .arg("--diagnostics")
+        .arg(dir)
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| {
+            diagnostic["code"] == "missing_method"
+                && diagnostic["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(file))
+        })
+        .filter_map(|diagnostic| {
+            Some((
+                diagnostic["line"].as_u64()?,
+                diagnostic["unresolved_method"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn diagnostics_a_safe_navigation_guard_keeps_a_memoized_reader_non_nil() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    write_memoized_reader_project(dir.path());
+    let missing = missing_method_lines_in(dir.path(), "appearances_helper.rb");
+    assert!(
+        !missing.iter().any(|(line, _)| *line == 5 || *line == 11),
+        "the `&.` guard proves the reader non-nil: {missing:?}"
+    );
+}
+
+#[test]
+fn known_issue_unguarded_memoized_reader_is_nil_in_diagnostics_but_untyped_in_rbs() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    write_memoized_reader_project(dir.path());
+    let rbs = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(
+        String::from_utf8_lossy(&rbs.stdout).contains("  def current_appearance: -> untyped\n"),
+        "{}",
+        String::from_utf8_lossy(&rbs.stdout)
+    );
+    // Known issue: the method renders `untyped`, but the diagnostic sees a nilable value for
+    // the unguarded call and reports `nil`.
+    let missing = missing_method_lines_in(dir.path(), "appearances_helper.rb");
+    assert!(
+        missing.contains(&(17, "NilClass#logo_path".to_string())),
+        "known issue fixed; drop this check and assert no report on line 17: {missing:?}"
+    );
+}
+
 #[test]
 fn diagnostics_class_body_blocks_destructure_a_single_yield() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
