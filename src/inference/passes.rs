@@ -1387,6 +1387,18 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
+    /// `void` for this file's convention methods whose return stays unknown.
+    pub fn apply_void_when_unknown_returns(&mut self) {
+        let class_names: Vec<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        self.registry
+            .apply_void_when_unknown_returns(Some(&class_names));
+    }
+
     pub fn preload_receiver_reference_types(&mut self) {
         if self.lazy_loader.is_none() && self.lazy_rbi_loader.is_none() {
             let mut pending: Vec<String> = self

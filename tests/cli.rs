@@ -1633,6 +1633,62 @@ fn known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar() {
     );
 }
 
+/// Writes a Rails project from `files` (path, content) and returns the rendered RBS.
+fn render_rails_project(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let mut all = vec![
+        ("Gemfile", "gem \"rails\"\n"),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base; end\n",
+        ),
+    ];
+    all.extend_from_slice(files);
+    for (path, content) in all {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn void_by_convention_follows_the_resolved_return_across_files() {
+    let stdout = render_rails_project(&[
+        (
+            "app/models/total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        ),
+        (
+            "app/models/member.rb",
+            concat!(
+                "class Member < ApplicationRecord\n",
+                "  def set_total = Total.compute\n",
+                "  def set_unknown = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/report.rb",
+            concat!(
+                "class Report\n",
+                "  def total = Member.new.set_total\n",
+                "  def unknown = Member.new.set_unknown\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def set_total: -> Integer\n",
+        "  def set_unknown: -> void\n",
+        "  def total: -> Integer\n",
+        "  def unknown: -> void\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
 #[test]
 fn known_issue_constant_declared_in_project_rbs_is_rendered_again() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");

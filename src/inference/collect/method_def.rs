@@ -731,16 +731,23 @@ impl<'a> InferenceEngine<'a> {
         }
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
-        if !is_singleton
-            && !return_is_replay_placeholder
-            && self.is_void_by_convention_ex(
+        if !is_singleton && !return_is_replay_placeholder {
+            if self.is_void_by_convention_ex(
                 class_name,
                 &method_name,
                 &return_type,
                 last_is_ivar_assign,
-            )
-        {
-            return_type = Type::Void;
+            ) {
+                return_type = Type::Void;
+            } else if matches!(
+                return_type,
+                Type::MethodReturnRef(..) | Type::ReceiverMethodRef(..) | Type::BlockCallRef(..)
+            ) && self.is_void_when_unknown_by_name(class_name, &method_name)
+            {
+                // A deferred return may still resolve to a type.
+                self.registry
+                    .note_void_when_unknown_return(class_name, &method_name);
+            }
         }
 
         // A bare `new` builds an instance unless the class defines its own `self.new`.

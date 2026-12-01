@@ -3214,6 +3214,8 @@ fn build_engine_from_parse<'a>(
             let receiver_reference_preload_started = Instant::now();
             engine.preload_receiver_reference_types();
             timings.receiver_reference_preload = receiver_reference_preload_started.elapsed();
+
+            engine.apply_void_when_unknown_returns();
         }
 
         if hover_snapshot_mode.should_record() {

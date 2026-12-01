@@ -3018,6 +3018,9 @@ pub struct TypeRegistry {
     /// Returns that read their own parameters, kept before the callers' merged argument types
     /// replace those parameters, so a caller whose argument is unknown can read them again.
     param_dependent_returns: FxHashMap<(Sym, Sym, bool), Type>,
+    /// Instance methods whose names make them `void` by convention, but whose returns were still
+    /// deferred when collected. Each is `void` only if its return stays unknown.
+    void_when_unknown_returns: FxHashSet<(Sym, Sym)>,
     /// resolved-param cache: valid because the registry is immutable during resolution. Call `invalidate_resolve_cache` after mutation.
     resolve_params_cache: ParamCache,
     /// frozen param cache: write-locked to make parallel render deterministic. Inserting under the degraded guard would leak scheduling-dependent signatures.
@@ -3143,6 +3146,7 @@ impl Clone for TypeRegistry {
             generated_artifacts_present: self.generated_artifacts_present,
             has_dirty_patterns: self.has_dirty_patterns,
             param_dependent_returns: self.param_dependent_returns.clone(),
+            void_when_unknown_returns: self.void_when_unknown_returns.clone(),
             resolve_params_cache: ParamCache::default(),
             resolve_params_cache_frozen: std::sync::atomic::AtomicBool::new(false),
             owner_lookup_cache: OwnerLookupCache::default(),
@@ -5745,6 +5749,7 @@ impl TypeRegistry {
         self.resolve_method_param_refs_from_call_sites();
         self.resolve_param_refs_global();
         self.resolve_method_return_refs_global();
+        self.apply_void_when_unknown_returns(None);
     }
 
     pub fn apply_display_resolution_for_targets(&mut self, target_classes: &HashSet<String>) {
@@ -5795,6 +5800,8 @@ impl TypeRegistry {
             .collect();
         self.resolve_method_return_refs_for_classes(&return_ref_class_names);
         report("resolve_method_return_refs_for_classes", &mut stamp);
+        self.apply_void_when_unknown_returns(Some(&return_ref_class_names));
+        report("apply_void_when_unknown_returns", &mut stamp);
     }
 
     /// CLI rendering keeps propagated user-defined call sites so rendered
@@ -9685,6 +9692,52 @@ impl TypeRegistry {
             }
             _ => ty.clone(),
         }
+    }
+
+    pub(crate) fn note_void_when_unknown_return(&mut self, class_name: &str, method_name: &str) {
+        self.void_when_unknown_returns
+            .insert((Sym::new(class_name), Sym::new(method_name)));
+    }
+
+    /// Writes `void` for the methods noted by `note_void_when_unknown_return` (of `classes`, or
+    /// all) whose returns still render as `untyped`. Runs once returns settle, so a deferred
+    /// return that resolves keeps its type, and callers read the `void`.
+    pub fn apply_void_when_unknown_returns(&mut self, classes: Option<&[Sym]>) {
+        if self.void_when_unknown_returns.is_empty() {
+            return;
+        }
+        let classes: Option<FxHashSet<Sym>> = classes.map(|names| names.iter().copied().collect());
+        let voids: Vec<(Sym, Sym)> = self
+            .void_when_unknown_returns
+            .iter()
+            .filter(|(class_name, _)| classes.as_ref().is_none_or(|set| set.contains(class_name)))
+            .filter(|&&(class_name, method_name)| {
+                let Some(method) = self
+                    .class_data
+                    .get(&class_name)
+                    .and_then(|data| Self::method_for_lookup_kind(data, &method_name, Some(false)))
+                else {
+                    return false;
+                };
+                method.origin.is_user_source()
+                    && method.attr_ivar.is_none()
+                    && !method.has_annotation()
+                    && !Self::is_concrete_for_global_resolve(&method.raw_return_type)
+                    && self
+                        .build_method_sig_for_receiver(&class_name, &class_name, method)
+                        .return_type
+                        .to_string()
+                        == "untyped"
+            })
+            .copied()
+            .collect();
+        if voids.is_empty() {
+            return;
+        }
+        for (class_name, method_name) in voids {
+            self.update_method_return_type_variant(&class_name, &method_name, false, Type::Void);
+        }
+        self.invalidate_resolve_cache();
     }
 
     pub fn resolve_method_return_refs_global(&mut self) {

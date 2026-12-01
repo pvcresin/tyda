@@ -431,17 +431,16 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        let is_unresolved = matches!(
-            return_type,
-            Type::Untyped
-                | Type::MethodReturnRef(_, _)
-                | Type::BlockCallRef(..)
-                | Type::ReceiverMethodRef(_, _)
-        );
-        if !is_unresolved {
-            return false;
-        }
+        *return_type == Type::Untyped && self.is_void_when_unknown_by_name(class_name, method_name)
+    }
 
+    /// Rails callbacks (`set_*`, `assign_*`), migration actions, and job `perform` methods run
+    /// for their effect, so one whose return is unknown is `void`.
+    pub(in crate::inference) fn is_void_when_unknown_by_name(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> bool {
         const MIGRATION_ACTIONS: &[&str] = &["up", "down", "change"];
 
         if self.rails_feature_enabled() {
@@ -454,12 +453,7 @@ impl<'a> InferenceEngine<'a> {
                 return true;
             }
         }
-        if method_name == "perform"
-            && (class_name.ends_with("Worker") || class_name.ends_with("Job"))
-        {
-            return true;
-        }
-        false
+        method_name == "perform" && (class_name.ends_with("Worker") || class_name.ends_with("Job"))
     }
 
     pub(in crate::inference) fn last_statement_is_ivar_assign(body: &Node<'_>) -> bool {
