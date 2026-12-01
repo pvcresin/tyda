@@ -113,6 +113,10 @@ fn is_self_receiver(call: &ruby_prism::CallNode<'_>) -> bool {
         .is_none_or(|receiver| matches!(receiver, Node::SelfNode { .. }))
 }
 
+pub(super) fn is_method_defining_call(name: &str) -> bool {
+    METHOD_DEFINING_CALLS.contains(&name)
+}
+
 fn defines_methods_on_self(name: &str) -> bool {
     METHOD_DEFINING_CALLS.contains(&name) || known_class_body_dsl_method(name)
 }

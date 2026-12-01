@@ -789,3 +789,356 @@ class Cluster < ApplicationRecord
   def lower_namespace: -> String?
 end
 ```
+
+## Keep a column a concern macro only passes to a validation
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "profiles", force: :cascade do |t|
+    t.string "bio"
+  end
+end
+```
+
+`app/models/concerns/sanitizable.rb`
+
+```ruby
+module Sanitizable
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def sanitizes(*attrs, **options)
+      before_validation(**options) do
+        attrs.each { |attr| public_send("#{attr}=", public_send(attr)&.strip) }
+      end
+
+      validates_each(*attrs, **options) { |record, attr, value| }
+    end
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Profile < ApplicationRecord
+  include Sanitizable
+  sanitizes :bio
+
+  def summary = bio
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Profile < ApplicationRecord
+  include Sanitizable
+
+  def summary: -> String?
+end
+```
+
+## Treat a column a concern macro passes to a method-defining call as replaced
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "documents", force: :cascade do |t|
+    t.string "file"
+    t.string "body"
+    t.string "title"
+  end
+end
+```
+
+`app/models/concerns/file_mounter.rb`
+
+```ruby
+module FileMounter
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def mounts(*names) = mount_each(*names)
+
+    def mount_each(*names) = mount_uploader(*names)
+
+    def wraps(name) = define_method(name) { super() }
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Document < ApplicationRecord
+  include FileMounter
+  mounts :file
+  wraps :body
+
+  def attachment = file
+
+  def text = body
+
+  def heading = title
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Document < ApplicationRecord
+  include FileMounter
+
+  def attachment: -> untyped
+  def text: -> untyped
+  def heading: -> String?
+end
+```
+
+## Treat a column a concern macro passes to an unknown macro as replaced
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "accounts", force: :cascade do |t|
+    t.string "token"
+    t.string "name"
+  end
+end
+```
+
+`app/models/concerns/encrypted.rb`
+
+```ruby
+module Encrypted
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def encrypted(*names) = attr_encrypted(*names)
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Account < ApplicationRecord
+  include Encrypted
+  encrypted :token
+
+  def secret = token
+
+  def label = name
+end
+```
+
+### result
+
+```rbs
+class Account < ApplicationRecord
+  include Encrypted
+
+  def secret: -> untyped
+  def label: -> String?
+end
+
+class ApplicationRecord
+end
+```
+
+## Treat a column passed to a source macro with a validation-like name as replaced
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "articles", force: :cascade do |t|
+    t.string "slug"
+    t.string "title"
+  end
+end
+```
+
+`app/models/concerns/slugged.rb`
+
+```ruby
+module Slugged
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def slugs(*names) = validates_slug(*names)
+
+    def validates_slug(name) = define_method(name) { super().to_s.parameterize }
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Article < ApplicationRecord
+  include Slugged
+  slugs :slug
+
+  def path = slug
+
+  def heading = title
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Article < ApplicationRecord
+  include Slugged
+
+  def path: -> untyped
+  def heading: -> String?
+end
+```
+
+## Keep a column a concern macro only reads in a position it does not define
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "settings", force: :cascade do |t|
+    t.integer "retention_seconds"
+  end
+end
+```
+
+`app/models/concerns/duration_attribute.rb`
+
+```ruby
+module DurationAttribute
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def duration_reader(virtual_attribute, source_attribute)
+      define_method(virtual_attribute) do
+        durations[virtual_attribute] || format_duration(source_attribute)
+      end
+    end
+
+    def duration_writer(virtual_attribute, source_attribute, parameters = {})
+      duration_reader(virtual_attribute, source_attribute)
+
+      define_method("#{virtual_attribute}=") do |value|
+        assign_attributes(source_attribute => value.to_i)
+      end
+
+      validates virtual_attribute, allow_nil: true, duration: { message: parameters[:message] }
+    end
+
+    alias_method :duration_attr, :duration_writer
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Setting < ApplicationRecord
+  include DurationAttribute
+  duration_writer :retention_in_words, :retention_seconds
+
+  def seconds = retention_seconds
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Setting < ApplicationRecord
+  include DurationAttribute
+
+  def seconds: -> Integer?
+end
+```
+
+## Treat only the column bound to the defining parameter of a concern macro as replaced
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "posts", force: :cascade do |t|
+    t.string "source"
+    t.string "cover"
+  end
+end
+```
+
+`app/models/concerns/covered.rb`
+
+```ruby
+module Covered
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def covers(source, target) = mount_cover(source, target)
+
+    def mount_cover(source, target)
+      define_method(target) { public_send(source) }
+    end
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  include Covered
+  covers :source, :cover
+
+  def original = source
+
+  def picture = cover
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  include Covered
+
+  def original: -> String?
+  def picture: -> untyped
+end
+```

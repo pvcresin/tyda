@@ -1671,7 +1671,16 @@ fn known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar() {
 /// Writes a Rails project whose `imports` table has four text columns, and returns the
 /// rendered RBS for `app/` with the generated accessors included.
 fn render_import_model(model_body: &str) -> String {
+    render_import_model_with_files(model_body, &[])
+}
+
+fn render_import_model_with_files(model_body: &str, files: &[(&str, &str)]) -> String {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("failed to create dir");
+        fs::write(path, source).expect("failed to write file");
+    }
     fs::create_dir_all(dir.path().join("config")).expect("failed to create config");
     fs::create_dir_all(dir.path().join("db")).expect("failed to create db");
     fs::create_dir_all(dir.path().join("app/models")).expect("failed to create app/models");
@@ -1729,6 +1738,110 @@ fn replaced_column_accessors_do_not_read_the_schema_column_type() {
     ] {
         assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
     }
+}
+
+#[test]
+fn concern_macros_replace_only_columns_they_may_define() {
+    let concern = concat!(
+        "module Columns\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def sanitizes(*attrs)\n",
+        "      before_validation { attrs.each { |attr| public_send(attr) } }\n",
+        "      validates_each(*attrs) { |record, attr, value| }\n",
+        "    end\n",
+        "    def mounts(*names) = mount_through(*names)\n",
+        "    def mount_through(*names) = mount_uploader(*names)\n",
+        "    def defines(name) = define_method(name) { 1 }\n",
+        "    def tracks(*names) = track_changes(*names)\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Columns\n",
+            "  sanitizes :note\n",
+            "  mounts :avatar\n",
+            "  defines :options\n",
+            "  tracks :settings\n",
+        ),
+        &[("app/models/concerns/columns.rb", concern)],
+    );
+    for line in [
+        "  def note: -> String?\n",
+        "  def note=: (String? note) -> String?\n",
+        "  def avatar: -> untyped\n",
+        "  def avatar=: (untyped avatar) -> untyped\n",
+        "  def options=: (untyped options) -> untyped\n",
+        "  def settings: -> untyped\n",
+        "  def settings=: (untyped settings) -> untyped\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn concern_macro_replaces_only_the_column_bound_to_a_defining_parameter() {
+    let concern = concat!(
+        "module Durations\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def duration_reader(virtual_attribute, source_attribute)\n",
+        "      define_method(virtual_attribute) { format_duration(source_attribute) }\n",
+        "    end\n",
+        "    def duration_writer(virtual_attribute, source_attribute, parameters = {})\n",
+        "      duration_reader(virtual_attribute, source_attribute)\n",
+        "      define_method(\"#{virtual_attribute}=\") do |value|\n",
+        "        assign_attributes(source_attribute => value)\n",
+        "      end\n",
+        "      validates virtual_attribute, allow_nil: true\n",
+        "    end\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Durations\n",
+            "  duration_writer :note_in_words, :note\n",
+        ),
+        &[("app/models/concerns/durations.rb", concern)],
+    );
+    for line in [
+        "  def note: -> String?\n",
+        "  def note=: (String? note) -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn known_issue_method_reading_a_column_a_concern_macro_replaced_keeps_the_schema_type() {
+    let concern = concat!(
+        "module Columns\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def mounts(*names) = mount_uploader(*names)\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Columns\n",
+            "  mounts :avatar\n",
+            "  def a = avatar\n",
+        ),
+        &[("app/models/concerns/columns.rb", concern)],
+    );
+    assert!(
+        stdout.contains("  def avatar: -> untyped\n"),
+        "missing `def avatar: -> untyped`: {stdout}"
+    );
+    // Known issue: the macro is defined in another file, so the file-local pass still reads
+    // the schema type. The scenario runner gives `def a: -> untyped`.
+    assert!(
+        stdout.contains("  def a: -> String?\n"),
+        "known issue fixed: drop this check and assert `def a: -> untyped`: {stdout}"
+    );
 }
 
 #[test]

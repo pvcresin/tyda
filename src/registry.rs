@@ -2270,10 +2270,10 @@ pub struct ClassDataCold {
     pub replaced_column_accessors: Vec<Sym>,
     /// Class-body calls (macro name, literal symbol arguments) whose definition was not loaded
     /// yet; resolved against source-defined class methods once the ancestors are known.
-    pub pending_class_macros: Vec<(Sym, Vec<Sym>)>,
-    /// Class methods (name, parameter names) whose body passes those parameters on to another
-    /// receiverless call (`mount_uploader(field, uploader)`), so their values name accessors.
-    pub macro_forwarded_params: Vec<(Sym, Vec<Sym>)>,
+    pub pending_class_macros: Vec<(Sym, Vec<MacroArg>)>,
+    /// Class methods whose body passes parameters on to receiverless calls that may define
+    /// accessors named by them (`mount_uploader(field, uploader)`).
+    pub macro_forwarded_params: Vec<(Sym, Vec<ForwardedParam>)>,
     /// Methods the source does not name: an `include` / `extend` / `prepend` of a module computed
     /// at runtime (`include Routing.url_helpers`), or a `define_method` with a computed name.
     pub has_dynamic_method_surface: bool,
@@ -2300,6 +2300,25 @@ pub struct DeferredConstantMixin {
     pub module: Option<Sym>,
     pub kind: MixinKind,
 }
+
+/// A class-method parameter its body passes on to receiverless calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedParam {
+    pub name: Sym,
+    /// Reaches a call that defines methods or replaces an accessor (`define_method`,
+    /// `mount_uploader`).
+    pub defines_accessor: bool,
+    /// Other calls it reaches, resolved where the macro is called, with the argument
+    /// position it is passed in.
+    pub callees: Vec<MacroArg>,
+    /// Calls it reaches that, as known library calls, define no accessor (`validates_each`).
+    /// A class method of the same name written in source still counts by its own facts.
+    pub library_callees: Vec<MacroArg>,
+}
+
+/// A name passed to a call with its positional argument index. `None` when the parameter it
+/// binds is unknown: after a splat, or as a keyword value.
+pub type MacroArg = (Sym, Option<u16>);
 
 /// The method-surface effects of one source method body on its receiver.
 #[derive(Debug, Clone, PartialEq)]
@@ -2709,6 +2728,47 @@ impl RegistryDeepBytes {
         self.container_bytes += other.container_bytes;
         self.constant_ivar_bytes += other.constant_ivar_bytes;
         self.total_bytes += other.total_bytes;
+    }
+}
+
+/// Source class macros already checked for accessor-defining parameters, and those in progress.
+#[derive(Default)]
+struct MacroParamSearch {
+    in_progress: Vec<(Sym, Sym)>,
+    done: Vec<((Sym, Sym), Vec<Sym>)>,
+    hit_cycle: bool,
+}
+
+/// The parameters an argument at positional index `position` may bind. An unknown position,
+/// or a parameter list whose binding depends on the argument count (a required parameter
+/// after an optional or rest one), may reach every parameter.
+fn params_bound_at(params: &[ParamInfo], position: Option<u16>) -> Vec<&ParamInfo> {
+    let positional: Vec<&ParamInfo> = params
+        .iter()
+        .filter(|param| {
+            matches!(
+                param.kind,
+                ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+            )
+        })
+        .collect();
+    let rest = positional
+        .iter()
+        .position(|param| param.kind == ParamKind::Rest);
+    let leading = rest.unwrap_or(positional.len());
+    let ordered = positional
+        .iter()
+        .skip_while(|param| param.kind == ParamKind::Required)
+        .all(|param| param.kind != ParamKind::Required);
+    let Some(position) = position.filter(|_| ordered).map(usize::from) else {
+        return params.iter().collect();
+    };
+    if position < leading {
+        positional.get(position).copied().into_iter().collect()
+    } else {
+        rest.and_then(|index| positional.get(index).copied())
+            .into_iter()
+            .collect()
     }
 }
 
@@ -4619,7 +4679,7 @@ impl TypeRegistry {
         &mut self,
         class_name: &str,
         method_name: &str,
-        params: Vec<Sym>,
+        params: Vec<ForwardedParam>,
     ) {
         let method_name = Sym::new(method_name);
         let entries = &mut self
@@ -4632,45 +4692,122 @@ impl TypeRegistry {
         }
     }
 
-    /// The columns a source-defined class macro replaces when called with the literal symbol
-    /// `args`: only names its body passes on to another macro, either from the positional
-    /// arguments or from symbol defaults of forwarded parameters. A macro that merely stores
-    /// the names (`self.attributes_to_nullify += attributes`) leaves the columns alone.
-    pub(crate) fn names_replaced_by_source_macro<'n>(
+    /// The columns a source-defined class macro replaces when `class_name` calls it with the
+    /// literal symbol `args`: only names bound to a parameter its body passes on to a call that
+    /// may define an accessor, and symbol defaults of such parameters. A macro that stores the
+    /// names (`self.attributes_to_nullify += attributes`) or only validates them leaves the
+    /// columns alone.
+    pub(crate) fn names_replaced_by_source_macro(
         &self,
+        class_name: &str,
         owner: &str,
         method: &MethodDef,
-        args: impl IntoIterator<Item = &'n str>,
+        args: &[MacroArg],
     ) -> Vec<Sym> {
-        let Some(forwarded) = self.class_data.get(owner).and_then(|data| {
-            data.cold_opt()?
-                .macro_forwarded_params
-                .iter()
-                .find(|(name, _)| *name == method.name)
-                .map(|(_, params)| params)
-        }) else {
+        let replacing = self.accessor_defining_macro_params(
+            class_name,
+            owner,
+            method.name,
+            &mut MacroParamSearch::default(),
+        );
+        if replacing.is_empty() {
             return Vec::new();
-        };
-        let is_forwarded =
-            |param: &ParamInfo| forwarded.iter().any(|name| name.as_str() == param.name);
-        let forwards_positional = method.param_infos.iter().any(|param| {
-            matches!(
-                param.kind,
-                ParamKind::Required | ParamKind::Optional | ParamKind::Rest
-            ) && is_forwarded(param)
-        });
-        let mut names: Vec<Sym> = if forwards_positional {
-            args.into_iter().map(Sym::new).collect()
-        } else {
-            Vec::new()
-        };
+        }
+        let is_replacing =
+            |param: &ParamInfo| replacing.iter().any(|name| name.as_str() == param.name);
+        let mut names: Vec<Sym> = args
+            .iter()
+            .filter(|(_, position)| {
+                params_bound_at(&method.param_infos, *position)
+                    .into_iter()
+                    .any(is_replacing)
+            })
+            .map(|(name, _)| *name)
+            .collect();
         names.extend(method.param_infos.iter().filter_map(|param| {
-            match (&param.default_type, is_forwarded(param)) {
+            match (&param.default_type, is_replacing(param)) {
                 (Some(Type::LiteralSymbol(name)), true) => Some(*name),
                 _ => None,
             }
         }));
         names
+    }
+
+    /// The parameters of a source class macro that reach a call which may define an accessor
+    /// named by them.
+    fn accessor_defining_macro_params(
+        &self,
+        class_name: &str,
+        owner: &str,
+        method_name: Sym,
+        search: &mut MacroParamSearch,
+    ) -> Vec<Sym> {
+        let key = (Sym::new(owner), method_name);
+        if let Some((_, params)) = search.done.iter().find(|(done, _)| *done == key) {
+            return params.clone();
+        }
+        if search.in_progress.contains(&key) {
+            search.hit_cycle = true;
+            return Vec::new();
+        }
+        let Some(forwarded) = self.class_data.get(owner).and_then(|data| {
+            data.cold_opt()?
+                .macro_forwarded_params
+                .iter()
+                .find(|(name, _)| *name == method_name)
+                .map(|(_, params)| params)
+        }) else {
+            return Vec::new();
+        };
+        search.in_progress.push(key);
+        let outer_hit_cycle = std::mem::take(&mut search.hit_cycle);
+        let params: Vec<Sym> = forwarded
+            .iter()
+            .filter(|param| {
+                param.defines_accessor
+                    || param.callees.iter().any(|callee| {
+                        self.callee_may_define_accessor(class_name, callee, true, search)
+                    })
+                    || param.library_callees.iter().any(|callee| {
+                        self.callee_may_define_accessor(class_name, callee, false, search)
+                    })
+            })
+            .map(|param| param.name)
+            .collect();
+        search.in_progress.pop();
+        // A result that met a macro still in progress is partial, so it is not reused.
+        if !search.hit_cycle {
+            search.done.push((key, params.clone()));
+        }
+        search.hit_cycle |= outer_hit_cycle;
+        params
+    }
+
+    /// A source class macro may define an accessor when the parameter the argument binds is
+    /// passed on to such a call in turn. Any other call counts as `unresolved_defines` says: a
+    /// call Tyda knows nothing about may define anything, a known library call defines nothing.
+    fn callee_may_define_accessor(
+        &self,
+        class_name: &str,
+        &(callee, position): &MacroArg,
+        unresolved_defines: bool,
+        search: &mut MacroParamSearch,
+    ) -> bool {
+        let Some((owner, true)) =
+            self.first_method_call_owner_cached(class_name, callee.as_str(), true)
+        else {
+            return unresolved_defines;
+        };
+        let Some(method) = self
+            .lookup_method_def(&owner, callee.as_str(), true)
+            .filter(|method| !method.origin.is_rbs_file_source() && method.loc.is_some())
+        else {
+            return unresolved_defines;
+        };
+        let replacing = self.accessor_defining_macro_params(class_name, &owner, callee, search);
+        params_bound_at(&method.param_infos, position)
+            .into_iter()
+            .any(|param| replacing.iter().any(|name| name.as_str() == param.name))
     }
 
     /// Whether a runtime attribute on the class or its ancestors may have generated
@@ -16007,6 +16144,38 @@ mod tests {
             "ClassData = {}B (> 272B)",
             std::mem::size_of::<ClassData>()
         );
+    }
+
+    #[test]
+    fn arguments_bind_parameters_by_position() {
+        let param = |name: &str, kind| ParamInfo {
+            name: name.to_string(),
+            kind,
+            default_type: None,
+        };
+        let bound = |params: &[ParamInfo], position| -> Vec<String> {
+            params_bound_at(params, position)
+                .into_iter()
+                .map(|param| param.name.clone())
+                .collect()
+        };
+        let params = [
+            param("a", ParamKind::Required),
+            param("b", ParamKind::Optional),
+            param("rest", ParamKind::Rest),
+            param("key", ParamKind::KeywordOptional),
+        ];
+        assert_eq!(bound(&params, Some(0)), ["a"]);
+        assert_eq!(bound(&params, Some(1)), ["b"]);
+        assert_eq!(bound(&params, Some(5)), ["rest"]);
+        assert_eq!(bound(&params, None), ["a", "b", "rest", "key"]);
+        assert!(bound(&params[..2], Some(2)).is_empty());
+        let post_required = [
+            param("a", ParamKind::Required),
+            param("rest", ParamKind::Rest),
+            param("z", ParamKind::Required),
+        ];
+        assert_eq!(bound(&post_required, Some(0)), ["a", "rest", "z"]);
     }
 
     #[test]
