@@ -6318,7 +6318,10 @@ impl TypeRegistry {
         let has_projection = |part: &Type| {
             matches!(
                 part,
-                Type::TruthyProjection(_) | Type::FalsyProjection(_) | Type::NonNilProjection(_)
+                Type::TruthyProjection(_)
+                    | Type::FalsyProjection(_)
+                    | Type::NonNilProjection(_)
+                    | Type::OrWriteReader(_)
             )
         };
         match ty {
@@ -9765,14 +9768,28 @@ impl TypeRegistry {
             .insert((Sym::new(class_name), Sym::new(method_name)));
     }
 
-    /// The classes and modules that mix in or inherit from `name`, read from the subclass index,
-    /// or from the class bodies when this registry has no index (a materialized file snapshot).
+    /// The classes and modules whose instances run `name`'s instance methods only after their
+    /// own: the ones that `include` it or inherit from it. `extend` reaches the singleton, and a
+    /// `prepend`ed module's method runs before the class's own, so neither replaces it. Read from
+    /// the subclass index, or from the class bodies when this registry has none (a file snapshot).
     pub(crate) fn direct_descendants(&self, name: &str) -> Vec<&str> {
+        let includes = |class_name: &str, data: &ClassData| {
+            data.mixins.iter().any(|mixin| {
+                mixin.kind == MixinKind::Include
+                    && self.resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
+                        == name
+            })
+        };
         let tail = self.tail();
         if tail.subclass_index.is_some() || tail.module_includer_index.is_some() {
             return self
                 .includers_of(name)
                 .iter()
+                .filter(|child| {
+                    self.class_data
+                        .get(child.as_ref())
+                        .is_some_and(|data| includes(child.as_ref(), data))
+                })
                 .chain(self.subclasses_of(name))
                 .map(|child| child.as_ref())
                 .collect();
@@ -9781,12 +9798,10 @@ impl TypeRegistry {
             .class_data
             .iter()
             .filter(|(class_name, data)| {
-                data.mixins.iter().any(|mixin| {
-                    self.resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
-                        == name
-                }) || data.superclass.as_ref().is_some_and(|superclass| {
-                    self.resolve_superclass_ref_borrow(class_name, superclass.as_ref()) == name
-                })
+                includes(class_name.as_str(), data)
+                    || data.superclass.as_ref().is_some_and(|superclass| {
+                        self.resolve_superclass_ref_borrow(class_name, superclass.as_ref()) == name
+                    })
             })
             .map(|(class_name, _)| class_name.as_str())
             .collect();

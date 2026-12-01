@@ -302,3 +302,27 @@ module StuckJob
   def track_metrics: (Integer count) -> bot
 end
 ```
+
+## A later definition that is not a convention candidate keeps its own return
+
+### update
+
+```ruby
+class FooJob
+  def perform = mystery_call.frobnicate
+end
+
+class FooJob
+  def perform(value) = value
+end
+```
+
+### result
+
+```rbs
+class FooJob
+  def perform: (untyped value) -> untyped
+  def self.perform_later: (untyped value) -> (false | FooJob)
+  def self.perform_now: (untyped value) -> untyped
+end
+```

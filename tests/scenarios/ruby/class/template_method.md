@@ -292,8 +292,8 @@ end
 
 ```ruby
 module Tracker
-  def run(cached)
-    cached || track
+  def run(flag)
+    flag ? 1 : track
   end
 
   def track = raise(NotImplementedError)
@@ -302,7 +302,7 @@ end
 class ProjectTracker
   include Tracker
 
-  def track = Metrics.add_event(:project)
+  def track = "project"
 end
 ```
 
@@ -312,11 +312,11 @@ end
 class ProjectTracker
   include Tracker
 
-  def track: -> untyped
+  def track: -> "project"
 end
 
 module Tracker
-  def run: (untyped cached) -> untyped
+  def run: (untyped flag) -> 1
   def track: -> bot
 end
 ```
@@ -339,6 +339,80 @@ end
 module Tracker
   def run: -> bot
   def track: -> bot
+end
+```
+
+## A module method ending in an abstract method no including class defines never returns
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+end
+
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+```
+
+## Extending or prepending a module does not replace its abstract method
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class Util
+  extend Tracker
+
+  def track = "instance"
+end
+
+class Wrapper
+  prepend Tracker
+
+  def track = "wrapped"
+end
+```
+
+### result
+
+```rbs
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+
+class Util
+  extend Tracker
+
+  def track: -> "instance"
+end
+
+class Wrapper
+  prepend Tracker
+
+  def track: -> "wrapped"
 end
 ```
 

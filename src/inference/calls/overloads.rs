@@ -798,7 +798,8 @@ impl<'a> InferenceEngine<'a> {
             // A flow projection of a deferred value is still unknown until the call site.
             Type::NonNilProjection(inner)
             | Type::TruthyProjection(inner)
-            | Type::FalsyProjection(inner) => Self::is_unresolved_call_arg_type(inner),
+            | Type::FalsyProjection(inner)
+            | Type::OrWriteReader(inner) => Self::is_unresolved_call_arg_type(inner),
             _ => false,
         }
     }

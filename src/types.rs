@@ -736,6 +736,7 @@ impl PartialEq for Type {
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
             | (Type::FalsyProjection(t1), Type::FalsyProjection(t2))
             | (Type::NonNilProjection(t1), Type::NonNilProjection(t2))
+            | (Type::OrWriteReader(t1), Type::OrWriteReader(t2))
             | (Type::SplatRef(t1), Type::SplatRef(t2)) => t1 == t2,
             (Type::Proc(a), Type::Proc(b)) => a == b,
             (Type::Generic { base: b1, args: a1 }, Type::Generic { base: b2, args: a2 }) => {
@@ -938,6 +939,7 @@ impl Type {
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
             | (Type::FalsyProjection(t1), Type::FalsyProjection(t2))
             | (Type::NonNilProjection(t1), Type::NonNilProjection(t2))
+            | (Type::OrWriteReader(t1), Type::OrWriteReader(t2))
             | (Type::SplatRef(t1), Type::SplatRef(t2)) => t1.cmp(t2),
             (Type::Proc(a), Type::Proc(b)) => a.cmp(b),
             (Type::Tuple(a), Type::Tuple(b)) => a.cmp(b),
@@ -2407,6 +2409,28 @@ pub struct MethodAliasSig {
 #[cfg(test)]
 mod tests {
     use super::{MethodOrigin, RecordKey, Sym, Type};
+
+    #[test]
+    fn or_write_reader_compares_by_its_reader() {
+        let reader = |method: &str| {
+            Type::OrWriteReader(Box::new(Type::ReceiverMethodRef(
+                Box::new(Type::Class(Sym::new("Post"))),
+                Sym::new(method),
+            )))
+        };
+        assert_eq!(reader("visibility"), reader("visibility"));
+        assert_ne!(reader("visibility"), reader("state"));
+        assert_eq!(
+            reader("visibility").cmp(&reader("visibility")),
+            std::cmp::Ordering::Equal
+        );
+        assert_ne!(
+            reader("visibility").cmp(&reader("state")),
+            std::cmp::Ordering::Equal
+        );
+        let merged = Type::from_type_vec(vec![reader("visibility"), reader("visibility")]);
+        assert_eq!(merged, reader("visibility"));
+    }
 
     /// Each origin keeps the meaning of the flag set it replaced:
     /// (rbs inline, sorbet sig, rbs file source, synthetic DSL source).
