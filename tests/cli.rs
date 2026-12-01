@@ -529,6 +529,41 @@ end
 }
 
 #[test]
+fn known_issue_method_of_a_class_from_another_file_reads_an_enumerable_overload() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("best_set.rb"),
+        "class BestSet\n  def find_all(req) = [req]\nend\n",
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("installer.rb"),
+        r#"class Installer
+  def initialize
+    @remote_set = BestSet.new
+  end
+
+  def found = @remote_set.find_all(1)
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `BestSet#find_all` is defined in the other file, but the call reads
+    // `Enumerable#find_all` before the files are merged. The scenario path returns `[1]`.
+    assert!(
+        stdout.contains("  def found: -> Enumerator[untyped, Array[untyped]]\n"),
+        "known issue fixed; drop this check and expect [1]: {stdout}"
+    );
+}
+
+#[test]
 fn append_to_an_array_ivar_from_another_file_reaches_the_reader() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(

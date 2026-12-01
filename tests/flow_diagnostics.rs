@@ -2025,7 +2025,7 @@ fn known_issue_correlated_conditions_do_not_narrow_a_local() {
 }
 
 #[test]
-fn known_issue_date_minus_a_nullable_date_reports_a_date_method() {
+fn date_minus_a_nullable_date_reads_the_date_overload() {
     let source = concat!(
         "require \"date\"\n",
         "class Span\n",
@@ -2040,16 +2040,13 @@ fn known_issue_date_minus_a_nullable_date_reports_a_date_method() {
         "Span.new(Date.today, Date.today)\n",
         "Span.new(nil, Date.today)\n",
     );
-    // Known issue: `Date#-` with a Date gives a Rational, and no overload takes nil, so
-    // `Date#*` should not be reported. Tyda reads the nil argument through the first overload,
-    // which returns a Date.
+    // `Date#-` with a Date gives a Rational, so `*` exists on the result.
     for compact in [false, true] {
-        let missing = missing_methods_in(source, compact);
-        assert_eq!(
-            missing,
-            [(9, "Date#*".to_string())],
-            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
-        );
+        let found: Vec<(u32, &str, String)> = diagnostics(source, compact)
+            .into_iter()
+            .map(|diagnostic| (diagnostic.line, diagnostic.code, diagnostic.message))
+            .collect();
+        assert!(found.is_empty(), "compact={compact}: {found:?}");
     }
 }
 
@@ -2081,6 +2078,91 @@ fn known_issue_argument_appended_to_a_string_local_is_not_checked() {
             [(11, "NilClass#upcase".to_string())],
             "known issue fixed (compact: {compact}); drop this check and assert lines 5, 6 and 11"
         );
+    }
+}
+
+#[test]
+fn deferred_operator_call_does_not_guess_an_overload_that_needs_its_argument() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Span\n",
+        "  def initialize(from, to)\n",
+        "    @from = from\n",
+        "    @to = to\n",
+        "  end\n",
+        "  def days = (@to - @from) * 2\n",
+        "end\n",
+        "Span.new(Date.today, Date.today)\n",
+    );
+    // The first walk keeps `@to - @from` without its argument. Every `Date#-` overload takes
+    // one and they return different types, so the first overload's `Date` is not the receiver.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
+    }
+}
+
+#[test]
+fn instance_variable_receiver_picks_the_operator_overload_by_argument() {
+    let source = concat!(
+        "require \"date\"\n",
+        "class Calendar\n",
+        "  def initialize\n",
+        "    @from = Date.civil(2020, 1, 1)\n",
+        "    @to = Date.civil(2020, 2, 1)\n",
+        "  end\n",
+        "  def days = (@to - @from).floor\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
+    }
+}
+
+#[test]
+fn deferred_call_keeps_the_return_that_only_a_block_overload_changes() {
+    let source = concat!(
+        "class Parser\n",
+        "  def process(line)\n",
+        "    case line\n",
+        "    when /^resource/ then start(line)\n",
+        "    end\n",
+        "  end\n",
+        "  def start(line)\n",
+        "    line.match(/\"(\\w+)\"/).captures\n",
+        "  end\n",
+        "end\n",
+    );
+    // `String#match` returns `MatchData?` whatever its argument is; only the overload that
+    // takes a block returns something else.
+    for compact in [false, true] {
+        assert_eq!(
+            missing_methods_in(source, compact),
+            vec![(8, "NilClass#captures".to_string())],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn indexed_instance_variable_read_waits_for_elements_written_later() {
+    let source = concat!(
+        "class Ticks\n",
+        "  def initialize\n",
+        "    @log = [0] * 11\n",
+        "  end\n",
+        "  def tick(clock)\n",
+        "    previous = @log[0]\n",
+        "    @log[0] = clock.now\n",
+        "    previous + 1\n",
+        "  end\n",
+        "end\n",
+    );
+    // `@log` holds an unknown element once `tick` writes it, so the read is not `Integer?`.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
     }
 }
 
