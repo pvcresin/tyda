@@ -324,6 +324,8 @@ coverage は hover と同じく型の付いた走査の結果を数えるので�
 `def` で上書きしていない Active Record の column reader は self に書かない pure reader として扱う。
 メソッドの戻り値から決めた fact（戻り値が `untyped` なら遅延参照の projection）は、読み出しのたびにその呼び出し自身が
 推論した型へ同じ絞り込みをかけ直す。ガードがあっても、ガードなしの同じ呼び出しより弱い型にはならない。
+`x&.m` の真側は、遅延参照の subject でも非 nil の projection で絞るので、呼び出し自身の型が nil を含んでも nil は戻らない
+（引数参照は ivar への代入で projection の呼び出し元型が届かないため、そのまま残す）。
 
 self facts（ivar と引数なし self 呼び出しの絞り込み）は、ivar に書く可能性のある文で終わる
 （`inference/self_effects.rs`）。文の ivar 代入と、self 呼び出しの呼び先が書く ivar を見る。呼び先は

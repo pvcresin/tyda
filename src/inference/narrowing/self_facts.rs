@@ -554,3 +554,40 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader() -> Type {
+        Type::MethodReturnRef(Sym::new("Helper"), Sym::new("current"))
+    }
+
+    #[test]
+    fn a_non_nil_guard_on_a_deferred_reader_keeps_the_proof() {
+        assert_eq!(
+            InferenceEngine::non_nil_subject_type(&reader()),
+            Some(Type::NonNilProjection(Box::new(reader())))
+        );
+        assert_eq!(InferenceEngine::non_nil_subject_type(&Type::Nil), None);
+    }
+
+    #[test]
+    fn a_reapplied_non_nil_fact_never_brings_nil_back() {
+        let fact = InferenceEngine::non_nil_subject_type(&reader()).expect("non-nil fact");
+        let record = Type::Class(Sym::new("Appearance"));
+        let narrow =
+            |result: &Type| InferenceEngine::narrow_reader_result(&fact, &reader(), result);
+        assert_eq!(
+            narrow(&Type::Union(vec![record.clone(), Type::Nil])),
+            Some(record)
+        );
+        // Nothing is left, so the caller keeps the fact.
+        assert_eq!(narrow(&Type::Nil), None);
+        let other = Type::MethodReturnRef(Sym::new("Helper"), Sym::new("other"));
+        assert_eq!(
+            narrow(&Type::Union(vec![Type::Nil, other.clone()])),
+            Some(Type::NonNilProjection(Box::new(other)))
+        );
+    }
+}

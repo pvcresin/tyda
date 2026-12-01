@@ -25,7 +25,7 @@ impl<'a> InferenceEngine<'a> {
         }
         let subject = Self::extract_narrow_subject_in_scope(&call.receiver()?, scope)?;
         let current = self.resolve_subject_input_type(class_name, scope, &subject)?;
-        let non_nil = Self::without_nil(&current);
+        let non_nil = Self::non_nil_subject_type(&current);
         let (then_ty, else_ty) = if non_nil_on_then {
             (non_nil, Some(current))
         } else {

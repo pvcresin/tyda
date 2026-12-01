@@ -257,7 +257,7 @@ impl<'a> InferenceEngine<'a> {
                     let current = self.resolve_subject_input_type(class_name, scope, &subject)?;
                     return Some(CondNarrowing {
                         subject,
-                        then_ty: Self::without_nil(&current),
+                        then_ty: Self::non_nil_subject_type(&current),
                         else_ty: Some(current),
                     });
                 }

@@ -474,4 +474,31 @@ impl<'a> InferenceEngine<'a> {
     pub(crate) fn remove_nil(ty: &Type) -> Type {
         Type::project_non_nil(ty)
     }
+
+    /// A subject proven non-nil; a deferred part keeps that proof as a projection. `None`
+    /// when nothing is left. A parameter reference stays as it is: its call-site types do not
+    /// reach a projection of it through an ivar write yet.
+    pub(in crate::inference) fn non_nil_subject_type(ty: &Type) -> Option<Type> {
+        let non_nil_part = |part: &Type| match part {
+            Type::ParamRef(_) | Type::KeywordParamRef(_) => part.clone(),
+            _ => Self::remove_nil(part),
+        };
+        let projected = match ty {
+            Type::Union(parts) => {
+                let parts: Vec<Type> = parts
+                    .iter()
+                    .filter(|part| **part != Type::Nil)
+                    .map(non_nil_part)
+                    .filter(|part| *part != Type::Bot)
+                    .collect();
+                match parts.len() {
+                    0 => return None,
+                    1 => parts.into_iter().next()?,
+                    _ => Type::from_type_vec_preserve_untyped(parts),
+                }
+            }
+            _ => non_nil_part(ty),
+        };
+        Some(projected).filter(|ty| *ty != Type::Bot)
+    }
 }
