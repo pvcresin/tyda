@@ -1345,3 +1345,63 @@ class Post < ApplicationRecord
   def picture: -> untyped
 end
 ```
+
+## A guarded read narrows what the call infers when the reader's def is untyped
+
+```yaml
+rails_version: 7.1.0
+```
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "auth_sources", force: :cascade do |t|
+    t.string "type"
+    t.string "account_password"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class AuthSource < ApplicationRecord
+  def account_password = decode(read_attribute(:account_password))
+
+  def decode(value) = Object.const_get(:Codec).call(value)
+end
+
+class AuthSourceLdap < AuthSource
+  def guarded_bare
+    use_bare(account_password) if account_password.present?
+  end
+
+  def guarded_self
+    use_self(self.account_password) if self.account_password.present?
+  end
+
+  def use_bare(value) = value.size
+
+  def use_self(value) = value.size
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class AuthSource < ApplicationRecord
+  def account_password: -> untyped
+  def decode: (untyped value) -> untyped
+end
+
+class AuthSourceLdap < AuthSource
+  def guarded_bare: -> Integer?
+  def guarded_self: -> Integer?
+  def use_bare: (String value) -> Integer
+  def use_self: (String value) -> Integer
+end
+```

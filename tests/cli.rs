@@ -1947,6 +1947,47 @@ fn untyped_reader_override_reads_the_column_type_in_every_file() {
 }
 
 #[test]
+fn a_guarded_read_of_an_untyped_reader_override_narrows_the_column_type() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"auth_sources\" do |t|\n    t.string \"type\"\n    t.string \"account_password\"\n  end\nend\n",
+        ),
+        (
+            "app/models/auth_source.rb",
+            concat!(
+                "class AuthSource < ApplicationRecord\n",
+                "  def account_password = decode(read_attribute(:account_password))\n",
+                "  def decode(value) = Object.const_get(:Codec).call(value)\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/auth_source_ldap.rb",
+            concat!(
+                "class AuthSourceLdap < AuthSource\n",
+                "  def guarded_bare\n",
+                "    use_bare(account_password) if account_password.present?\n",
+                "  end\n",
+                "  def guarded_self\n",
+                "    use_self(self.account_password) if self.account_password.present?\n",
+                "  end\n",
+                "  def use_bare(value) = value.size\n",
+                "  def use_self(value) = value.size\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def account_password: -> untyped\n",
+        "  def use_bare: (String value) -> Integer\n",
+        "  def use_self: (String value) -> Integer\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
 fn alias_of_a_predicate_override_never_reads_a_class_method() {
     let stdout = render_rails_project(&[
         (
