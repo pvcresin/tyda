@@ -959,6 +959,43 @@ fn coverage_includes_arguments_of_unresolved_receiver_calls() {
 }
 
 #[test]
+fn coverage_counts_methods_a_source_dsl_call_declares() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let rb_file = dir.path().join("delegators.rb");
+    fs::write(
+        &rb_file,
+        concat!(
+            "require \"forwardable\"\n",
+            "class Basket\n",
+            "  extend Forwardable\n",
+            "  def_delegators :items, :size\n",
+            "  def items = [1, 2]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write");
+
+    let rbs = tyda_bin()
+        .arg(rb_file.to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    let rbs = String::from_utf8_lossy(&rbs.stdout).into_owned();
+    assert!(rbs.contains("def size: -> Integer"), "{rbs}");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(rb_file.to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // `items` and the delegated `size`: both are printed, so both are declarations.
+    assert_eq!(report["by_kind"]["method_return"]["total"], 2);
+    assert_eq!(report["by_kind"]["method_return"]["typed"], 2);
+}
+
+#[test]
 fn coverage_walks_blocks_chained_on_untyped_receivers() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("untyped_chain.rb");

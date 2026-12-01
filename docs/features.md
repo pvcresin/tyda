@@ -131,8 +131,10 @@ position 順（line/column 昇順）で並ぶため、複数回実行した出�
 
 宣言と参照は意味の違う単位なので、レポートでは分母を分ける。
 
-- `declarations`: Ruby source の method parameter / return / instance variable。外部 RBS
-  だけの宣言と synthetic DSL method は含めない
+- `declarations`: RBS 出力に出る method の parameter / return と instance variable。Ruby source の
+  `def` に加えて、source の DSL 呼び出しが定義し RBS に出る method（`def_delegators`、`serialize` の
+  accessor など）も数える。外部 RBS だけの宣言と、RBS 出力に出ない生成 method（schema の column
+  accessor など）は含めない
 - `references`: 推論中に観測した `value` / `method_call` / `constant_reference`
 
 各グループと種別には次の三段階を出力する。
