@@ -1136,7 +1136,7 @@ impl TypeRegistry {
 
     /// A lambda argument whose result is decided only by a later call (it reads its own
     /// parameters) renders as `Proc`; a signature takes that result as unknown.
-    fn rendered_params(&self, receiver_class: &str, method: &MethodDef) -> Vec<Param> {
+    pub(super) fn rendered_params(&self, receiver_class: &str, method: &MethodDef) -> Vec<Param> {
         let mut params = self.resolve_params(receiver_class, method);
         for param in &mut params {
             if let Type::Proc(proc_type) = &mut param.param_type
@@ -1147,6 +1147,50 @@ impl TypeRegistry {
             }
         }
         params
+    }
+
+    /// The return of a source method that is not an attribute, resolved as its signature shows
+    /// it. `params` gives the rendered parameters, asked for only when the return reads them.
+    pub(super) fn resolve_source_return(
+        &self,
+        owner_class: &str,
+        method: &MethodDef,
+        params: impl FnOnce() -> Vec<Param>,
+    ) -> Type {
+        let _hop_memo = super::DeferredHopMemoScope::enter();
+        let mut params = Some(params);
+        let mut rendered: Option<Vec<Param>> = None;
+        let mut params_of = || -> Vec<Param> {
+            if let Some(make) = params.take() {
+                rendered = Some(make());
+            }
+            rendered.clone().unwrap_or_default()
+        };
+        let raw_return_type =
+            self.resolve_block_return_refs(owner_class, method, &method.raw_return_type);
+        let substituted = if Self::type_contains_param_ref(&raw_return_type) {
+            self.resolve_param_refs_from_resolved(&raw_return_type, &params_of())
+        } else {
+            raw_return_type
+        };
+        let resolved = self.resolve_deferred_refs_for_context_owned(
+            owner_class,
+            method.is_singleton,
+            substituted,
+        );
+        let resolved = if Self::type_contains_param_ref(&resolved) {
+            self.resolve_param_refs_from_resolved(&resolved, &params_of())
+        } else {
+            resolved
+        };
+        // Ending in an abstract method does not make the module method always raise: the
+        // classes that mix the module in replace that method.
+        if resolved == Type::Bot {
+            self.abstract_self_call_override_return(owner_class, method)
+                .unwrap_or(resolved)
+        } else {
+            resolved
+        }
     }
 
     pub(super) fn build_method_sig_for_receiver(
@@ -1254,32 +1298,7 @@ impl TypeRegistry {
                 Some(ty) => ty,
             }
         } else {
-            let _hop_memo = super::DeferredHopMemoScope::enter();
-            let raw_return_type =
-                self.resolve_block_return_refs(owner_class, method, &method.raw_return_type);
-            let substituted = if Self::type_contains_param_ref(&raw_return_type) {
-                self.resolve_param_refs_from_resolved(&raw_return_type, &params)
-            } else {
-                raw_return_type
-            };
-            let resolved = self.resolve_deferred_refs_for_context_owned(
-                owner_class,
-                method.is_singleton,
-                substituted,
-            );
-            let resolved = if Self::type_contains_param_ref(&resolved) {
-                self.resolve_param_refs_from_resolved(&resolved, &params)
-            } else {
-                resolved
-            };
-            // Ending in an abstract method does not make the module method always raise: the
-            // classes that mix the module in replace that method.
-            if resolved == Type::Bot {
-                self.abstract_self_call_override_return(owner_class, method)
-                    .unwrap_or(resolved)
-            } else {
-                resolved
-            }
+            self.resolve_source_return(owner_class, method, || params.clone())
         };
         // detect attr getters by unioning in external setter assignment types too (prevents widen explosion within the same class).
         if !method.is_singleton

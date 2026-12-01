@@ -3000,6 +3000,12 @@ pub(crate) struct ConventionFacts {
     pub(crate) void_when_unknown: bool,
 }
 
+impl ConventionFacts {
+    pub(crate) fn any(&self) -> bool {
+        self.is_abstract || self.void_when_unknown || self.tail_self_call.is_some()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     // boxed: a 392-byte `ClassData` inline makes the map shell dominate per-file snapshots.
@@ -3040,6 +3046,8 @@ pub struct TypeRegistry {
     abstract_methods: FxHashSet<MethodFactKey>,
     /// Instance methods of modules whose last statement is a self call, with the method called.
     tail_self_calls: FxHashMap<MethodFactKey, Sym>,
+    /// The names in `tail_self_calls`, to pass over other calls quickly.
+    tail_self_call_names: FxHashSet<Sym>,
     /// Module methods whose return `settle_abstract_self_call_returns` replaced with the union of
     /// the includers' definitions: a call on one includer still reads only that includer's.
     settled_abstract_returns: FxHashSet<(Sym, Sym)>,
@@ -3171,6 +3179,7 @@ impl Clone for TypeRegistry {
             void_when_unknown_returns: self.void_when_unknown_returns.clone(),
             abstract_methods: self.abstract_methods.clone(),
             tail_self_calls: self.tail_self_calls.clone(),
+            tail_self_call_names: self.tail_self_call_names.clone(),
             settled_abstract_returns: self.settled_abstract_returns.clone(),
             resolve_params_cache: ParamCache::default(),
             resolve_params_cache_frozen: std::sync::atomic::AtomicBool::new(false),
@@ -9809,6 +9818,7 @@ impl TypeRegistry {
         }
         if let Some(called) = facts.tail_self_call {
             self.tail_self_calls.insert(key, Sym::new(&called));
+            self.tail_self_call_names.insert(method_key);
         }
         self.settled_abstract_returns
             .remove(&(class_key, method_key));
@@ -10027,7 +10037,9 @@ impl TypeRegistry {
         receiver_class: &str,
         method_name: &str,
     ) -> Option<Type> {
-        if self.tail_self_calls.is_empty() {
+        if self.abstract_methods.is_empty()
+            || !self.tail_self_call_names.contains(&Sym::new(method_name))
+        {
             return None;
         }
         let (owner, owner_singleton) =
@@ -10074,6 +10086,7 @@ impl TypeRegistry {
             }
             if let Some(called) = source.tail_self_calls.get(&key) {
                 self.tail_self_calls.insert(key, *called);
+                self.tail_self_call_names.insert(method.name);
             }
             if source
                 .settled_abstract_returns
@@ -10174,10 +10187,16 @@ impl TypeRegistry {
         candidates.sort_unstable_by(|a, b| {
             (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
         });
-        let voids: Vec<(Sym, Sym)> = candidates
-            .into_iter()
-            .filter(|&(class_name, method_name)| self.return_stays_unknown(class_name, method_name))
-            .collect();
+        // The registry does not change until the writes below, so the decisions share memos.
+        let voids: Vec<(Sym, Sym)> = {
+            let _memo = ResolutionMemoGuard::enter();
+            candidates
+                .into_iter()
+                .filter(|&(class_name, method_name)| {
+                    self.return_stays_unknown(class_name, method_name)
+                })
+                .collect()
+        };
         if voids.is_empty() {
             return;
         }
@@ -10205,8 +10224,17 @@ impl TypeRegistry {
             && (method.raw_return_type == Type::Bot
                 || !Self::is_concrete_for_global_resolve(&method.raw_return_type))
             && self
-                .build_method_sig_for_receiver(&class_name, &class_name, method)
-                .return_type
+                .resolve_source_return(&class_name, method, || {
+                    let mut params = self.rendered_params(&class_name, method);
+                    if method
+                        .rbs_method_types
+                        .iter()
+                        .any(|method_type| method_type.block.is_some())
+                    {
+                        params.retain(|param| param.kind != ParamKind::Block);
+                    }
+                    params
+                })
                 .to_string()
                 == "untyped"
     }

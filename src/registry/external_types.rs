@@ -337,6 +337,8 @@ impl TypeRegistry {
         );
         self.settled_abstract_returns
             .extend(rbs_registry.settled_abstract_returns.iter().copied());
+        self.tail_self_call_names
+            .extend(rbs_registry.tail_self_call_names.iter().copied());
     }
 
     pub fn merge_rbs_class_from(&mut self, rbs_registry: &TypeRegistry, class_name: &str) -> bool {

@@ -734,17 +734,18 @@ impl<'a> InferenceEngine<'a> {
                 && def_node
                     .body()
                     .is_some_and(|body| Self::body_only_raises_not_implemented(&body)),
-            tail_self_call: (!is_singleton
-                && self
-                    .registry
-                    .class_data_for(class_name)
-                    .is_some_and(|data| data.is_module))
-            .then(|| {
+            tail_self_call: if is_singleton {
+                None
+            } else {
                 def_node
                     .body()
                     .and_then(|body| Self::last_statement_self_call_name(&body))
-            })
-            .flatten(),
+                    .filter(|_| {
+                        self.registry
+                            .class_data_for(class_name)
+                            .is_some_and(|data| data.is_module)
+                    })
+            },
             void_when_unknown: false,
         };
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
@@ -824,7 +825,7 @@ impl<'a> InferenceEngine<'a> {
                 None
             },
         );
-        if !is_singleton {
+        if !is_singleton && convention_facts.any() {
             self.registry.set_convention_facts(
                 class_name,
                 &method_name,
