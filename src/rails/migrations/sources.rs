@@ -1,7 +1,7 @@
 //! Project files that a migration refers to: modules its class includes and scripts it
 //! loads. A file is found from a literal `require` / `require_relative` / `load` path or
 //! from the Rails autoload layout, is read only when a migration names it, and is parsed
-//! once per replay epoch.
+//! once.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -62,9 +62,10 @@ impl FileLookup {
         }
     }
 
-    /// Reads the files a migration asked for. Runs between epochs, while nothing borrows
-    /// `sources`.
-    pub(super) fn read(&mut self, paths: Vec<PathBuf>, sources: &mut Vec<SourceFile>) {
+    /// Reads the files a migration asked for. The new files get the indexes from
+    /// `first_index` on.
+    pub(super) fn read(&mut self, paths: Vec<PathBuf>, first_index: usize) -> Vec<SourceFile> {
+        let mut sources = Vec::new();
         for path in paths {
             if !matches!(self.status.get(&path), Some(FileStatus::Unread)) {
                 continue;
@@ -75,12 +76,13 @@ impl FileLookup {
                         path: path.clone(),
                         bytes,
                     });
-                    FileStatus::Loaded(sources.len() - 1)
+                    FileStatus::Loaded(first_index + sources.len() - 1)
                 }
                 Err(_) => FileStatus::Missing,
             };
             self.status.insert(path, status);
         }
+        sources
     }
 
     /// Rails autoload roots: `lib/`, every `app/*/`, and every `app/*/concerns/`.
@@ -192,43 +194,56 @@ impl<'p> FileInfo<'p> {
     }
 }
 
+/// The analyzed files that are read so far, by index.
 pub(super) struct Library<'p> {
-    files: Vec<FileInfo<'p>>,
+    files: Vec<&'p FileInfo<'p>>,
 }
 
 impl<'p> Library<'p> {
-    pub(super) fn new(
-        sources: &'p [SourceFile],
-        parsed: &'p [ParseResult<'_>],
-        root: &Path,
-    ) -> Self {
-        let files = sources
-            .iter()
-            .zip(parsed)
-            .enumerate()
-            .map(|(index, (source, result))| {
-                let program = if result.errors().next().is_some() {
-                    None
-                } else {
-                    result
-                        .node()
-                        .as_program_node()
-                        .map(|program| program.statements())
-                };
-                FileInfo::analyze(&source.path, FileRef::Library(index), program, root)
-            })
-            .collect();
-        Library { files }
-    }
-
-    #[cfg(test)]
     pub(super) fn empty() -> Self {
         Library { files: Vec::new() }
     }
 
-    pub(super) fn file(&self, index: usize) -> &FileInfo<'p> {
-        &self.files[index]
+    pub(super) fn len(&self) -> usize {
+        self.files.len()
     }
+
+    /// This library with `more` files after its own.
+    pub(super) fn extend(&self, more: &'p [FileInfo<'p>]) -> Self {
+        let mut files = self.files.clone();
+        files.extend(more);
+        Library { files }
+    }
+
+    pub(super) fn file(&self, index: usize) -> &FileInfo<'p> {
+        self.files[index]
+    }
+}
+
+/// Analyzes newly parsed files, whose indexes start at `first_index`.
+pub(super) fn analyze_sources<'p>(
+    sources: &'p [SourceFile],
+    parsed: &'p [ParseResult<'_>],
+    first_index: usize,
+    root: &Path,
+) -> Vec<FileInfo<'p>> {
+    sources
+        .iter()
+        .zip(parsed)
+        .enumerate()
+        .map(|(offset, (source, result))| {
+            let program = if result.errors().next().is_some() {
+                None
+            } else {
+                result
+                    .node()
+                    .as_program_node()
+                    .map(|program| program.statements())
+            };
+            let file = FileRef::Library(first_index + offset);
+            FileInfo::analyze(&source.path, file, program, root)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -608,7 +623,7 @@ impl<'l, 'm, 'p> Resolver<'l, 'm, 'p> {
     fn file(&self, file: FileRef) -> &'l FileInfo<'p> {
         match file {
             FileRef::Migration => self.migration,
-            FileRef::Library(index) => &self.library.files[index],
+            FileRef::Library(index) => self.library.files[index],
         }
     }
 

@@ -1123,6 +1123,14 @@ end
 
 ### update
 
+`Gemfile`
+
+```ruby
+source "https://rubygems.org"
+gem "rails"
+gem "pg"
+```
+
 `db/migrate/1_create_posts.rb`
 
 ```ruby
@@ -1216,5 +1224,58 @@ end
 class Post < ApplicationRecord
   def a: -> String
   def b: -> String?
+end
+```
+
+## Read ALTER TABLE actions and SQL built by a relation
+
+### update
+
+`db/migrate/1_create_posts.rb`
+
+```ruby
+class CreatePosts < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.string :title, null: false
+      t.integer :size, default: 0
+      t.string :slug, null: false
+    end
+  end
+end
+```
+
+`db/migrate/2_alter_posts.rb`
+
+```ruby
+class AlterPosts < ActiveRecord::Migration[7.1]
+  def up
+    execute "ALTER TABLE posts ALTER COLUMN title DROP NOT NULL, ALTER COLUMN size DROP DEFAULT"
+    execute "ALTER TABLE posts ALTER COLUMN slug SET DEFAULT 'x', ADD CONSTRAINT slug_present CHECK (slug <> '')"
+    execute Post.where(size: nil).arel.to_sql
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = title
+  def b = size
+  def c = slug
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> String?
+  def b: -> Integer?
+  def c: -> String
 end
 ```

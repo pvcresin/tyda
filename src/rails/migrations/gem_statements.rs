@@ -1,4 +1,5 @@
-//! Migration statements that gems add, with the effect their documentation gives them.
+//! Migration statements that gems add, with the effect their documentation gives them,
+//! and the database driver the project declares.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -59,6 +60,23 @@ const GEM_STATEMENTS: &[GemStatement] = &[
     },
 ];
 
+/// Database drivers other than `pg`. With one of them the project may run SQL that
+/// PostgreSQL would read differently.
+const OTHER_DATABASE_DRIVERS: &[&str] = &[
+    "mysql2",
+    "trilogy",
+    "sqlite3",
+    "tiny_tds",
+    "ruby-oci8",
+    "activerecord-sqlserver-adapter",
+    "activerecord-oracle_enhanced-adapter",
+    "activerecord-jdbc-adapter",
+    "activerecord-jdbcmysql-adapter",
+    "activerecord-jdbcsqlite3-adapter",
+    "jdbc-mysql",
+    "jdbc-sqlite3",
+];
+
 /// The gem statements that apply to one project.
 pub(super) struct GemStatements {
     gems: BTreeSet<String>,
@@ -87,6 +105,15 @@ impl GemStatements {
             gems: BTreeSet::new(),
             all: false,
         }
+    }
+
+    /// The project declares the PostgreSQL driver and no other database driver.
+    pub(super) fn postgres_only(&self) -> bool {
+        self.all
+            || (self.gems.contains("pg")
+                && !OTHER_DATABASE_DRIVERS
+                    .iter()
+                    .any(|driver| self.gems.contains(*driver)))
     }
 
     pub(super) fn effect(&self, name: &str) -> Option<GemEffect> {

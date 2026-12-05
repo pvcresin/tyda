@@ -13,7 +13,7 @@ use ruby_prism::{BlockNode, CallNode, ClassNode, DefNode, Node, StatementsNode, 
 
 use self::gem_statements::{GemEffect, GemStatements};
 use self::sources::{
-    Ancestor, FileInfo, FileLookup, Library, LoadKind, Resolver, SourceFile, class_includes,
+    Ancestor, FileInfo, FileLookup, Library, LoadKind, Resolver, analyze_sources, class_includes,
     loaded_path, parse_sources,
 };
 use super::inflector::{
@@ -68,6 +68,14 @@ enum ColumnOp {
     },
     SetNull(String, bool),
     SetDefault(String, bool),
+    /// Clears NOT NULL and/or the default of the matching columns; `exact: false` matches
+    /// names in any letter case.
+    Loosen {
+        name: String,
+        exact: bool,
+        not_null: bool,
+        default: bool,
+    },
     /// A computed column lost or gained its NOT NULL / default: no column keeps the flag.
     ClearNotNull,
     ClearDefaults,
@@ -85,6 +93,7 @@ impl ColumnOp {
             | ColumnOp::SetNull(name, _)
             | ColumnOp::SetDefault(name, _) => Some(name),
             ColumnOp::Add(_)
+            | ColumnOp::Loosen { .. }
             | ColumnOp::ClearNotNull
             | ColumnOp::ClearDefaults
             | ColumnOp::Open
@@ -183,6 +192,29 @@ impl Table {
             ColumnOp::SetNull(name, not_null) => self.column_or_untyped(name).not_null = *not_null,
             ColumnOp::SetDefault(name, has_default) => {
                 self.column_or_untyped(name).has_default = *has_default;
+            }
+            ColumnOp::Loosen {
+                name,
+                exact,
+                not_null,
+                default,
+            } => {
+                let mut found = false;
+                for column in &mut self.columns {
+                    let matches = if *exact {
+                        column.name == *name
+                    } else {
+                        column.name.eq_ignore_ascii_case(name)
+                    };
+                    if matches {
+                        found = true;
+                        column.not_null &= !*not_null;
+                        column.has_default &= !*default;
+                    }
+                }
+                if !found {
+                    self.open = true;
+                }
             }
             ColumnOp::ClearNotNull => {
                 for column in &mut self.columns {
@@ -288,38 +320,62 @@ pub(super) fn replay_migrations(root: &Path) -> Vec<TableDef> {
         .collect()
 }
 
-/// Replays the migrations in epochs. Project files a migration refers to are read between
-/// epochs and parsed once per epoch; when a migration needs a file that is not read yet, the
-/// epoch ends before that migration changes anything, and the next epoch starts with it.
 fn replay_schema(root: &Path, files: &[PathBuf], gems: &GemStatements) -> Schema {
-    let mut schema = Schema::default();
-    let mut sources: Vec<SourceFile> = Vec::new();
-    let mut lookup = FileLookup::new(root);
-    let mut next = 0;
-    while next < files.len() {
-        let mut needed = Vec::new();
-        {
-            let parsed = parse_sources(&sources);
-            let library = Library::new(&sources, &parsed, root);
-            while next < files.len() {
-                let path = &files[next];
-                let Ok(source) = std::fs::read(path) else {
-                    schema.taint_all();
-                    next += 1;
-                    continue;
-                };
-                match replay_file(path, &source, &library, &mut lookup, gems, &mut schema) {
-                    Ok(()) => next += 1,
-                    Err(paths) => {
-                        needed = paths;
-                        break;
-                    }
+    let mut replay = Replay {
+        root,
+        files,
+        gems,
+        schema: Schema::default(),
+        lookup: FileLookup::new(root),
+        next: 0,
+    };
+    replay.run(&Library::empty());
+    replay.schema
+}
+
+struct Replay<'r> {
+    root: &'r Path,
+    files: &'r [PathBuf],
+    gems: &'r GemStatements,
+    schema: Schema,
+    lookup: FileLookup,
+    next: usize,
+}
+
+impl Replay<'_> {
+    /// Replays the migrations from `next` with the project files read so far. When a
+    /// migration needs a file that is not read yet, it stops before changing anything; the
+    /// new files are read and parsed, and a nested call goes on with them while this call
+    /// keeps the earlier files parsed, so each file is parsed once. The nesting depth is the
+    /// number of times new files were needed.
+    fn run(&mut self, library: &Library<'_>) {
+        while self.next < self.files.len() {
+            let path = &self.files[self.next];
+            let Ok(source) = std::fs::read(path) else {
+                self.schema.taint_all();
+                self.next += 1;
+                continue;
+            };
+            let replayed = replay_file(
+                path,
+                &source,
+                library,
+                &mut self.lookup,
+                self.gems,
+                &mut self.schema,
+            );
+            match replayed {
+                Ok(()) => self.next += 1,
+                Err(paths) => {
+                    let sources = self.lookup.read(paths, library.len());
+                    let parsed = parse_sources(&sources);
+                    let more = analyze_sources(&sources, &parsed, library.len(), self.root);
+                    self.run(&library.extend(&more));
+                    return;
                 }
             }
         }
-        lookup.read(needed, &mut sources);
     }
-    schema
 }
 
 fn migration_files(dir: &Path) -> Vec<PathBuf> {
@@ -2321,16 +2377,37 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
         let first = call
             .arguments()
             .and_then(|arguments| arguments.arguments().iter().next());
+        if first.as_ref().is_some_and(is_query_sql) {
+            self.region_block(call);
+            return;
+        }
         let alternatives = first.and_then(|node| self.sql_alternatives(&node, &mut Vec::new()));
+        let postgres = self.gems.postgres_only();
         match alternatives {
             None => self.taint_all(),
             Some(alternatives) => {
                 for parts in alternatives {
-                    for effect in classify_sql(&sql_text(&parts)) {
+                    for effect in classify_sql(&sql_text(&parts), postgres) {
                         match effect {
                             SqlEffect::TaintTables(tables) => {
                                 for table in tables {
                                     self.taint_table(&table);
+                                }
+                            }
+                            SqlEffect::Loosen {
+                                tables,
+                                column,
+                                not_null,
+                                default,
+                            } => {
+                                for table in tables {
+                                    let op = ColumnOp::Loosen {
+                                        name: column.name.clone(),
+                                        exact: column.exact,
+                                        not_null,
+                                        default,
+                                    };
+                                    self.apply_ops(&table, false, vec![op]);
                                 }
                             }
                             SqlEffect::SchemaOpen => self.set_schema_open(),
@@ -2469,6 +2546,17 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
     fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {}
 }
 
+/// `<receiver>.to_sql` as the whole SQL argument. Rails defines `to_sql` on Arel nodes and
+/// Active Record relations, which build queries and data statements, never DDL.
+fn is_query_sql(node: &Node<'_>) -> bool {
+    node.as_call_node().is_some_and(|call| {
+        call.name().as_slice() == b"to_sql"
+            && call.receiver().is_some()
+            && call.arguments().is_none()
+            && call.block().is_none()
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum SqlPart {
     Lit(String),
@@ -2536,16 +2624,58 @@ fn sql_text(parts: &[SqlPart]) -> String {
     text
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum SqlEffect {
     TaintTables(Vec<String>),
+    /// A column of the tables lost its NOT NULL and/or its default.
+    Loosen {
+        tables: Vec<String>,
+        column: SqlColumn,
+        not_null: bool,
+        default: bool,
+    },
     SchemaOpen,
     TaintAll,
 }
 
-fn classify_sql(text: &str) -> Vec<SqlEffect> {
+/// A column name in SQL. An unquoted name matches columns in any letter case.
+#[derive(Clone, Debug, PartialEq)]
+struct SqlColumn {
+    name: String,
+    exact: bool,
+}
+
+fn sql_column(token: &str) -> Option<SqlColumn> {
+    for quote in ['"', '`'] {
+        if let Some(inner) = token
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+        {
+            let valid =
+                !inner.is_empty() && !inner.contains(quote) && !inner.contains(SQL_PLACEHOLDER);
+            return valid.then(|| SqlColumn {
+                name: inner.to_string(),
+                exact: true,
+            });
+        }
+    }
+    let valid = !token.is_empty()
+        && token
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$');
+    valid.then(|| SqlColumn {
+        name: token.to_string(),
+        exact: false,
+    })
+}
+
+/// `postgres`: the project uses only PostgreSQL, so its quoting and comment rules apply.
+fn classify_sql(text: &str, postgres: bool) -> Vec<SqlEffect> {
+    let Some(statements) = split_sql(text, postgres) else {
+        return vec![SqlEffect::TaintAll];
+    };
     let mut effects = Vec::new();
-    for statement in split_sql(text) {
+    for statement in statements {
         let statement = statement.trim();
         if !statement.is_empty() {
             classify_sql_statement(statement, &mut effects);
@@ -2554,11 +2684,29 @@ fn classify_sql(text: &str) -> Vec<SqlEffect> {
     effects
 }
 
-/// Splits SQL at `;` outside quoted text, dollar-quoted bodies (`$$ ... $$`,
-/// `$tag$ ... $tag$`), and comments, which are dropped. A quote that never closes is read
-/// as plain text: splitting too often only makes a statement unknown, while merging two
-/// statements could hide the second.
-fn split_sql(text: &str) -> Vec<String> {
+/// Splits SQL at `;` outside quoted text and drops comments; `None` when the split cannot
+/// be trusted.
+///
+/// Raw SQL only ever taints and never adds a type, so reading too much text as statements
+/// is always safe, while skipping text is not: the skipped text may hold a statement the
+/// database runs. Text is skipped only where every database we may run on reads it the
+/// same way:
+/// - A quoted span with a backslash may end at a different quote (`\'` in MySQL strings
+///   and PostgreSQL `E''` strings), so the whole text is unknown.
+/// - `--` starts a comment in PostgreSQL, but in MySQL only before whitespace. `#` starts
+///   a comment only in MySQL. Where only one of them sees a comment, the text is kept, and
+///   if a quote or comment opens in it, the whole text is unknown.
+/// - MySQL runs the body of `/*! ... */`, `/*!50100 ... */`, and MariaDB `/*M! ... */`,
+///   so it is kept. PostgreSQL nests `/* */` comments; ending at the first `*/` only keeps
+///   more text.
+/// - Dollar-quoted bodies (`$$ ... $$`, `$tag$ ... $tag$`) are skipped only for
+///   PostgreSQL; elsewhere `$` is ordinary text.
+/// - Backticks quote only in MySQL. For PostgreSQL they are ordinary text; elsewhere a
+///   backtick span with a `;` is unknown.
+/// - A quote or comment that never closes is read as plain text.
+///
+/// An interpolated value is taken as one value or name, not as statement text.
+fn split_sql(text: &str, postgres: bool) -> Option<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -2566,39 +2714,93 @@ fn split_sql(text: &str) -> Vec<String> {
     while index < chars.len() {
         let ch = chars[index];
         let next = chars.get(index + 1).copied();
-        let quoted_end = match ch {
-            '\'' | '"' | '`' => find_char(&chars, index + 1, ch).map(|end| end + 1),
-            '$' if index == 0 || !is_sql_identifier_char(chars[index - 1]) => {
-                dollar_quote_end(&chars, index)
+        match ch {
+            '\'' | '"' | '`' if ch != '`' || !postgres => {
+                if let Some(end) = find_char(&chars, index + 1, ch) {
+                    let span = &chars[index + 1..end];
+                    if span.contains(&'\\') || (ch == '`' && span.contains(&';')) {
+                        return None;
+                    }
+                    current.extend(&chars[index..=end]);
+                    index = end + 1;
+                    continue;
+                }
             }
-            _ => None,
-        };
-        if let Some(end) = quoted_end {
-            current.extend(&chars[index..end]);
-            index = end;
-            continue;
-        }
-        match (ch, next) {
-            (';', _) => {
+            '$' if postgres && (index == 0 || !is_sql_identifier_char(chars[index - 1])) => {
+                if let Some(end) = dollar_quote_end(&chars, index) {
+                    current.extend(&chars[index..end]);
+                    index = end;
+                    continue;
+                }
+            }
+            ';' => {
                 statements.push(std::mem::take(&mut current));
                 index += 1;
+                continue;
             }
-            ('-', Some('-')) => {
-                current.push(' ');
-                index = find_char(&chars, index, '\n').unwrap_or(chars.len());
+            '-' if next == Some('-') => {
+                // PostgreSQL also ends the comment at a carriage return.
+                let line_end = (index..chars.len())
+                    .find(|&at| matches!(chars[at], '\n' | '\r'))
+                    .unwrap_or(chars.len());
+                let comment_everywhere = postgres
+                    || chars
+                        .get(index + 2)
+                        .is_none_or(|after| after.is_whitespace());
+                if comment_everywhere {
+                    current.push(' ');
+                    index = line_end;
+                    continue;
+                }
+                if opens_quote_or_comment(&chars[index + 2..line_end]) {
+                    return None;
+                }
             }
-            ('/', Some('*')) => {
-                current.push(' ');
-                index = find_str(&chars, index + 2, &['*', '/']).map_or(chars.len(), |end| end + 2);
+            '#' if !postgres => {
+                let line_end = find_char(&chars, index, '\n').unwrap_or(chars.len());
+                if opens_quote_or_comment(&chars[index + 1..line_end]) {
+                    return None;
+                }
             }
-            _ => {
-                current.push(ch);
-                index += 1;
+            '/' if next == Some('*') => {
+                if let Some(close) = find_str(&chars, index + 2, &['*', '/']) {
+                    let body = &chars[index + 2..close];
+                    let marker = if body.first() == Some(&'!') {
+                        Some(1)
+                    } else if body.starts_with(&['M', '!']) {
+                        Some(2)
+                    } else {
+                        None
+                    };
+                    current.push(' ');
+                    index = match marker {
+                        // Keep reading after the marker and version; the closing `*/` is
+                        // kept as text.
+                        Some(marker) => {
+                            let start = index + 2 + marker;
+                            (start..close)
+                                .find(|&at| !chars[at].is_ascii_digit())
+                                .unwrap_or(close)
+                        }
+                        None => close + 2,
+                    };
+                    continue;
+                }
             }
+            _ => {}
         }
+        current.push(ch);
+        index += 1;
     }
     statements.push(current);
-    statements
+    Some(statements)
+}
+
+fn opens_quote_or_comment(chars: &[char]) -> bool {
+    chars
+        .iter()
+        .enumerate()
+        .any(|(at, ch)| matches!(ch, '\'' | '"' | '`') || chars[at..].starts_with(&['/', '*']))
 }
 
 fn is_sql_identifier_char(ch: char) -> bool {
@@ -2644,7 +2846,8 @@ fn sql_table_name(token: &str) -> Option<String> {
     valid.then_some(name)
 }
 
-fn taint_names(names: Vec<String>, effects: &mut Vec<SqlEffect>) {
+/// The tables an SQL name may mean: unquoted names fold to lower case in PostgreSQL.
+fn table_names(names: Vec<String>) -> Vec<String> {
     let mut all = Vec::with_capacity(names.len());
     for name in names {
         let lower = name.to_ascii_lowercase();
@@ -2653,7 +2856,11 @@ fn taint_names(names: Vec<String>, effects: &mut Vec<SqlEffect>) {
         }
         all.push(name);
     }
-    effects.push(SqlEffect::TaintTables(all));
+    all
+}
+
+fn taint_names(names: Vec<String>, effects: &mut Vec<SqlEffect>) {
+    effects.push(SqlEffect::TaintTables(table_names(names)));
 }
 
 fn classify_sql_statement(statement: &str, effects: &mut Vec<SqlEffect>) {
@@ -2679,7 +2886,7 @@ fn classify_sql_statement(statement: &str, effects: &mut Vec<SqlEffect>) {
         }
         "create" => classify_sql_create(&words, effects),
         "drop" => classify_sql_drop(&words, effects),
-        "alter" => classify_sql_alter(&words, effects),
+        "alter" => classify_sql_alter(statement, &words, effects),
         _ => effects.push(SqlEffect::TaintAll),
     }
 }
@@ -2798,12 +3005,13 @@ fn classify_sql_drop(words: &[&str], effects: &mut Vec<SqlEffect>) {
     }
 }
 
-fn classify_sql_alter(words: &[&str], effects: &mut Vec<SqlEffect>) {
+fn classify_sql_alter(statement: &str, words: &[&str], effects: &mut Vec<SqlEffect>) {
     let is = |index: usize, keyword: &str| sql_word_is(words, index, keyword);
     if is(1, "index") || is(1, "sequence") {
         return;
     }
-    let name_index = if is(1, "table") {
+    let is_table = is(1, "table");
+    let name_index = if is_table {
         Some(2)
     } else {
         sql_view_name_index(words, 1)
@@ -2818,8 +3026,54 @@ fn classify_sql_alter(words: &[&str], effects: &mut Vec<SqlEffect>) {
     if is(index, "only") {
         index += 1;
     }
-    match words.get(index).and_then(|token| sql_table_name(token)) {
-        Some(name) => {
+    let Some(token) = words.get(index) else {
+        effects.push(SqlEffect::TaintAll);
+        return;
+    };
+    let mut actions_index = index + 1;
+    if words.get(actions_index) == Some(&"*") {
+        actions_index += 1;
+    }
+    let plain_name = token.chars().all(|ch| !matches!(ch, '(' | ',' | ';'));
+    let actions = if is_table && plain_name {
+        word_offset(statement, actions_index)
+            .map(|offset| &statement[offset..])
+            .and_then(alter_table_actions)
+    } else {
+        None
+    };
+    let Some(name) = sql_table_name(token) else {
+        // Actions that change no column we model do not need the table.
+        let unchanged = actions.is_some_and(|actions| {
+            actions
+                .iter()
+                .all(|action| matches!(action, AlterAction::Unchanged))
+        });
+        if !unchanged {
+            effects.push(SqlEffect::TaintAll);
+        }
+        return;
+    };
+    match actions {
+        Some(actions) => {
+            let tables = table_names(vec![name]);
+            for action in actions {
+                if let AlterAction::Loosen {
+                    column,
+                    not_null,
+                    default,
+                } = action
+                {
+                    effects.push(SqlEffect::Loosen {
+                        tables: tables.clone(),
+                        column,
+                        not_null,
+                        default,
+                    });
+                }
+            }
+        }
+        None => {
             taint_names(vec![name], effects);
             if words[index + 1..]
                 .iter()
@@ -2828,8 +3082,148 @@ fn classify_sql_alter(words: &[&str], effects: &mut Vec<SqlEffect>) {
                 effects.push(SqlEffect::SchemaOpen);
             }
         }
-        None => effects.push(SqlEffect::TaintAll),
     }
+}
+
+/// What one `ALTER TABLE` action does to the columns we model.
+enum AlterAction {
+    Unchanged,
+    Loosen {
+        column: SqlColumn,
+        not_null: bool,
+        default: bool,
+    },
+}
+
+/// The byte offset where the word at `index` (split at whitespace) starts.
+fn word_offset(statement: &str, index: usize) -> Option<usize> {
+    let mut count = 0;
+    let mut in_word = false;
+    for (offset, ch) in statement.char_indices() {
+        if ch.is_whitespace() {
+            in_word = false;
+        } else if !in_word {
+            if count == index {
+                return Some(offset);
+            }
+            count += 1;
+            in_word = true;
+        }
+    }
+    None
+}
+
+/// The actions of `ALTER TABLE name <actions>`, or `None` when any action may change a
+/// column's type, the set of columns, or the table's name, or when the list cannot be
+/// split safely.
+///
+/// A column is nullable unless it is NOT NULL or has a default, and a weaker result keeps
+/// a column nullable. So `SET DEFAULT` and `SET NOT NULL` may be ignored, while
+/// `DROP DEFAULT` and `DROP NOT NULL` must clear the flag, or a nullable column would read
+/// as non-null.
+///
+/// An interpolated value is one value or name, so it never matches a keyword or a column.
+fn alter_table_actions(text: &str) -> Option<Vec<AlterAction>> {
+    split_sql_list(text)?
+        .into_iter()
+        .map(classify_alter_action)
+        .collect()
+}
+
+/// Splits at commas outside parentheses and quotes.
+fn split_sql_list(text: &str) -> Option<Vec<&str>> {
+    let mut items = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if let Some(open) = quote {
+            if ch == open {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '`' => quote = Some(ch),
+            '$' => return None,
+            '(' => depth += 1,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                items.push(&text[start..offset]);
+                start = offset + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    items.push(&text[start..]);
+    Some(items)
+}
+
+fn classify_alter_action(action: &str) -> Option<AlterAction> {
+    // `SET(...)` reads the same as `SET (...)`.
+    let spaced = action.replace('(', " (");
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    let is = |index: usize, keyword: &str| sql_word_is(&words, index, keyword);
+    let has_list = |index: usize| words.get(index).is_some_and(|word| word.starts_with('('));
+    let unchanged = Some(AlterAction::Unchanged);
+    if is(0, "alter") {
+        let name_index = if is(1, "column") { 2 } else { 1 };
+        let column = sql_column(words.get(name_index)?)?;
+        let at = name_index + 1;
+        let set = is(at, "set");
+        let ignored = (set && is(at + 1, "default"))
+            || (set && is(at + 1, "not") && is(at + 2, "null") && words.len() == at + 3)
+            || (set
+                && ["statistics", "storage", "compression"]
+                    .iter()
+                    .any(|keyword| is(at + 1, keyword)))
+            || ((set || is(at, "reset")) && has_list(at + 1));
+        if ignored {
+            return unchanged;
+        }
+        if is(at, "drop") && is(at + 1, "default") && words.len() == at + 2 {
+            return Some(AlterAction::Loosen {
+                column,
+                not_null: false,
+                default: true,
+            });
+        }
+        if is(at, "drop") && is(at + 1, "not") && is(at + 2, "null") && words.len() == at + 3 {
+            return Some(AlterAction::Loosen {
+                column,
+                not_null: true,
+                default: false,
+            });
+        }
+        return None;
+    }
+    let ignored = (is(0, "add")
+        && (is(1, "constraint")
+            || (is(1, "primary") && is(2, "key"))
+            || (is(1, "foreign") && is(2, "key"))
+            || is(1, "unique")
+            || is(1, "check")))
+        || (["drop", "validate", "rename"]
+            .iter()
+            .any(|keyword| is(0, keyword))
+            && is(1, "constraint"))
+        || ((is(0, "enable") || is(0, "disable"))
+            && (is(1, "trigger")
+                || is(1, "rule")
+                || ((is(1, "always") || is(1, "replica")) && (is(2, "trigger") || is(2, "rule")))
+                || (is(1, "row") && is(2, "level") && is(3, "security"))))
+        || (is(0, "force") && is(1, "row") && is(2, "level") && is(3, "security"))
+        || (is(0, "no") && is(1, "force") && is(2, "row") && is(3, "level") && is(4, "security"))
+        || (is(0, "owner") && is(1, "to"))
+        || (is(0, "cluster") && is(1, "on"))
+        || (is(0, "set") && is(1, "without") && is(2, "cluster"))
+        || (is(0, "replica") && is(1, "identity"))
+        || (is(0, "set") && (is(1, "tablespace") || is(1, "logged") || is(1, "unlogged")))
+        || ((is(0, "set") || is(0, "reset")) && has_list(1));
+    if ignored { unchanged } else { None }
 }
 
 #[derive(Default)]
@@ -3143,6 +3537,14 @@ mod tests {
         schema
     }
 
+    fn pg(sql: &str) -> Vec<SqlEffect> {
+        classify_sql(sql, true)
+    }
+
+    fn any_db(sql: &str) -> Vec<SqlEffect> {
+        classify_sql(sql, false)
+    }
+
     fn column<'s>(schema: &'s Schema, table: &str, name: &str) -> Option<&'s Column> {
         schema
             .tables
@@ -3315,35 +3717,35 @@ mod tests {
 
     #[test]
     fn classify_sql_statements() {
-        assert!(classify_sql("UPDATE posts SET a = 1; select 1;  ; DELETE FROM x").is_empty());
-        assert!(classify_sql("CREATE UNIQUE INDEX idx ON posts (a); DROP INDEX idx").is_empty());
+        assert!(pg("UPDATE posts SET a = 1; select 1;  ; DELETE FROM x").is_empty());
+        assert!(pg("CREATE UNIQUE INDEX idx ON posts (a); DROP INDEX idx").is_empty());
         assert_eq!(
-            classify_sql("ALTER TABLE IF EXISTS ONLY public.posts RENAME TO entries"),
+            pg("ALTER TABLE IF EXISTS ONLY public.posts RENAME TO entries"),
             vec![
                 SqlEffect::TaintTables(vec!["posts".to_string()]),
                 SqlEffect::SchemaOpen
             ]
         );
         assert_eq!(
-            classify_sql("drop table if exists a, `b` cascade"),
+            pg("drop table if exists a, `b` cascade"),
             vec![SqlEffect::TaintTables(vec![
                 "a".to_string(),
                 "b".to_string()
             ])]
         );
         assert_eq!(
-            classify_sql("CREATE TEMP TABLE IF NOT EXISTS Tmp(id int)"),
+            pg("CREATE TEMP TABLE IF NOT EXISTS Tmp(id int)"),
             vec![SqlEffect::TaintTables(vec![
                 "tmp".to_string(),
                 "Tmp".to_string()
             ])]
         );
         let placeholder = format!("ALTER TABLE {SQL_PLACEHOLDER} ADD x int");
-        assert_eq!(classify_sql(&placeholder), vec![SqlEffect::TaintAll]);
+        assert_eq!(pg(&placeholder), vec![SqlEffect::TaintAll]);
         let leading = format!("{SQL_PLACEHOLDER}");
-        assert_eq!(classify_sql(&leading), vec![SqlEffect::TaintAll]);
+        assert_eq!(pg(&leading), vec![SqlEffect::TaintAll]);
         assert_eq!(
-            classify_sql("CREATE POLICY p ON posts USING (true)"),
+            pg("CREATE POLICY p ON posts USING (true)"),
             vec![SqlEffect::TaintAll]
         );
     }
@@ -3486,10 +3888,10 @@ mod tests {
             "/* ALTER TABLE posts DROP title; */ WITH ids AS (SELECT id FROM posts) DELETE FROM posts WHERE id IN (SELECT id FROM ids)",
         ];
         for sql in harmless {
-            assert!(classify_sql(sql).is_empty(), "{sql}");
+            assert!(pg(sql).is_empty(), "{sql}");
         }
         assert_eq!(
-            classify_sql("WITH a AS (SELECT 1) SELECT * INTO copied FROM a"),
+            pg("WITH a AS (SELECT 1) SELECT * INTO copied FROM a"),
             vec![SqlEffect::SchemaOpen]
         );
     }
@@ -3502,19 +3904,19 @@ mod tests {
             )]
         };
         assert_eq!(
-            classify_sql("CREATE OR REPLACE MATERIALIZED VIEW stats AS SELECT 1"),
+            pg("CREATE OR REPLACE MATERIALIZED VIEW stats AS SELECT 1"),
             tables(&["stats"])
         );
         assert_eq!(
-            classify_sql("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
+            pg("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
             tables(&["v"])
         );
         assert_eq!(
-            classify_sql("DROP MATERIALIZED VIEW IF EXISTS stats CASCADE"),
+            pg("DROP MATERIALIZED VIEW IF EXISTS stats CASCADE"),
             tables(&["stats"])
         );
         assert_eq!(
-            classify_sql("ALTER VIEW v RENAME TO w"),
+            pg("ALTER VIEW v RENAME TO w"),
             vec![
                 SqlEffect::TaintTables(vec!["v".to_string()]),
                 SqlEffect::SchemaOpen
@@ -3527,11 +3929,11 @@ mod tests {
             "DROP POLICY p ON posts",
             "ALTER TYPE mood RENAME TO feeling",
         ] {
-            assert_eq!(classify_sql(sql), vec![SqlEffect::TaintAll], "{sql}");
+            assert_eq!(pg(sql), vec![SqlEffect::TaintAll], "{sql}");
         }
         // A quote that never closes does not hide the statement after it.
         assert_eq!(
-            classify_sql("UPDATE a SET b = 'x; ALTER TABLE posts ADD c int"),
+            pg("UPDATE a SET b = 'x; ALTER TABLE posts ADD c int"),
             vec![SqlEffect::TaintTables(vec!["posts".to_string()])]
         );
     }
@@ -3558,6 +3960,28 @@ mod tests {
         assert!(name.not_null);
         let hidden = column(&schema, "posts", "hidden").expect("hidden");
         assert_eq!(hidden.ty, Type::Bool);
+        assert!(!schema.open);
+    }
+
+    #[test]
+    fn files_read_for_earlier_migrations_stay_available() {
+        let flags = "module Flags\n  def add_flag(table, name)\n    add_column table, name, :boolean\n  end\nend\n";
+        let sizes = "module Sizes\n  include Flags\n\n  def add_size(table)\n    add_column table, :weight, :integer\n  end\nend\n";
+        let first = "class First < ActiveRecord::Migration[7.1]\n  include Flags\n\n  def up\n    add_flag :posts, :hidden\n  end\nend\n";
+        let second = "class Second < ActiveRecord::Migration[7.1]\n  include Sizes\n\n  def up\n    add_size :posts\n    add_flag :users, :admin\n  end\nend\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("lib/flags.rb", flags),
+                ("lib/sizes.rb", sizes),
+                ("db/migrate/2_first.rb", first),
+                ("db/migrate/3_second.rb", second),
+            ],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "hidden"), Some(Type::Bool));
+        assert_eq!(ty(&schema, "posts", "weight"), Some(Type::Integer));
+        assert_eq!(ty(&schema, "users", "admin"), Some(Type::Bool));
         assert!(!schema.open);
     }
 
@@ -3771,5 +4195,194 @@ mod tests {
 
         let schema = replay(&[CREATE_TABLES.1, &migration("    super")]);
         assert!(schema.open);
+    }
+
+    #[test]
+    fn sql_text_is_skipped_only_where_every_database_agrees() {
+        let alter = SqlEffect::TaintTables(vec!["x".to_string()]);
+        // A backslash may escape a quote, so the split is not trusted.
+        let escaped = r"UPDATE t SET a = E'it\'s'; ALTER TABLE x ALTER COLUMN y TYPE text; UPDATE t SET b = 'z'";
+        assert_eq!(pg(escaped), vec![SqlEffect::TaintAll]);
+        assert_eq!(any_db(escaped), vec![SqlEffect::TaintAll]);
+        assert!(pg(r"UPDATE t SET a = $$it\'s$$").is_empty());
+
+        // `--` before whitespace or the end is a comment everywhere.
+        assert!(any_db("UPDATE t SET a = 1 -- ALTER TABLE x ADD c int").is_empty());
+        assert!(any_db("UPDATE t SET a = 1 --").is_empty());
+        // MySQL reads `5--3` as arithmetic, so the text after it stays.
+        let arithmetic = "UPDATE t SET a = 5--3; ALTER TABLE x ADD c int";
+        assert_eq!(any_db(arithmetic), vec![alter.clone()]);
+        assert!(pg(arithmetic).is_empty());
+        // PostgreSQL ends the comment at the line end, where the quote is not one.
+        let quote_in_comment =
+            "UPDATE t SET a = 1 --'\n; ALTER TABLE x ADD c int;\nUPDATE t SET b = 'y'";
+        assert_eq!(any_db(quote_in_comment), vec![SqlEffect::TaintAll]);
+        assert_eq!(pg(quote_in_comment), vec![alter.clone()]);
+        assert_eq!(
+            pg("UPDATE t SET a = 1 -- c\r; ALTER TABLE x ADD c int"),
+            vec![alter.clone()]
+        );
+        // `#` is a comment only in MySQL.
+        assert_eq!(
+            any_db("UPDATE t SET a = 1 # it's\nALTER TABLE x ADD c int; UPDATE t SET b = 'y'"),
+            vec![SqlEffect::TaintAll]
+        );
+        assert_eq!(
+            any_db("UPDATE t SET a = 1 # note\n; ALTER TABLE x ADD c int"),
+            vec![alter.clone()]
+        );
+
+        // MySQL runs executable comments.
+        assert_eq!(
+            any_db("UPDATE t SET a = 1 /*!50100 ; ALTER TABLE x ADD c int */"),
+            vec![alter.clone()]
+        );
+        assert_eq!(
+            any_db("/*M! ALTER TABLE x ADD c int */"),
+            vec![alter.clone()]
+        );
+        assert!(any_db("/* ALTER TABLE x ADD c int; */ UPDATE t SET a = 1").is_empty());
+        // An unclosed comment is read as text.
+        assert_eq!(
+            any_db("UPDATE t SET a = 1; /* ; ALTER TABLE x ADD c int"),
+            vec![SqlEffect::TaintAll, alter.clone()]
+        );
+
+        // Backticks quote only in MySQL.
+        assert_eq!(
+            pg("UPDATE t SET a = 1 `; ALTER TABLE x ADD c int; `"),
+            vec![alter.clone(), SqlEffect::TaintAll]
+        );
+        assert_eq!(any_db("UPDATE `a;b` SET c = 1"), vec![SqlEffect::TaintAll]);
+        assert!(any_db("UPDATE `a b` SET c = 1").is_empty());
+
+        // Dollar quotes are PostgreSQL syntax only.
+        let body = "CREATE FUNCTION f() RETURNS int AS $$ SELECT 1; ALTER TABLE x ADD c int; $$ LANGUAGE sql";
+        assert!(pg(body).is_empty());
+        assert!(any_db(body).contains(&alter));
+    }
+
+    #[test]
+    fn postgres_rules_need_the_pg_driver_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!GemStatements::detect(dir.path()).postgres_only());
+        std::fs::write(dir.path().join("Gemfile"), "gem \"pg\"\n").unwrap();
+        assert!(GemStatements::detect(dir.path()).postgres_only());
+        std::fs::write(dir.path().join("Gemfile"), "gem \"pg\"\ngem \"mysql2\"\n").unwrap();
+        assert!(!GemStatements::detect(dir.path()).postgres_only());
+    }
+
+    #[test]
+    fn alter_table_actions_touch_only_what_they_change() {
+        let loosen = |column: &str, exact: bool, not_null: bool, default: bool| SqlEffect::Loosen {
+            tables: vec!["posts".to_string()],
+            column: SqlColumn {
+                name: column.to_string(),
+                exact,
+            },
+            not_null,
+            default,
+        };
+        for sql in [
+            "ALTER TABLE ONLY posts ALTER COLUMN id SET DEFAULT timestamp_id('posts')",
+            "ALTER TABLE posts ALTER title SET NOT NULL, ALTER COLUMN title SET STATISTICS 100",
+            "ALTER TABLE posts ADD CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES users (c, d) NOT VALID",
+            "ALTER TABLE posts VALIDATE CONSTRAINT fk, DROP CONSTRAINT IF EXISTS old CASCADE",
+            "ALTER TABLE posts RENAME CONSTRAINT a TO b",
+            "ALTER TABLE posts ADD PRIMARY KEY (id), ADD UNIQUE (title), ADD CHECK (size > 0)",
+            "ALTER TABLE posts DISABLE TRIGGER ALL, ENABLE ALWAYS RULE r, ENABLE ROW LEVEL SECURITY",
+            "ALTER TABLE posts FORCE ROW LEVEL SECURITY, NO FORCE ROW LEVEL SECURITY",
+            "ALTER TABLE posts OWNER TO app, SET (fillfactor = 70), RESET(autovacuum_enabled)",
+            "ALTER TABLE posts CLUSTER ON idx, SET WITHOUT CLUSTER, REPLICA IDENTITY FULL",
+            "ALTER TABLE posts * SET TABLESPACE fast, SET LOGGED, SET UNLOGGED",
+            "ALTER TABLE posts ALTER COLUMN title SET STORAGE EXTERNAL, ALTER COLUMN title SET (n_distinct = 1)",
+        ] {
+            assert!(pg(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            pg("ALTER TABLE posts ALTER COLUMN Title DROP DEFAULT, ALTER \"size\" DROP NOT NULL"),
+            vec![
+                loosen("Title", false, false, true),
+                loosen("size", true, true, false)
+            ]
+        );
+        let taint = vec![SqlEffect::TaintTables(vec!["posts".to_string()])];
+        for sql in [
+            "ALTER TABLE posts ADD COLUMN c int",
+            "ALTER TABLE posts ADD c int",
+            "ALTER TABLE posts DROP COLUMN title",
+            "ALTER TABLE posts ALTER COLUMN id SET DEFAULT 1, ALTER COLUMN id TYPE bigint",
+            "ALTER TABLE posts ALTER COLUMN id SET DATA TYPE bigint",
+            "ALTER TABLE posts ATTACH PARTITION p FOR VALUES IN (1)",
+            "ALTER TABLE posts INHERIT parent",
+            "ALTER TABLE posts ALTER COLUMN id DROP IDENTITY",
+            "ALTER TABLE posts ADD CONSTRAINT c CHECK (a IN ('x', 'y'), DROP COLUMN b",
+            "ALTER TABLE posts ALTER COLUMN title SET DEFAULT 'a,b', DROP COLUMN size,",
+        ] {
+            assert_eq!(pg(sql), taint, "{sql}");
+        }
+        let dynamic = format!("ALTER TABLE posts ALTER COLUMN {SQL_PLACEHOLDER} SET DEFAULT 1");
+        assert_eq!(pg(&dynamic), taint);
+        let p = SQL_PLACEHOLDER;
+        // Without a known table, only actions that change no column are harmless.
+        let constraint = format!(
+            "ALTER TABLE {p} ADD CONSTRAINT {p} FOREIGN KEY ({p}) REFERENCES {p} ({p}) {p} NOT VALID; ALTER TABLE {p} VALIDATE CONSTRAINT {p};"
+        );
+        assert!(pg(&constraint).is_empty());
+        for sql in [
+            format!("ALTER TABLE {p} ALTER COLUMN title DROP DEFAULT"),
+            format!("ALTER TABLE {p} ADD COLUMN c int"),
+            format!("ALTER TABLE {p} {p}"),
+            format!("ALTER VIEW {p} OWNER TO app"),
+        ] {
+            assert_eq!(pg(&sql), vec![SqlEffect::TaintAll], "{sql}");
+        }
+        assert_eq!(
+            pg("ALTER TABLE posts RENAME COLUMN a TO b"),
+            vec![taint[0].clone(), SqlEffect::SchemaOpen]
+        );
+    }
+
+    #[test]
+    fn dropping_a_default_or_not_null_makes_the_column_nullable() {
+        let create = migration(
+            "    create_table :posts do |t|\n      t.string :title, null: false\n      t.integer :size, default: 0\n      t.string :body, null: false\n    end",
+        );
+        let alter = migration(
+            "    execute 'ALTER TABLE posts ALTER COLUMN TITLE DROP NOT NULL, ALTER size DROP DEFAULT, ALTER body SET DEFAULT 1'",
+        );
+        let schema = replay(&[&create, &alter]);
+        assert!(!schema.tables["posts"].open);
+        let title = column(&schema, "posts", "title").unwrap();
+        assert_eq!((title.ty.clone(), title.not_null), (Type::String, false));
+        let size = column(&schema, "posts", "size").unwrap();
+        assert_eq!((size.ty.clone(), size.has_default), (Type::Integer, false));
+        assert!(column(&schema, "posts", "body").unwrap().not_null);
+
+        let missing = migration("    execute 'ALTER TABLE posts ALTER COLUMN gone DROP DEFAULT'");
+        let schema = replay(&[&create, &missing]);
+        assert!(schema.tables["posts"].open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+    }
+
+    #[test]
+    fn sql_built_by_a_query_object_has_no_effect() {
+        let schema = replay(&[
+            CREATE_TABLES.1,
+            &migration(
+                "    execute(Post.where(id: 1).arel.to_sql)\n    update_arel = Arel::UpdateManager.new\n    exec_query(update_arel.to_sql)",
+            ),
+        ]);
+        assert!(!schema.open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+
+        for sql in [
+            "\"#{query.to_sql}; ALTER TABLE posts ADD c int\"",
+            "query.to_sql(1)",
+            "to_sql",
+        ] {
+            let schema = replay(&[CREATE_TABLES.1, &migration(&format!("    execute {sql}"))]);
+            assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped), "{sql}");
+        }
     }
 }
