@@ -122,3 +122,40 @@ class Post < ApplicationRecord
   def raw_title: -> String?
 end
 ```
+
+## An untyped column named like a built-in method reads the column
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "downloads", force: :cascade do |t|
+    t.column "count", "mystery"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Download < ApplicationRecord
+  def a = count
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Download < ApplicationRecord
+  def a: -> untyped
+end
+```
