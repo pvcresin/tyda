@@ -170,3 +170,128 @@ class Parser
   def all_pre: -> Array[String]
 end
 ```
+
+## Attribute ||= keeps a reader defined later
+
+### update
+
+```ruby
+class Post
+  def fill_visibility
+    self.visibility ||= :public
+  end
+
+  #: -> String?
+  def visibility = nil
+
+  #: (String | Symbol) -> void
+  def visibility=(value); end
+end
+```
+
+### result
+
+```rbs
+class Post
+  def fill_visibility: -> (String | :public)
+  def visibility: -> String?
+  def visibility=: ((String | Symbol) value) -> void
+end
+```
+
+## Attribute ||= with a reader that stays unknown is the assigned value
+
+### update
+
+```ruby
+class Post
+  def fill_visibility
+    self.visibility ||= :public
+  end
+end
+```
+
+### result
+
+```rbs
+class Post
+  def fill_visibility: -> :public
+end
+```
+
+## Attribute ||= in a module reads the reader of the including class
+
+### update
+
+```ruby
+module Visibility
+  def fill_visibility
+    self.visibility ||= from_account
+  end
+
+  def from_account = locked? ? :private : :public
+end
+
+class Post
+  include Visibility
+
+  #: -> String?
+  def visibility = nil
+
+  #: (String | Symbol) -> void
+  def visibility=(value); end
+
+  def locked? = true
+end
+```
+
+### result
+
+```rbs
+class Post
+  include Visibility
+
+  def visibility: -> String?
+  def visibility=: ((String | Symbol) value) -> void
+  def locked?: -> true
+end
+
+module Visibility
+  def fill_visibility: -> (String | :private | :public)
+  def from_account: -> (:private | :public)
+end
+```
+
+## Attribute ||= in a module reads the reader of an including class in another file
+
+### update
+
+### file: post.rb
+
+```ruby
+class Post
+  include Visibility
+
+  #: -> String?
+  def visibility = nil
+
+  #: (String | Symbol) -> void
+  def visibility=(value); end
+end
+```
+
+```ruby
+module Visibility
+  def fill_visibility
+    self.visibility ||= :public
+  end
+end
+```
+
+### result
+
+```rbs
+module Visibility
+  def fill_visibility: -> (String | :public)
+end
+```

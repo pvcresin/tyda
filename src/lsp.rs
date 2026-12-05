@@ -6667,6 +6667,160 @@ end
     }
 
     #[test]
+    fn display_reads_void_convention_returns_from_other_files_like_the_cli() {
+        let mut state = new_test_state();
+        insert_analyzed_test_file(
+            &mut state,
+            "total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        );
+        insert_analyzed_test_file(
+            &mut state,
+            "jobs.rb",
+            concat!(
+                "class TotalJob\n",
+                "  def perform = Total.compute\n",
+                "end\n",
+                "class MysteryJob\n",
+                "  def perform = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        );
+        let report_source = concat!(
+            "class Report\n",
+            "  def total = TotalJob.new.perform\n",
+            "  def mystery = MysteryJob.new.perform\n",
+            "end\n",
+        );
+        insert_analyzed_test_file(&mut state, "report.rb", report_source);
+
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "report.rb", report_source);
+        let lens = |name: &str| {
+            let (_class_name, method) = analysis
+                .methods_for_file("report.rb")
+                .into_iter()
+                .find(|(_class_name, method)| method.name == name)
+                .expect("method");
+            format_method_sig_for_lens_with_names(&method, true)
+        };
+        // `tests/cli.rs` checks the same files render these signatures in the CLI.
+        assert_eq!(lens("total"), "-> Integer");
+        assert_eq!(lens("mystery"), "-> void");
+    }
+
+    #[test]
+    fn display_reads_abstract_method_overrides_in_the_same_file() {
+        let mut state = new_test_state();
+        let source = concat!(
+            "module StuckJob\n",
+            "  def perform = track\n",
+            "  def track = raise(NotImplementedError)\n",
+            "end\n",
+            "class ProjectWorker\n",
+            "  include StuckJob\n",
+            "  def track = \"project\"\n",
+            "end\n",
+        );
+        insert_analyzed_test_file(&mut state, "stuck_job.rb", source);
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "stuck_job.rb", source);
+        let (_class_name, method) = analysis
+            .methods_for_file("stuck_job.rb")
+            .into_iter()
+            .find(|(class_name, method)| class_name == "StuckJob" && method.name == "perform")
+            .expect("method");
+        assert_eq!(
+            format_method_sig_for_lens_with_names(&method, true),
+            "-> \"project\""
+        );
+    }
+
+    #[test]
+    fn display_reads_abstract_method_overrides_in_other_files_like_the_cli() {
+        // `tests/cli.rs` checks the same files render these signatures in the CLI.
+        for (base, child, method, expected) in [
+            (
+                "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+                "run",
+                "-> \"project\"",
+            ),
+            (
+                "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+                "run",
+                "-> untyped",
+            ),
+            (
+                "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+                "perform",
+                "-> void",
+            ),
+            (
+                "class StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+                "class ProjectWorker < StuckJob\n  def track = \"project\"\nend\n",
+                "run",
+                "-> \"project\"",
+            ),
+        ] {
+            let mut state = new_test_state();
+            insert_analyzed_test_file(&mut state, "stuck_job.rb", base);
+            insert_analyzed_test_file(&mut state, "project_worker.rb", child);
+            let (analysis, _registry) =
+                TydaLsp::analyze_current_file_for_display(&mut state, "stuck_job.rb", base);
+            let (_class_name, sig) = analysis
+                .methods_for_file("stuck_job.rb")
+                .into_iter()
+                .find(|(_class_name, sig)| sig.name == method)
+                .expect("method");
+            assert_eq!(
+                format_method_sig_for_lens_with_names(&sig, true),
+                expected,
+                "{base}{child}"
+            );
+        }
+    }
+
+    #[test]
+    fn display_reads_only_the_receivers_override_of_an_abstract_tail_call() {
+        let mut state = new_test_state();
+        insert_analyzed_test_file(
+            &mut state,
+            "tracker.rb",
+            concat!(
+                "module Tracker\n",
+                "  def run = track\n",
+                "  def track = raise(NotImplementedError)\n",
+                "end\n",
+                "class ProjectTracker\n",
+                "  include Tracker\n",
+                "  def track = \"project\"\n",
+                "end\n",
+                "class GroupTracker\n",
+                "  include Tracker\n",
+                "  def track = :group\n",
+                "end\n",
+            ),
+        );
+        let report_source = "class Report\n  def group = GroupTracker.new.run\nend\n";
+        insert_analyzed_test_file(&mut state, "report.rb", report_source);
+        let (analysis, _registry) =
+            TydaLsp::analyze_current_file_for_display(&mut state, "report.rb", report_source);
+        let (_class_name, sig) = analysis
+            .methods_for_file("report.rb")
+            .into_iter()
+            .find(|(_class_name, sig)| sig.name == "group")
+            .expect("method");
+        // `tests/cli.rs` checks the same files render `-> :group` in the CLI.
+        assert_eq!(
+            format_method_sig_for_lens_with_names(&sig, true),
+            "-> :group"
+        );
+    }
+
+    #[test]
     fn definition_line_method_sig_from_fresh_analysis_uses_same_file_callsites() {
         let loader = stdlib_loader();
         let source = "def foo(x)\n  x\nend\n\nfoo(1.0)\n";

@@ -75,6 +75,16 @@ impl<'a> InferenceEngine<'a> {
                 .is_some_and(ClassData::has_type_substance)
         {
             self.registry.merge_rbs_class_from(external_rbs, class_name);
+            // The workspace decides the `void` convention once returns resolve; a class read
+            // from it carries that decision.
+            for method_name in external_rbs.void_when_unknown_methods_of(class_name) {
+                self.registry.update_method_return_type_variant(
+                    class_name,
+                    &method_name,
+                    false,
+                    Type::Void,
+                );
+            }
             merged = true;
         }
 

@@ -431,17 +431,58 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        let is_unresolved = matches!(
-            return_type,
-            Type::Untyped
-                | Type::MethodReturnRef(_, _)
-                | Type::BlockCallRef(..)
-                | Type::ReceiverMethodRef(_, _)
-        );
-        if !is_unresolved {
-            return false;
-        }
+        *return_type == Type::Untyped && self.is_void_when_unknown_by_name(class_name, method_name)
+    }
 
+    /// A call that never returns only because the module method it lands on ends in an abstract
+    /// method: the receiver's own definition of that method answers instead.
+    pub(in crate::inference) fn dispatch_abstract_tail_call(
+        &self,
+        receiver: &Type,
+        method_name: &str,
+        result: Type,
+    ) -> Type {
+        if result != Type::Bot || !matches!(receiver, Type::Class(_) | Type::Generic { .. }) {
+            return result;
+        }
+        self.type_to_class_name(receiver)
+            .and_then(|class_name| {
+                self.registry
+                    .abstract_tail_dispatch(&class_name, method_name)
+            })
+            .unwrap_or(result)
+    }
+
+    /// A return that waits on calls, alone or with only `nil` beside them (`if c then x.y end`,
+    /// `self.x ||= y`).
+    pub(in crate::inference) fn return_waits_on_call(return_type: &Type) -> bool {
+        fn is_call(ty: &Type) -> bool {
+            match ty {
+                Type::MethodReturnRef(..)
+                | Type::ReceiverMethodRef(..)
+                | Type::BlockCallRef(..) => true,
+                Type::TruthyProjection(inner)
+                | Type::NonNilProjection(inner)
+                | Type::OrWriteReader(inner) => is_call(inner),
+                _ => false,
+            }
+        }
+        match return_type {
+            Type::Union(parts) => {
+                parts.iter().any(is_call)
+                    && parts.iter().all(|part| is_call(part) || *part == Type::Nil)
+            }
+            ty => is_call(ty),
+        }
+    }
+
+    /// Rails callbacks (`set_*`, `assign_*`), migration actions, and job `perform` methods run
+    /// for their effect, so one whose return is unknown is `void`.
+    pub(in crate::inference) fn is_void_when_unknown_by_name(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> bool {
         const MIGRATION_ACTIONS: &[&str] = &["up", "down", "change"];
 
         if self.rails_feature_enabled() {
@@ -454,12 +495,67 @@ impl<'a> InferenceEngine<'a> {
                 return true;
             }
         }
-        if method_name == "perform"
-            && (class_name.ends_with("Worker") || class_name.ends_with("Job"))
+        method_name == "perform" && (class_name.ends_with("Worker") || class_name.ends_with("Job"))
+    }
+
+    /// The method named by a body's last statement when it is a call on implicit or explicit
+    /// `self` without a block.
+    pub(in crate::inference) fn last_statement_self_call_name(body: &Node<'_>) -> Option<String> {
+        let statement = body.as_statements_node()?.body().iter().last()?;
+        let call = statement.as_call_node()?;
+        if call.block().is_some()
+            || call
+                .receiver()
+                .is_some_and(|receiver| receiver.as_self_node().is_none())
         {
-            return true;
+            return None;
         }
-        false
+        Some(String::from_utf8_lossy(call.name().as_slice()).into_owned())
+    }
+
+    /// A body that is only `raise NotImplementedError` (or `fail`, with a message or `.new`):
+    /// a method left for the including or inheriting class to define.
+    pub(in crate::inference) fn body_only_raises_not_implemented(body: &Node<'_>) -> bool {
+        let statement = match body.as_statements_node() {
+            Some(statements) => {
+                let mut nodes = statements.body().iter();
+                match (nodes.next(), nodes.next()) {
+                    (Some(node), None) => node,
+                    _ => return false,
+                }
+            }
+            None => return false,
+        };
+        let Some(call) = statement.as_call_node() else {
+            return false;
+        };
+        if call.receiver().is_some() || !matches!(call.name().as_slice(), b"raise" | b"fail") {
+            return false;
+        }
+        let Some(first) = call
+            .arguments()
+            .and_then(|args| args.arguments().iter().next())
+        else {
+            return false;
+        };
+        let first = match first.as_call_node() {
+            Some(new_call) if new_call.name().as_slice() == b"new" => match new_call.receiver() {
+                Some(receiver) => receiver,
+                None => return false,
+            },
+            _ => first,
+        };
+        let name = if let Some(constant) = first.as_constant_read_node() {
+            constant.name()
+        } else if let Some(path) = first.as_constant_path_node() {
+            match path.name() {
+                Some(name) => name,
+                None => return false,
+            }
+        } else {
+            return false;
+        };
+        name.as_slice() == b"NotImplementedError"
     }
 
     pub(in crate::inference) fn last_statement_is_ivar_assign(body: &Node<'_>) -> bool {

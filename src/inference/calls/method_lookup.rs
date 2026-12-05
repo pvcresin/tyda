@@ -523,7 +523,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(..)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
-            | Type::NonNilProjection(_) => Self::type_contains_receiver_resolution_ref(ty),
+            | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_) => Self::type_contains_receiver_resolution_ref(ty),
             Type::ReceiverMethodRef(..) => !Self::is_unknown_receiver_chain(ty),
             _ => false,
         }

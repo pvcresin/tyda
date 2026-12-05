@@ -1,0 +1,354 @@
+# Rails / void by convention
+
+## A set_ method keeps the type its call resolves to
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_total = compute_total
+
+  #: -> Integer
+  def compute_total = 1
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_total: -> Integer
+  def compute_total: -> Integer
+end
+```
+
+## A set_ method with a conditional call is optional
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_total(flag)
+    if flag
+      compute_total
+    end
+  end
+
+  #: -> Integer
+  def compute_total = 1
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_total: (untyped flag) -> Integer?
+  def compute_total: -> Integer
+end
+```
+
+## A set_ method whose call stays unknown is void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_mystery = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_mystery: -> void
+end
+```
+
+## A conditional set_ method whose call stays unknown is void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_guarded(flag)
+    if flag
+      mystery_call.frobnicate
+    end
+  end
+
+  def set_unguarded = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_guarded: (untyped flag) -> void
+  def set_unguarded: -> void
+end
+```
+
+## A caller of a set_ method sees its type
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def reset_total = set_total
+  def reset_mystery = set_mystery
+  def set_total = compute_total
+  def set_mystery = mystery_call.frobnicate
+  def total_again = set_total
+  def mystery_again = set_mystery
+
+  #: -> Integer
+  def compute_total = 1
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def reset_total: -> Integer
+  def reset_mystery: -> void
+  def set_total: -> Integer
+  def set_mystery: -> void
+  def total_again: -> Integer
+  def mystery_again: -> void
+  def compute_total: -> Integer
+end
+```
+
+## A caller passing an unknown argument sees void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_picked(items) = items.select { |item| item.ok? }
+  def pick(items) = set_picked(items)
+
+  def pick_and_count(items)
+    set_picked(items)
+    1
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_picked: (untyped items) -> void
+  def pick: (untyped items) -> void
+  def pick_and_count: (untyped items) -> 1
+end
+```
+
+## A set_ method calling another file keeps its type
+
+### update
+
+### file: app/models/total.rb
+
+```ruby
+class Total
+  #: -> Integer
+  def self.compute = 1
+end
+```
+
+```ruby
+class Member < ApplicationRecord
+  def set_total = Total.compute
+  def reset_total = set_total
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_total: -> Integer
+  def reset_total: -> Integer
+end
+```
+
+## A caller in another file sees void
+
+### update
+
+### file: app/models/member.rb
+
+```ruby
+class Member < ApplicationRecord
+  def set_mystery = mystery_call.frobnicate
+  def set_total = Total.compute
+end
+```
+
+### file: app/models/total.rb
+
+```ruby
+class Total
+  #: -> Integer
+  def self.compute = 1
+end
+```
+
+```ruby
+class Report
+  def mystery = Member.new.set_mystery
+  def total = Member.new.set_total
+end
+```
+
+### result
+
+```rbs
+class Report
+  def mystery: -> void
+  def total: -> Integer
+end
+```
+
+## A job perform method follows the same rule
+
+### update
+
+### file: app/models/total.rb
+
+```ruby
+class Total
+  #: -> Integer
+  def self.compute = 1
+end
+```
+
+```ruby
+class TotalJob < ApplicationJob
+  def perform = Total.compute
+end
+
+class MysteryJob < ApplicationJob
+  def perform = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class MysteryJob < ApplicationJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> void
+  def perform: -> void
+end
+
+class TotalJob < ApplicationJob
+  def self.perform_later: -> (false | TotalJob)
+  def self.perform_now: -> (Integer | false)
+  def perform: -> Integer
+end
+```
+
+## A parent job reads the decided perform of its subclasses
+
+### update
+
+```ruby
+class BaseJob < ApplicationJob
+end
+
+class MysteryJob < BaseJob
+  def perform = mystery_call.frobnicate
+end
+
+class NilJob < BaseJob
+  def perform = nil
+end
+```
+
+### result
+
+```rbs
+class BaseJob < ApplicationJob
+  def self.perform_later: -> (false | BaseJob)
+  def self.perform_now: -> void
+end
+
+class MysteryJob < BaseJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> void
+  def perform: -> void
+end
+
+class NilJob < BaseJob
+  def self.perform_later: -> (false | NilJob)
+  def self.perform_now: -> (false | nil)
+  def perform: -> nil
+end
+```
+
+## A job module perform ending in an abstract method with unknown overrides is void
+
+### update
+
+```ruby
+module StuckJob
+  def perform
+    count = 1
+    track_metrics(count)
+  end
+
+  def track_metrics(count) = raise(NotImplementedError)
+end
+
+class ProjectStuckWorker
+  include StuckJob
+
+  def track_metrics(count) = Metrics.add_event(:stuck, count: count)
+end
+```
+
+### result
+
+```rbs
+class ProjectStuckWorker
+  include StuckJob
+
+  def track_metrics: (untyped count) -> untyped
+end
+
+module StuckJob
+  def perform: -> void
+  def track_metrics: (Integer count) -> bot
+end
+```
+
+## A later convention definition does not make the found definition void
+
+### update
+
+```ruby
+class FooJob
+  def perform(value) = value
+end
+
+class FooJob
+  def perform = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class FooJob
+  def self.perform_later: (untyped value) -> (false | FooJob)
+  def self.perform_now: (untyped value) -> untyped
+  def perform: (untyped value) -> untyped
+end
+```

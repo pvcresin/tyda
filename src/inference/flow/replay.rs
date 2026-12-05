@@ -1390,7 +1390,8 @@ impl<'a> InferenceEngine<'a> {
                 }
                 Type::TruthyProjection(inner)
                 | Type::FalsyProjection(inner)
-                | Type::NonNilProjection(inner) => calls_on_param(inner),
+                | Type::NonNilProjection(inner)
+                | Type::OrWriteReader(inner) => calls_on_param(inner),
                 Type::Union(parts) => parts.iter().any(calls_on_param),
                 _ => false,
             }

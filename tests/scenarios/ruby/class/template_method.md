@@ -202,6 +202,315 @@ class Child < Base
 end
 ```
 
+## A module method ending in an abstract method returns what the including classes define
+
+### update
+
+```ruby
+module Tracker
+  def run
+    prepare
+    track
+  end
+
+  def prepare = nil
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+```
+
+### result
+
+```rbs
+class GroupTracker
+  include Tracker
+
+  def track: -> :group
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track: -> "project"
+end
+
+module Tracker
+  def run: -> ("project" | :group)
+  def prepare: -> nil
+  def track: -> bot
+end
+```
+
+## A module method ending in an abstract method with an unknown override is untyped
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise NotImplementedError, "define track"
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = Metrics.add_event(:project)
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+
+  def track: -> untyped
+end
+
+module Tracker
+  def run: -> untyped
+  def track: -> bot
+end
+```
+
+## An abstract method inside a union adds nothing from the including classes
+
+### update
+
+```ruby
+module Tracker
+  def run(flag)
+    flag ? 1 : track
+  end
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+
+  def track: -> "project"
+end
+
+module Tracker
+  def run: (untyped flag) -> 1
+  def track: -> bot
+end
+```
+
+## A module method ending in an abstract method nobody defines never returns
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+```
+
+### result
+
+```rbs
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+```
+
+## A module method ending in an abstract method no including class defines never returns
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+end
+```
+
+### result
+
+```rbs
+class ProjectTracker
+  include Tracker
+end
+
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+```
+
+## Extending or prepending a module does not replace its abstract method
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class Util
+  extend Tracker
+
+  def track = "instance"
+end
+
+class Wrapper
+  prepend Tracker
+
+  def track = "wrapped"
+end
+```
+
+### result
+
+```rbs
+module Tracker
+  def run: -> bot
+  def track: -> bot
+end
+
+class Util
+  extend Tracker
+
+  def track: -> "instance"
+end
+
+class Wrapper
+  prepend Tracker
+
+  def track: -> "wrapped"
+end
+```
+
+## A call on one including class reads only that class's method
+
+### update
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+
+class Report
+  def group = GroupTracker.new.run
+  def project = ProjectTracker.new.run
+end
+```
+
+### result
+
+```rbs
+class GroupTracker
+  include Tracker
+
+  def track: -> :group
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track: -> "project"
+end
+
+class Report
+  def group: -> :group
+  def project: -> "project"
+end
+
+module Tracker
+  def run: -> ("project" | :group)
+  def track: -> bot
+end
+```
+
+## A call in another file on one including class reads only that class's method
+
+### update
+
+### file: tracker.rb
+
+```ruby
+module Tracker
+  def run = track
+
+  def track = raise(NotImplementedError)
+end
+
+class ProjectTracker
+  include Tracker
+
+  def track = "project"
+end
+
+class GroupTracker
+  include Tracker
+
+  def track = :group
+end
+```
+
+```ruby
+class OtherReport
+  def group = GroupTracker.new.run
+end
+```
+
+### result
+
+```rbs
+class OtherReport
+  def group: -> :group
+end
+```
+
 ## Parent call passes its arguments to a subclass method
 
 ### update
