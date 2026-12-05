@@ -2,12 +2,20 @@
 //! `db/structure.sql`. A column type is produced only when the replay is sure; anything
 //! it does not understand leaves the affected column, table, or schema `untyped`.
 
+mod gem_statements;
+mod sources;
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use ruby_prism::{BlockNode, CallNode, ClassNode, DefNode, Node, StatementsNode, Visit};
 
+use self::gem_statements::{GemEffect, GemStatements};
+use self::sources::{
+    Ancestor, FileInfo, FileLookup, Library, LoadKind, Resolver, SourceFile, class_includes,
+    loaded_path, parse_sources,
+};
 use super::inflector::{
     column_type_keyword_to_type, column_type_to_type, resolve_model_class_name,
 };
@@ -256,16 +264,9 @@ fn join_slot(before: Option<Table>, after: Option<Table>, schema_open: bool) -> 
 }
 
 pub(super) fn replay_migrations(root: &Path) -> Vec<TableDef> {
-    let mut schema = Schema::default();
-    for path in migration_files(&root.join("db").join("migrate")) {
-        match std::fs::read(&path) {
-            Ok(source) => replay_source(&source, &mut schema),
-            Err(_) => {
-                schema.taint_all();
-            }
-        }
-    }
-    schema
+    let gems = GemStatements::detect(root);
+    let files = migration_files(&root.join("db").join("migrate"));
+    replay_schema(root, &files, &gems)
         .tables
         .into_iter()
         .filter(|(_, table)| !table.columns.is_empty())
@@ -285,6 +286,40 @@ pub(super) fn replay_migrations(root: &Path) -> Vec<TableDef> {
             associations: Vec::new(),
         })
         .collect()
+}
+
+/// Replays the migrations in epochs. Project files a migration refers to are read between
+/// epochs and parsed once per epoch; when a migration needs a file that is not read yet, the
+/// epoch ends before that migration changes anything, and the next epoch starts with it.
+fn replay_schema(root: &Path, files: &[PathBuf], gems: &GemStatements) -> Schema {
+    let mut schema = Schema::default();
+    let mut sources: Vec<SourceFile> = Vec::new();
+    let mut lookup = FileLookup::new(root);
+    let mut next = 0;
+    while next < files.len() {
+        let mut needed = Vec::new();
+        {
+            let parsed = parse_sources(&sources);
+            let library = Library::new(&sources, &parsed, root);
+            while next < files.len() {
+                let path = &files[next];
+                let Ok(source) = std::fs::read(path) else {
+                    schema.taint_all();
+                    next += 1;
+                    continue;
+                };
+                match replay_file(path, &source, &library, &mut lookup, gems, &mut schema) {
+                    Ok(()) => next += 1,
+                    Err(paths) => {
+                        needed = paths;
+                        break;
+                    }
+                }
+            }
+        }
+        lookup.read(needed, &mut sources);
+    }
+    schema
 }
 
 fn migration_files(dir: &Path) -> Vec<PathBuf> {
@@ -348,89 +383,193 @@ fn compare_migration_paths(a: &Path, b: &Path) -> Ordering {
     compare_migration_names(&name(a), &name(b)).then_with(|| a.cmp(b))
 }
 
+/// The file a method or script comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FileRef {
+    Migration,
+    Library(usize),
+}
+
 struct DefEntry<'pr> {
     name: String,
     singleton: bool,
     node: DefNode<'pr>,
+    file: FileRef,
 }
 
 #[derive(Clone, Copy)]
-enum Helper {
-    One(usize),
+enum Helper<'a, 'pr> {
+    One(&'a DefEntry<'pr>),
     Ambiguous,
 }
 
-fn replay_source(source: &[u8], schema: &mut Schema) {
+/// Methods a receiver-less call may reach: the migration class's own `def`s and the
+/// instance methods of the modules it includes, in Ruby's lookup order.
+struct Helpers<'a, 'pr> {
+    instance: HashMap<&'a str, &'a DefEntry<'pr>>,
+    singleton: HashMap<&'a str, &'a DefEntry<'pr>>,
+    /// A module in the lookup chain could not be read, so methods below it may be hidden.
+    incomplete: bool,
+}
+
+impl<'a, 'pr> Helpers<'a, 'pr> {
+    fn build(class_defs: &'a [DefEntry<'pr>], ancestors: &[Ancestor<'a, 'pr>]) -> Self {
+        let mut helpers = Helpers {
+            instance: HashMap::new(),
+            singleton: HashMap::new(),
+            incomplete: false,
+        };
+        for def in class_defs.iter().filter(|def| def.singleton) {
+            helpers.singleton.insert(&def.name, def);
+        }
+        for ancestor in ancestors {
+            let defs: &'a [DefEntry<'pr>] = match ancestor {
+                Ancestor::Class => class_defs,
+                Ancestor::Module(module) => &module.defs,
+                Ancestor::Unknown => {
+                    helpers.incomplete = true;
+                    break;
+                }
+            };
+            for def in defs.iter().rev().filter(|def| !def.singleton) {
+                helpers.instance.entry(&def.name).or_insert(def);
+            }
+        }
+        helpers
+    }
+
+    fn get(&self, name: &str) -> Option<Helper<'a, 'pr>> {
+        match (self.instance.get(name), self.singleton.get(name)) {
+            (Some(def), None) | (None, Some(def)) => Some(Helper::One(def)),
+            (Some(_), Some(_)) => Some(Helper::Ambiguous),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Replays one migration. `Err` lists project files it needs that are not read yet; the
+/// schema is unchanged then.
+fn replay_file(
+    path: &Path,
+    source: &[u8],
+    library: &Library<'_>,
+    lookup: &mut FileLookup,
+    gems: &GemStatements,
+    schema: &mut Schema,
+) -> Result<(), Vec<PathBuf>> {
     let parse_result = ruby_prism::parse(source);
     if parse_result.errors().next().is_some() {
         schema.taint_all();
-        return;
+        return Ok(());
     }
     let root = parse_result.node();
-    let Some(class) = root
-        .as_program_node()
-        .and_then(|program| find_migration_class(&program.statements()))
-    else {
+    let Some(program) = root.as_program_node() else {
         schema.taint_all();
-        return;
+        return Ok(());
     };
+    let mut nesting = Vec::new();
+    let Some(class) = find_migration_class(&program.statements(), &mut nesting) else {
+        schema.taint_all();
+        return Ok(());
+    };
+    let root_dir = lookup.root().to_path_buf();
+    let file = FileInfo::analyze(
+        path,
+        FileRef::Migration,
+        Some(program.statements()),
+        &root_dir,
+    );
+    let class_body = class.body().and_then(|body| body.as_statements_node());
+    let includes = class_includes(class_body.as_ref(), &nesting);
+    let mut resolver = Resolver::new(library, &file, lookup);
+    let ancestors = resolver.class_ancestors(&includes);
+    resolver.request_loads(&ancestors);
+    if !resolver.needed.is_empty() {
+        return Err(resolver.needed);
+    }
 
     let base = migration_base(class.superclass());
     let defs = collect_defs(&class);
-    let mut helpers: HashMap<String, Helper> = HashMap::new();
-    for (index, def) in defs.iter().enumerate() {
-        let slot = match helpers.get(&def.name) {
-            Some(Helper::One(previous)) if defs[*previous].singleton != def.singleton => {
-                Helper::Ambiguous
-            }
-            Some(Helper::Ambiguous) => Helper::Ambiguous,
-            _ => Helper::One(index),
-        };
-        helpers.insert(def.name.clone(), slot);
-    }
-    let find = |name: &str, singleton: bool| {
-        defs.iter()
-            .rposition(|def| def.name == name && def.singleton == singleton)
-    };
-    let Some(entry) = find("change", false)
-        .or_else(|| find("up", false))
-        .or_else(|| find("up", true))
+    let helpers = Helpers::build(&defs, &ancestors);
+    let Some(entry) = helpers
+        .instance
+        .get("change")
+        .or_else(|| helpers.instance.get("up"))
+        .or_else(|| helpers.singleton.get("up"))
+        .copied()
     else {
-        if matches!(base, MigrationBase::Other) {
+        if matches!(base, MigrationBase::Other) || helpers.incomplete {
             schema.taint_all();
         }
-        return;
+        return Ok(());
     };
 
     let mut walker = Walker {
         schema,
-        defs: &defs,
         helpers: &helpers,
+        library,
+        lookup,
+        migration: path,
+        gems,
         timestamps_not_null: matches!(base, MigrationBase::Migration(Some(version)) if version >= 5.0),
         optional: false,
         jumped: false,
         reverted: false,
         changed: false,
-        methods: Vec::new(),
-        active_helpers: vec![defs[entry].name.clone()],
+        frames: Vec::new(),
+        active_helpers: vec![entry.name.clone()],
+        active_scripts: Vec::new(),
+        in_script: false,
+        with_options: None,
     };
-    walker.walk_def(&defs[entry].node);
+    walker.walk_def(&entry.node, entry.file, Vec::new());
+    Ok(())
 }
 
-fn find_migration_class<'pr>(statements: &StatementsNode<'pr>) -> Option<ClassNode<'pr>> {
+/// Finds the migration class and the full names of the scopes it is nested in, itself last.
+fn find_migration_class<'pr>(
+    statements: &StatementsNode<'pr>,
+    nesting: &mut Vec<String>,
+) -> Option<ClassNode<'pr>> {
     for node in statements.body().iter() {
         if let Some(class) = node.as_class_node() {
+            nesting.push(scoped_name(nesting, &class.constant_path()));
             return Some(class);
         }
         if let Some(module) = node.as_module_node()
             && let Some(body) = module.body()
             && let Some(body) = body.as_statements_node()
-            && let Some(class) = find_migration_class(&body)
         {
-            return Some(class);
+            nesting.push(scoped_name(nesting, &module.constant_path()));
+            if let Some(class) = find_migration_class(&body, nesting) {
+                return Some(class);
+            }
+            nesting.pop();
         }
     }
     None
+}
+
+fn scoped_name(nesting: &[String], constant: &Node<'_>) -> String {
+    let written = constant_name(constant);
+    match nesting.last() {
+        Some(scope) => format!("{scope}::{written}"),
+        None => written,
+    }
+}
+
+fn constant_name(node: &Node<'_>) -> String {
+    if let Some(read) = node.as_constant_read_node() {
+        return node_name(read.name()).to_string();
+    }
+    if let Some(path) = node.as_constant_path_node() {
+        let name = path.name().map(node_name).unwrap_or_default();
+        return match path.parent() {
+            Some(parent) => format!("{}::{name}", constant_name(&parent)),
+            None => name.to_string(),
+        };
+    }
+    String::new()
 }
 
 enum MigrationBase {
@@ -495,12 +634,17 @@ fn collect_defs<'pr>(class: &ClassNode<'pr>) -> Vec<DefEntry<'pr>> {
         return defs;
     };
     for node in statements.body().iter() {
-        collect_def(node, false, &mut defs);
+        collect_def(node, false, FileRef::Migration, &mut defs);
     }
     defs
 }
 
-fn collect_def<'pr>(node: Node<'pr>, in_singleton_class: bool, defs: &mut Vec<DefEntry<'pr>>) {
+fn collect_def<'pr>(
+    node: Node<'pr>,
+    in_singleton_class: bool,
+    file: FileRef,
+    defs: &mut Vec<DefEntry<'pr>>,
+) {
     if let Some(def) = node.as_def_node() {
         let singleton = match def.receiver() {
             None => in_singleton_class,
@@ -511,6 +655,7 @@ fn collect_def<'pr>(node: Node<'pr>, in_singleton_class: bool, defs: &mut Vec<De
             name: String::from_utf8_lossy(def.name().as_slice()).into_owned(),
             singleton,
             node: def,
+            file,
         });
     } else if let Some(singleton_class) = node.as_singleton_class_node() {
         if singleton_class.expression().as_self_node().is_none() {
@@ -520,7 +665,7 @@ fn collect_def<'pr>(node: Node<'pr>, in_singleton_class: bool, defs: &mut Vec<De
             && let Some(statements) = body.as_statements_node()
         {
             for node in statements.body().iter() {
-                collect_def(node, true, defs);
+                collect_def(node, true, file, defs);
             }
         }
     } else if let Some(call) = node.as_call_node()
@@ -528,7 +673,7 @@ fn collect_def<'pr>(node: Node<'pr>, in_singleton_class: bool, defs: &mut Vec<De
         && call.block().is_none()
         && matches!(
             call.name().as_slice(),
-            b"private" | b"protected" | b"public"
+            b"private" | b"protected" | b"public" | b"module_function"
         )
         && let Some(arguments) = call.arguments()
     {
@@ -536,7 +681,7 @@ fn collect_def<'pr>(node: Node<'pr>, in_singleton_class: bool, defs: &mut Vec<De
         if let (Some(arg), None) = (args.next(), args.next())
             && arg.as_def_node().is_some()
         {
-            collect_def(arg, in_singleton_class, defs);
+            collect_def(arg, in_singleton_class, file, defs);
         }
     }
 }
@@ -665,6 +810,20 @@ struct CallArgs<'pr> {
     splat: bool,
 }
 
+/// The elements of `*[...]` / `*%i[...]`, which pass them as separate arguments. A hash
+/// element would stay positional, so such arrays are not expanded.
+fn literal_splat<'pr>(node: &Node<'pr>) -> Option<Vec<Node<'pr>>> {
+    let array = node.as_splat_node()?.expression()?.as_array_node()?;
+    let elements: Vec<Node<'pr>> = array.elements().iter().collect();
+    let plain = elements.iter().all(|element| {
+        !matches!(
+            element,
+            Node::SplatNode { .. } | Node::HashNode { .. } | Node::KeywordHashNode { .. }
+        )
+    });
+    plain.then_some(elements)
+}
+
 impl<'pr> CallArgs<'pr> {
     fn read(call: &CallNode<'pr>) -> Self {
         let mut args = CallArgs {
@@ -675,7 +834,13 @@ impl<'pr> CallArgs<'pr> {
         let Some(arguments) = call.arguments() else {
             return args;
         };
-        let mut nodes: Vec<Node<'pr>> = arguments.arguments().iter().collect();
+        let mut nodes: Vec<Node<'pr>> = Vec::new();
+        for node in arguments.arguments().iter() {
+            match literal_splat(&node) {
+                Some(elements) => nodes.extend(elements),
+                None => nodes.push(node),
+            }
+        }
         if let Some(last) = nodes.last() {
             if let Some(hash) = last.as_keyword_hash_node() {
                 args.options = Options::read(hash.elements());
@@ -935,6 +1100,7 @@ const HARMLESS_CALLS: &[&str] = &[
     "select_values",
     "select_rows",
     "disable_ddl_transaction!",
+    "transaction_open?",
     "puts",
     "print",
     "p",
@@ -942,6 +1108,9 @@ const HARMLESS_CALLS: &[&str] = &[
     "warn",
     "raise",
     "fail",
+    "abort",
+    "exit",
+    "exit!",
     "require",
     "require_relative",
     "sleep",
@@ -988,10 +1157,37 @@ enum BlockItem<'pr> {
     Run(Node<'pr>),
 }
 
+/// The code a frame runs: a method body or the top level of a loaded script.
+#[derive(Clone, Copy)]
+enum Scope<'a, 'pr> {
+    Def(&'a DefNode<'pr>),
+    Script(&'a StatementsNode<'pr>),
+}
+
+struct Frame<'a, 'pr> {
+    scope: Scope<'a, 'pr>,
+    file: FileRef,
+    /// Parameters bound to the literal the caller passed; none of them is reassigned.
+    bindings: Vec<(String, Node<'pr>)>,
+}
+
+/// The receiver-less `with_options(...) do ... end` block being walked.
+struct WithOptions<'pr> {
+    defaults: Options<'pr>,
+    /// The block parameter when the block takes one; calls on it get the defaults.
+    /// Without one, receiver-less calls get them.
+    param: Option<String>,
+    /// The `with_options` call, used as a stand-in for a default value we cannot copy.
+    call: CallNode<'pr>,
+}
+
 struct Walker<'s, 'a, 'pr> {
     schema: &'s mut Schema,
-    defs: &'a [DefEntry<'pr>],
-    helpers: &'a HashMap<String, Helper>,
+    helpers: &'a Helpers<'a, 'pr>,
+    library: &'a Library<'pr>,
+    lookup: &'a FileLookup,
+    migration: &'a Path,
+    gems: &'a GemStatements,
     timestamps_not_null: bool,
     /// Inside a region that may run zero or more times.
     optional: bool,
@@ -999,8 +1195,12 @@ struct Walker<'s, 'a, 'pr> {
     jumped: bool,
     reverted: bool,
     changed: bool,
-    methods: Vec<&'a DefNode<'pr>>,
+    frames: Vec<Frame<'a, 'pr>>,
     active_helpers: Vec<String>,
+    active_scripts: Vec<usize>,
+    /// Inside a loaded script, where `self` is the top-level object, not the migration.
+    in_script: bool,
+    with_options: Option<WithOptions<'pr>>,
 }
 
 impl<'a, 'pr> Walker<'_, 'a, 'pr> {
@@ -1106,18 +1306,29 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
     }
 
     /// Runs a method body; a jump inside it makes only the rest of that method optional.
-    fn walk_def(&mut self, def: &'a DefNode<'pr>) {
+    fn walk_def(
+        &mut self,
+        def: &'a DefNode<'pr>,
+        file: FileRef,
+        bindings: Vec<(String, Node<'pr>)>,
+    ) {
+        self.frames.push(Frame {
+            scope: Scope::Def(def),
+            file,
+            bindings,
+        });
         if let Some(parameters) = def.parameters() {
             self.region(&parameters.as_node());
         }
         let saved = self.jumped;
         self.jumped = false;
-        self.methods.push(def);
+        let saved_options = self.with_options.take();
         if let Some(body) = def.body() {
             self.run_node(&body);
         }
-        self.methods.pop();
+        self.with_options = saved_options;
         self.jumped = saved;
+        self.frames.pop();
     }
 
     fn run_node(&mut self, node: &Node<'pr>) {
@@ -1196,15 +1407,22 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
             }
         }
         let name = node_name(call.name());
-        let implicit = is_implicit_receiver(receiver.as_ref());
-        let helpers = self.helpers;
-        if implicit && let Some(helper) = helpers.get(name).copied() {
-            self.inline_helper(name, helper);
+        let via_merger = self.via_merger(receiver.as_ref());
+        let implicit = via_merger || is_implicit_receiver(receiver.as_ref());
+        if implicit
+            && !self.in_script
+            && let Some(helper) = self.helpers.get(name)
+        {
+            self.inline_helper(name, helper, call, via_merger);
             self.region_block(call);
             return;
         }
         if SCHEMA_STATEMENTS.contains(&name) {
-            self.schema_statement(name, call);
+            self.schema_statement(name, call, via_merger);
+            return;
+        }
+        if implicit && let Some(effect) = self.gems.effect(name) {
+            self.gem_statement(effect, call, via_merger);
             return;
         }
         match name {
@@ -1220,9 +1438,11 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
                     self.reverted = saved;
                 }
             }
-            "up_only" | "say_with_time" | "suppress_messages" | "safety_assured" if implicit => {
+            "up_only" | "say_with_time" | "suppress_messages" if implicit => {
                 self.run_block_body(call);
             }
+            "with_options" if implicit => self.with_options_block(call, via_merger),
+            "load" if implicit => self.load_script(call),
             "transaction" => self.run_block_body(call),
             "execute" | "exec_query" => self.raw_sql(call),
             "update" | "insert" | "delete" | "exec_update" | "exec_delete" | "exec_insert"
@@ -1244,8 +1464,26 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
         }
     }
 
-    fn inline_helper(&mut self, name: &str, helper: Helper) {
-        let Helper::One(index) = helper else {
+    /// Whether the call goes through the `with_options` block's option merger.
+    fn via_merger(&self, receiver: Option<&Node<'pr>>) -> bool {
+        let Some(with) = &self.with_options else {
+            return false;
+        };
+        match &with.param {
+            None => is_implicit_receiver(receiver),
+            Some(param) => receiver.is_some_and(|receiver| is_local_read(receiver, param)),
+        }
+    }
+
+    /// A call through the merger gets extra options, so its arguments are not bound.
+    fn inline_helper(
+        &mut self,
+        name: &str,
+        helper: Helper<'a, 'pr>,
+        call: &CallNode<'pr>,
+        via_merger: bool,
+    ) {
+        let Helper::One(def) = helper else {
             self.taint_all();
             return;
         };
@@ -1253,10 +1491,258 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
             self.taint_all();
             return;
         }
-        let defs = self.defs;
+        let bindings = if via_merger {
+            Vec::new()
+        } else {
+            self.bind_arguments(&def.node, call)
+        };
         self.active_helpers.push(name.to_string());
-        self.walk_def(&defs[index].node);
+        self.walk_def(&def.node, def.file, bindings);
         self.active_helpers.pop();
+    }
+
+    /// Binds parameters to the literal arguments of a call, following Ruby's argument
+    /// assignment. A call whose shape we do not follow binds nothing.
+    fn bind_arguments(&self, def: &DefNode<'pr>, call: &CallNode<'pr>) -> Vec<(String, Node<'pr>)> {
+        let mut bound = Vec::new();
+        let Some(parameters) = def.parameters() else {
+            return bound;
+        };
+        if parameters.posts().iter().next().is_some() {
+            return bound;
+        }
+        let mut arguments: Vec<Node<'pr>> = call
+            .arguments()
+            .map(|arguments| arguments.arguments().iter().collect())
+            .unwrap_or_default();
+        if arguments.iter().any(|argument| {
+            matches!(
+                argument,
+                Node::SplatNode { .. } | Node::ForwardingArgumentsNode { .. }
+            )
+        }) {
+            return bound;
+        }
+        let takes_keywords =
+            parameters.keywords().iter().next().is_some() || parameters.keyword_rest().is_some();
+        let mut keywords = Options::default();
+        if takes_keywords
+            && let Some(hash) = arguments
+                .last()
+                .and_then(|last| last.as_keyword_hash_node())
+        {
+            keywords = Options::read(hash.elements());
+            arguments.pop();
+        }
+        let requireds: Vec<Node<'pr>> = parameters.requireds().iter().collect();
+        let optionals: Vec<Node<'pr>> = parameters.optionals().iter().collect();
+        let has_rest = parameters.rest().is_some();
+        if arguments.len() < requireds.len()
+            || (!has_rest && arguments.len() > requireds.len() + optionals.len())
+        {
+            return bound;
+        }
+        let mut bind = |name: &str, value: Option<Node<'pr>>| {
+            if let Some(value) = value
+                && parameter_is_stable(def, name)
+            {
+                bound.push((name.to_string(), value));
+            }
+        };
+        for (parameter, argument) in requireds.iter().zip(&arguments) {
+            if let Some(parameter) = parameter.as_required_parameter_node() {
+                bind(node_name(parameter.name()), self.literal_value(argument));
+            }
+        }
+        for (index, parameter) in optionals.iter().enumerate() {
+            let Some(parameter) = parameter.as_optional_parameter_node() else {
+                continue;
+            };
+            let value = match arguments.get(requireds.len() + index) {
+                Some(argument) => self.literal_value(argument),
+                None => copy_literal(&parameter.value()),
+            };
+            bind(node_name(parameter.name()), value);
+        }
+        if keywords.dynamic {
+            return bound;
+        }
+        for parameter in parameters.keywords().iter() {
+            if let Some(required) = parameter.as_required_keyword_parameter_node() {
+                let name = node_name(required.name());
+                bind(
+                    name,
+                    keywords
+                        .get(name)
+                        .and_then(|value| self.literal_value(value)),
+                );
+            } else if let Some(optional) = parameter.as_optional_keyword_parameter_node() {
+                let name = node_name(optional.name());
+                let value = match keywords.get(name) {
+                    Some(value) => self.literal_value(value),
+                    None => copy_literal(&optional.value()),
+                };
+                bind(name, value);
+            }
+        }
+        bound
+    }
+
+    /// A literal argument, or a parameter of the current method bound to one.
+    fn literal_value(&self, node: &Node<'pr>) -> Option<Node<'pr>> {
+        copy_literal(node).or_else(|| self.bound_value(node))
+    }
+
+    fn bound_value(&self, node: &Node<'pr>) -> Option<Node<'pr>> {
+        let read = node.as_local_variable_read_node()?;
+        let name = node_name(read.name());
+        let frame = self.frames.last()?;
+        frame
+            .bindings
+            .iter()
+            .find(|(bound, _)| bound == name)
+            .and_then(|(_, value)| copy_literal(value))
+    }
+
+    /// The call's arguments with bound parameters replaced by their literal and, through
+    /// the option merger, the `with_options` defaults added under explicit options.
+    fn call_args(&self, call: &CallNode<'pr>, via_merger: bool) -> CallArgs<'pr> {
+        let mut args = CallArgs::read(call);
+        for node in &mut args.positionals {
+            if let Some(value) = self.bound_value(node) {
+                *node = value;
+            }
+        }
+        for (_, node) in &mut args.options.entries {
+            if let Some(value) = self.bound_value(node) {
+                *node = value;
+            }
+        }
+        if via_merger && let Some(with) = &self.with_options {
+            for (key, value) in &with.defaults.entries {
+                if args.options.get(key).is_none() {
+                    let value = copy_option_value(value).unwrap_or_else(|| with.call.as_node());
+                    args.options.entries.push((key.clone(), value));
+                }
+            }
+            args.options.dynamic |= with.defaults.dynamic;
+        }
+        args
+    }
+
+    fn current_path(&self) -> &'a Path {
+        let library: &'a Library<'pr> = self.library;
+        match self.frames.last().map(|frame| frame.file) {
+            Some(FileRef::Library(index)) => library.file(index).path,
+            _ => self.migration,
+        }
+    }
+
+    /// `with_options(hash) do ... end` from ActiveSupport: calls through the merger get the
+    /// hash as default options. A block without a parameter is `instance_eval`ed, so its
+    /// receiver-less calls go through the merger; otherwise calls on the parameter do.
+    fn with_options_block(&mut self, call: &CallNode<'pr>, via_merger: bool) {
+        let block = call.block().and_then(|block| block.as_block_node());
+        let merger = call.as_node().as_call_node();
+        let (Some(block), Some(merger)) = (block, merger) else {
+            self.taint_all();
+            self.region_block(call);
+            return;
+        };
+        let mut args = self.call_args(call, via_merger);
+        let mut defaults = std::mem::take(&mut args.options);
+        if args.splat || !args.positionals.is_empty() {
+            defaults.dynamic = true;
+        }
+        let param = match block.parameters() {
+            None => None,
+            Some(_) => match block_param(&block) {
+                Some(param)
+                    if !block
+                        .body()
+                        .is_some_and(|body| variable_use(&body, &param).written) =>
+                {
+                    Some(param)
+                }
+                _ => {
+                    self.taint_all();
+                    self.region_block(call);
+                    return;
+                }
+            },
+        };
+        let saved = self.with_options.replace(WithOptions {
+            defaults,
+            param,
+            call: merger,
+        });
+        if let Some(body) = block.body() {
+            self.run_node(&body);
+        }
+        self.with_options = saved;
+    }
+
+    /// `load` of a project file runs its top level with `self` as the top-level object.
+    fn load_script(&mut self, call: &CallNode<'pr>) {
+        let library: &'a Library<'pr> = self.library;
+        let script = loaded_path(
+            call,
+            LoadKind::Load,
+            self.current_path(),
+            self.lookup.root(),
+        )
+        .and_then(|path| self.lookup.loaded(&path))
+        .filter(|index| !self.active_scripts.contains(index))
+        .and_then(|index| {
+            library
+                .file(index)
+                .program
+                .as_ref()
+                .map(|program| (index, program))
+        });
+        let Some((index, program)) = script else {
+            self.taint_all();
+            return;
+        };
+        self.active_scripts.push(index);
+        let saved_script = std::mem::replace(&mut self.in_script, true);
+        let saved_options = self.with_options.take();
+        let saved_jumped = std::mem::replace(&mut self.jumped, false);
+        self.frames.push(Frame {
+            scope: Scope::Script(program),
+            file: FileRef::Library(index),
+            bindings: Vec::new(),
+        });
+        self.run_node(&program.as_node());
+        self.frames.pop();
+        self.jumped = saved_jumped;
+        self.with_options = saved_options;
+        self.in_script = saved_script;
+        self.active_scripts.pop();
+    }
+
+    fn gem_statement(&mut self, effect: GemEffect, call: &CallNode<'pr>, via_merger: bool) {
+        if effect == GemEffect::RunBlock {
+            self.run_block_body(call);
+            return;
+        }
+        let args = self.call_args(call, via_merger);
+        let name = if args.splat {
+            None
+        } else {
+            args.positionals.first().and_then(literal_name)
+        };
+        match (effect, name) {
+            (GemEffect::CreateRelation | GemEffect::TaintRelation, Some(name)) => {
+                self.taint_table(&name);
+            }
+            (GemEffect::CreateRelation, None) => self.set_schema_open(),
+            (GemEffect::DropRelation, Some(name)) => {
+                self.edit_table(&name, false, |slot| *slot = None);
+            }
+            _ => self.taint_all(),
+        }
+        self.region_block(call);
     }
 
     fn reversible(&mut self, call: &CallNode<'pr>) {
@@ -1291,8 +1777,8 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
         }
     }
 
-    fn schema_statement(&mut self, name: &str, call: &CallNode<'pr>) {
-        let mut args = CallArgs::read(call);
+    fn schema_statement(&mut self, name: &str, call: &CallNode<'pr>, via_merger: bool) {
+        let mut args = self.call_args(call, via_merger);
         if args.splat {
             self.taint_all();
             self.region_block(call);
@@ -1700,7 +2186,7 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
     }
 
     fn table_block_ops(&self, call: &CallNode<'pr>, unknown: &ColumnOp) -> (Vec<ColumnOp>, bool) {
-        let mut args = CallArgs::read(call);
+        let mut args = self.call_args(call, false);
         if args.splat {
             return (vec![unknown.clone()], false);
         }
@@ -1869,7 +2355,10 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
             )]]);
         }
         if let Some(interpolated) = node.as_interpolated_string_node() {
-            return Some(vec![interpolated_parts(&interpolated)]);
+            return Some(vec![interpolated_parts(&interpolated, &|node| {
+                self.bound_value(node)
+                    .and_then(|value| literal_name(&value))
+            })]);
         }
         if let Some(parentheses) = node.as_parentheses_node()
             && let Some(body) = parentheses.body()
@@ -1901,13 +2390,16 @@ impl<'a, 'pr> Walker<'_, 'a, 'pr> {
                 _ => {}
             }
         }
+        if let Some(bound) = self.bound_value(node) {
+            return self.sql_alternatives(&bound, resolving);
+        }
         if let Some(read) = node.as_local_variable_read_node() {
             let name = node_name(read.name()).to_string();
             if resolving.contains(&name) {
                 return None;
             }
-            let def = self.methods.last().copied()?;
-            let scan = scan_local_writes(def, &name);
+            let scope = self.frames.last()?.scope;
+            let scan = scan_local_writes(scope, &name);
             if scan.unresolvable || scan.writes.is_empty() {
                 return None;
             }
@@ -1949,6 +2441,17 @@ impl<'pr> Visit<'pr> for Walker<'_, '_, 'pr> {
         ruby_prism::visit_break_node(self, node);
     }
 
+    /// `super` runs a method we do not read.
+    fn visit_super_node(&mut self, node: &ruby_prism::SuperNode<'pr>) {
+        self.taint_all();
+        ruby_prism::visit_super_node(self, node);
+    }
+
+    fn visit_forwarding_super_node(&mut self, node: &ruby_prism::ForwardingSuperNode<'pr>) {
+        self.taint_all();
+        ruby_prism::visit_forwarding_super_node(self, node);
+    }
+
     fn visit_redo_node(&mut self, _node: &ruby_prism::RedoNode<'pr>) {
         self.jumped = true;
     }
@@ -1972,7 +2475,11 @@ enum SqlPart {
     Dynamic,
 }
 
-fn interpolated_parts(node: &ruby_prism::InterpolatedStringNode<'_>) -> Vec<SqlPart> {
+/// `bound` gives the text of an interpolated parameter bound to a literal.
+fn interpolated_parts<'pr>(
+    node: &ruby_prism::InterpolatedStringNode<'pr>,
+    bound: &dyn Fn(&Node<'pr>) -> Option<String>,
+) -> Vec<SqlPart> {
     let mut parts = Vec::new();
     for part in node.parts().iter() {
         if let Some(string) = part.as_string_node() {
@@ -1980,12 +2487,23 @@ fn interpolated_parts(node: &ruby_prism::InterpolatedStringNode<'_>) -> Vec<SqlP
                 String::from_utf8_lossy(string.unescaped()).into_owned(),
             ));
         } else if let Some(nested) = part.as_interpolated_string_node() {
-            parts.extend(interpolated_parts(&nested));
+            parts.extend(interpolated_parts(&nested, bound));
+        } else if let Some(text) = embedded_single(&part).and_then(|inner| bound(&inner)) {
+            parts.push(SqlPart::Lit(text));
         } else {
             parts.push(SqlPart::Dynamic);
         }
     }
     parts
+}
+
+fn embedded_single<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    let statements = node.as_embedded_statements_node()?.statements()?;
+    let mut body = statements.body().iter();
+    match (body.next(), body.next()) {
+        (Some(inner), None) => Some(inner),
+        _ => None,
+    }
 }
 
 /// Several alternatives on both sides collapse to one dynamic text, which keeps the
@@ -2027,13 +2545,90 @@ enum SqlEffect {
 
 fn classify_sql(text: &str) -> Vec<SqlEffect> {
     let mut effects = Vec::new();
-    for piece in text.split(';') {
-        let piece = piece.trim();
-        if !piece.is_empty() {
-            classify_sql_statement(piece, &mut effects);
+    for statement in split_sql(text) {
+        let statement = statement.trim();
+        if !statement.is_empty() {
+            classify_sql_statement(statement, &mut effects);
         }
     }
     effects
+}
+
+/// Splits SQL at `;` outside quoted text, dollar-quoted bodies (`$$ ... $$`,
+/// `$tag$ ... $tag$`), and comments, which are dropped. A quote that never closes is read
+/// as plain text: splitting too often only makes a statement unknown, while merging two
+/// statements could hide the second.
+fn split_sql(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        let next = chars.get(index + 1).copied();
+        let quoted_end = match ch {
+            '\'' | '"' | '`' => find_char(&chars, index + 1, ch).map(|end| end + 1),
+            '$' if index == 0 || !is_sql_identifier_char(chars[index - 1]) => {
+                dollar_quote_end(&chars, index)
+            }
+            _ => None,
+        };
+        if let Some(end) = quoted_end {
+            current.extend(&chars[index..end]);
+            index = end;
+            continue;
+        }
+        match (ch, next) {
+            (';', _) => {
+                statements.push(std::mem::take(&mut current));
+                index += 1;
+            }
+            ('-', Some('-')) => {
+                current.push(' ');
+                index = find_char(&chars, index, '\n').unwrap_or(chars.len());
+            }
+            ('/', Some('*')) => {
+                current.push(' ');
+                index = find_str(&chars, index + 2, &['*', '/']).map_or(chars.len(), |end| end + 2);
+            }
+            _ => {
+                current.push(ch);
+                index += 1;
+            }
+        }
+    }
+    statements.push(current);
+    statements
+}
+
+fn is_sql_identifier_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
+    (from..chars.len()).find(|&index| chars[index] == target)
+}
+
+fn find_str(chars: &[char], from: usize, target: &[char]) -> Option<usize> {
+    (from..chars.len()).find(|&index| chars[index..].starts_with(target))
+}
+
+/// The end of a dollar-quoted body that starts at `start`, after its closing tag.
+fn dollar_quote_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut end = start + 1;
+    while end < chars.len() && chars[end] != '$' {
+        let ch = chars[end];
+        let valid = ch == '_' || ch.is_alphabetic() || (end > start + 1 && ch.is_ascii_digit());
+        if !valid {
+            return None;
+        }
+        end += 1;
+    }
+    if end >= chars.len() {
+        return None;
+    }
+    let tag = &chars[start..=end];
+    find_str(chars, end + 1, tag).map(|close| close + tag.len())
 }
 
 fn sql_table_name(token: &str) -> Option<String> {
@@ -2063,97 +2658,177 @@ fn taint_names(names: Vec<String>, effects: &mut Vec<SqlEffect>) {
 
 fn classify_sql_statement(statement: &str, effects: &mut Vec<SqlEffect>) {
     let words: Vec<&str> = statement.split_whitespace().collect();
-    let is = |index: usize, keyword: &str| {
-        words
-            .get(index)
-            .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
-    };
+    let is = |index: usize, keyword: &str| sql_word_is(&words, index, keyword);
     let first = words.first().copied().unwrap_or_default();
     let keyword = first.to_ascii_lowercase();
     match keyword.as_str() {
-        "insert" | "update" | "delete" | "truncate" | "set" => {}
-        "select" => {
+        // Data and session settings.
+        "insert" | "update" | "delete" | "truncate" | "set" | "reset" => {}
+        // Transaction control. A rollback only undoes changes, and raw SQL never adds a type.
+        "begin" | "commit" | "end" | "rollback" | "savepoint" | "release" => {}
+        "start" if is(1, "transaction") => {}
+        // Locks, statistics, maintenance, privileges, and comments.
+        "lock" | "analyze" | "analyse" | "vacuum" | "reindex" | "grant" | "revoke" => {}
+        "comment" if is(1, "on") => {}
+        "refresh" if is(1, "materialized") && is(2, "view") => {}
+        "select" | "with" => {
             // `SELECT ... INTO new_table` creates a table we do not model.
             if words.iter().any(|word| word.eq_ignore_ascii_case("into")) {
                 effects.push(SqlEffect::SchemaOpen);
             }
         }
-        "create" => {
-            let mut index = 1;
-            if is(index, "unique") {
-                index += 1;
-            }
-            if is(index, "index") {
-                return;
-            }
-            index = 1;
-            if is(index, "temporary") || is(index, "temp") || is(index, "unlogged") {
-                index += 1;
-            }
-            if !is(index, "table") {
-                effects.push(SqlEffect::TaintAll);
-                return;
-            }
-            index += 1;
-            if is(index, "if") && is(index + 1, "not") && is(index + 2, "exists") {
-                index += 3;
-            }
-            match words.get(index).and_then(|token| sql_table_name(token)) {
-                Some(name) => taint_names(vec![name], effects),
-                None => effects.push(SqlEffect::TaintAll),
-            }
-        }
-        "drop" => {
-            if is(1, "index") {
-                return;
-            }
-            if !is(1, "table") {
-                effects.push(SqlEffect::TaintAll);
-                return;
-            }
-            let mut index = 2;
-            if is(index, "if") && is(index + 1, "exists") {
-                index += 2;
-            }
-            let mut rest: Vec<&str> = words[index.min(words.len())..].to_vec();
-            if rest.last().is_some_and(|word| {
-                word.eq_ignore_ascii_case("cascade") || word.eq_ignore_ascii_case("restrict")
-            }) {
-                rest.pop();
-            }
-            let joined = rest.join(" ");
-            let names: Option<Vec<String>> = joined.split(',').map(sql_table_name).collect();
-            match names {
-                Some(names) if !names.is_empty() => taint_names(names, effects),
-                _ => effects.push(SqlEffect::TaintAll),
-            }
-        }
-        "alter" => {
-            if !is(1, "table") {
-                effects.push(SqlEffect::TaintAll);
-                return;
-            }
-            let mut index = 2;
-            if is(index, "if") && is(index + 1, "exists") {
-                index += 2;
-            }
-            if is(index, "only") {
-                index += 1;
-            }
-            match words.get(index).and_then(|token| sql_table_name(token)) {
-                Some(name) => {
-                    taint_names(vec![name], effects);
-                    if words[index + 1..]
-                        .iter()
-                        .any(|word| word.eq_ignore_ascii_case("rename"))
-                    {
-                        effects.push(SqlEffect::SchemaOpen);
-                    }
-                }
-                None => effects.push(SqlEffect::TaintAll),
-            }
-        }
+        "create" => classify_sql_create(&words, effects),
+        "drop" => classify_sql_drop(&words, effects),
+        "alter" => classify_sql_alter(&words, effects),
         _ => effects.push(SqlEffect::TaintAll),
+    }
+}
+
+fn sql_word_is(words: &[&str], index: usize, keyword: &str) -> bool {
+    words
+        .get(index)
+        .is_some_and(|word| word.eq_ignore_ascii_case(keyword))
+}
+
+/// Objects whose creation or plain drop cannot change a table's columns. Creating a
+/// function or trigger does not run it.
+const SQL_OBJECTS_WITHOUT_COLUMNS: &[&str] = &[
+    "function",
+    "procedure",
+    "trigger",
+    "sequence",
+    "extension",
+    "schema",
+    "type",
+];
+
+/// The index of the first word after the kind of a view (`VIEW` / `MATERIALIZED VIEW`,
+/// optionally `RECURSIVE`).
+fn sql_view_name_index(words: &[&str], mut index: usize) -> Option<usize> {
+    if sql_word_is(words, index, "recursive") {
+        index += 1;
+    }
+    if sql_word_is(words, index, "materialized") {
+        index += 1;
+    }
+    sql_word_is(words, index, "view").then_some(index + 1)
+}
+
+fn classify_sql_create(words: &[&str], effects: &mut Vec<SqlEffect>) {
+    let is = |index: usize, keyword: &str| sql_word_is(words, index, keyword);
+    let mut index = 1;
+    if is(index, "or") && is(index + 1, "replace") {
+        index += 2;
+    }
+    if is(index, "index") || (is(index, "unique") && is(index + 1, "index")) {
+        return;
+    }
+    while ["global", "local", "temporary", "temp", "unlogged"]
+        .iter()
+        .any(|modifier| is(index, modifier))
+    {
+        index += 1;
+    }
+    // A new table or view exists afterwards with columns we do not read.
+    let name_index = if is(index, "table") {
+        Some(index + 1)
+    } else {
+        sql_view_name_index(words, index)
+    };
+    if let Some(mut name_index) = name_index {
+        if is(name_index, "if") && is(name_index + 1, "not") && is(name_index + 2, "exists") {
+            name_index += 3;
+        }
+        match words
+            .get(name_index)
+            .and_then(|token| sql_table_name(token))
+        {
+            Some(name) => taint_names(vec![name], effects),
+            None => effects.push(SqlEffect::TaintAll),
+        }
+        return;
+    }
+    let object = words.get(index).map(|word| word.to_ascii_lowercase());
+    let without_columns = object
+        .as_deref()
+        .is_some_and(|object| SQL_OBJECTS_WITHOUT_COLUMNS.contains(&object))
+        || (is(index, "constraint") && is(index + 1, "trigger"));
+    if !without_columns {
+        effects.push(SqlEffect::TaintAll);
+    }
+}
+
+fn classify_sql_drop(words: &[&str], effects: &mut Vec<SqlEffect>) {
+    let is = |index: usize, keyword: &str| sql_word_is(words, index, keyword);
+    if is(1, "index") {
+        return;
+    }
+    let name_index = if is(1, "table") {
+        Some(2)
+    } else {
+        sql_view_name_index(words, 1)
+    };
+    let Some(mut index) = name_index else {
+        // `CASCADE` also drops what depends on the object, which can be a column.
+        let cascade = words
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case("cascade"));
+        let without_columns = words.get(1).is_some_and(|object| {
+            SQL_OBJECTS_WITHOUT_COLUMNS.contains(&object.to_ascii_lowercase().as_str())
+        });
+        if cascade || !without_columns {
+            effects.push(SqlEffect::TaintAll);
+        }
+        return;
+    };
+    if is(index, "if") && is(index + 1, "exists") {
+        index += 2;
+    }
+    let mut rest: Vec<&str> = words[index.min(words.len())..].to_vec();
+    if rest.last().is_some_and(|word| {
+        word.eq_ignore_ascii_case("cascade") || word.eq_ignore_ascii_case("restrict")
+    }) {
+        rest.pop();
+    }
+    let joined = rest.join(" ");
+    let names: Option<Vec<String>> = joined.split(',').map(sql_table_name).collect();
+    match names {
+        Some(names) if !names.is_empty() => taint_names(names, effects),
+        _ => effects.push(SqlEffect::TaintAll),
+    }
+}
+
+fn classify_sql_alter(words: &[&str], effects: &mut Vec<SqlEffect>) {
+    let is = |index: usize, keyword: &str| sql_word_is(words, index, keyword);
+    if is(1, "index") || is(1, "sequence") {
+        return;
+    }
+    let name_index = if is(1, "table") {
+        Some(2)
+    } else {
+        sql_view_name_index(words, 1)
+    };
+    let Some(mut index) = name_index else {
+        effects.push(SqlEffect::TaintAll);
+        return;
+    };
+    if is(index, "if") && is(index + 1, "exists") {
+        index += 2;
+    }
+    if is(index, "only") {
+        index += 1;
+    }
+    match words.get(index).and_then(|token| sql_table_name(token)) {
+        Some(name) => {
+            taint_names(vec![name], effects);
+            if words[index + 1..]
+                .iter()
+                .any(|word| word.eq_ignore_ascii_case("rename"))
+            {
+                effects.push(SqlEffect::SchemaOpen);
+            }
+        }
+        None => effects.push(SqlEffect::TaintAll),
     }
 }
 
@@ -2352,29 +3027,118 @@ impl<'pr> Visit<'pr> for LocalWrites<'pr, '_> {
     fn visit_singleton_class_node(&mut self, _node: &ruby_prism::SingletonClassNode<'pr>) {}
 }
 
-fn scan_local_writes<'pr, 'n>(def: &DefNode<'pr>, name: &'n str) -> LocalWrites<'pr, 'n> {
+fn scan_local_writes<'pr, 'n>(scope: Scope<'_, 'pr>, name: &'n str) -> LocalWrites<'pr, 'n> {
+    let mut scan = LocalWrites {
+        name,
+        writes: Vec::new(),
+        unresolvable: false,
+    };
+    match scope {
+        Scope::Def(def) => {
+            if let Some(parameters) = def.parameters() {
+                scan.visit(&parameters.as_node());
+            }
+            if let Some(body) = def.body() {
+                scan.visit(&body);
+            }
+        }
+        Scope::Script(statements) => scan.visit(&statements.as_node()),
+    }
+    scan
+}
+
+/// A parameter that the method never reassigns, mutates, or shadows.
+fn parameter_is_stable(def: &DefNode<'_>, name: &str) -> bool {
     let mut scan = LocalWrites {
         name,
         writes: Vec::new(),
         unresolvable: false,
     };
     if let Some(parameters) = def.parameters() {
-        scan.visit(&parameters.as_node());
+        for optional in parameters.optionals().iter() {
+            if let Some(optional) = optional.as_optional_parameter_node() {
+                scan.visit(&optional.value());
+            }
+        }
+        for keyword in parameters.keywords().iter() {
+            if let Some(keyword) = keyword.as_optional_keyword_parameter_node() {
+                scan.visit(&keyword.value());
+            }
+        }
     }
     if let Some(body) = def.body() {
         scan.visit(&body);
     }
-    scan
+    scan.writes.is_empty() && !scan.unresolvable
+}
+
+/// A copy of a literal that a parameter can be bound to.
+fn copy_literal<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    if let Some(literal) = node.as_string_node() {
+        return Some(literal.as_node());
+    }
+    if let Some(literal) = node.as_symbol_node() {
+        return Some(literal.as_node());
+    }
+    if let Some(literal) = node.as_true_node() {
+        return Some(literal.as_node());
+    }
+    if let Some(literal) = node.as_false_node() {
+        return Some(literal.as_node());
+    }
+    if let Some(literal) = node.as_nil_node() {
+        return Some(literal.as_node());
+    }
+    if let Some(literal) = node.as_integer_node() {
+        return Some(literal.as_node());
+    }
+    node.as_float_node().map(|literal| literal.as_node())
+}
+
+/// A copy of an option value for the shapes option checks look at; other values have no
+/// copy and are read as an unknown non-literal.
+fn copy_option_value<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    if let Some(value) = copy_literal(node) {
+        return Some(value);
+    }
+    if let Some(value) = node.as_hash_node() {
+        return Some(value.as_node());
+    }
+    if let Some(value) = node.as_array_node() {
+        return Some(value.as_node());
+    }
+    if let Some(value) = node.as_lambda_node() {
+        return Some(value.as_node());
+    }
+    node.as_interpolated_string_node()
+        .map(|value| value.as_node())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const NO_ROOT: &str = "/nonexistent-tyda-test-root";
+
     fn replay(sources: &[&str]) -> Schema {
+        replay_with(sources, &GemStatements::all())
+    }
+
+    fn replay_with(sources: &[&str], gems: &GemStatements) -> Schema {
         let mut schema = Schema::default();
+        let library = Library::empty();
+        let mut lookup = FileLookup::new(Path::new(NO_ROOT));
+        let path = Path::new(NO_ROOT).join("db/migrate/1_m.rb");
         for source in sources {
-            replay_source(source.as_bytes(), &mut schema);
+            let result = replay_file(
+                &path,
+                source.as_bytes(),
+                &library,
+                &mut lookup,
+                gems,
+                &mut schema,
+            );
+            assert!(result.is_ok());
         }
         schema
     }
@@ -2579,7 +3343,7 @@ mod tests {
         let leading = format!("{SQL_PLACEHOLDER}");
         assert_eq!(classify_sql(&leading), vec![SqlEffect::TaintAll]);
         assert_eq!(
-            classify_sql("CREATE FUNCTION f() RETURNS int"),
+            classify_sql("CREATE POLICY p ON posts USING (true)"),
             vec![SqlEffect::TaintAll]
         );
     }
@@ -2688,5 +3452,324 @@ mod tests {
         assert!(!schema.tables.contains_key("posts"));
         assert_eq!(ty(&schema, "articles", "title"), Some(Type::Untyped));
         assert_eq!(ty(&schema, "articles", "body"), Some(Type::String));
+    }
+
+    fn replay_project(files: &[(&str, &str)], gems: &GemStatements) -> Schema {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, content).expect("write");
+        }
+        let migrations = migration_files(&dir.path().join("db").join("migrate"));
+        replay_schema(dir.path(), &migrations, gems)
+    }
+
+    const CREATE_TABLES: (&str, &str) = (
+        "db/migrate/1_create.rb",
+        "class Create < ActiveRecord::Migration[7.1]\n  def change\n    create_table :posts do |t|\n      t.string :title\n      t.integer :size\n    end\n    create_table :users do |t|\n      t.string :name\n    end\n  end\nend\n",
+    );
+
+    #[test]
+    fn sql_statements_that_cannot_change_columns_are_no_ops() {
+        let harmless = [
+            "BEGIN; LOCK TABLE posts IN EXCLUSIVE MODE; SELECT setval('posts_id_seq'::regclass, id) FROM posts; COMMIT;",
+            "START TRANSACTION; SAVEPOINT a; ROLLBACK TO SAVEPOINT a; RELEASE SAVEPOINT a; END",
+            "ALTER INDEX index_a RENAME TO index_b; ALTER SEQUENCE posts_id_seq OWNED BY posts.id",
+            "CREATE SEQUENCE s; DROP SEQUENCE IF EXISTS s; CREATE EXTENSION IF NOT EXISTS citext",
+            "ANALYZE posts; VACUUM posts; REINDEX INDEX CONCURRENTLY idx; REFRESH MATERIALIZED VIEW CONCURRENTLY v",
+            "COMMENT ON COLUMN posts.title IS 'a; b'; GRANT SELECT ON posts TO reader; REVOKE ALL ON posts FROM x",
+            "CREATE OR REPLACE FUNCTION f() RETURNS trigger AS $BODY$ BEGIN DROP TABLE posts; RETURN NEW; END; $BODY$ LANGUAGE plpgsql",
+            "CREATE TRIGGER t BEFORE INSERT ON posts FOR EACH ROW EXECUTE PROCEDURE f(); DROP TRIGGER IF EXISTS t ON posts; DROP FUNCTION IF EXISTS f()",
+            "CREATE FUNCTION g() RETURNS int AS $$ SELECT 1; $$ LANGUAGE sql",
+            "UPDATE posts SET title = 'x; DROP TABLE posts' -- a comment; ALTER TABLE posts DROP title\n",
+            "/* ALTER TABLE posts DROP title; */ WITH ids AS (SELECT id FROM posts) DELETE FROM posts WHERE id IN (SELECT id FROM ids)",
+        ];
+        for sql in harmless {
+            assert!(classify_sql(sql).is_empty(), "{sql}");
+        }
+        assert_eq!(
+            classify_sql("WITH a AS (SELECT 1) SELECT * INTO copied FROM a"),
+            vec![SqlEffect::SchemaOpen]
+        );
+    }
+
+    #[test]
+    fn sql_views_and_cascades() {
+        let tables = |names: &[&str]| {
+            vec![SqlEffect::TaintTables(
+                names.iter().map(|name| name.to_string()).collect(),
+            )]
+        };
+        assert_eq!(
+            classify_sql("CREATE OR REPLACE MATERIALIZED VIEW stats AS SELECT 1"),
+            tables(&["stats"])
+        );
+        assert_eq!(
+            classify_sql("CREATE VIEW IF NOT EXISTS v AS SELECT 1"),
+            tables(&["v"])
+        );
+        assert_eq!(
+            classify_sql("DROP MATERIALIZED VIEW IF EXISTS stats CASCADE"),
+            tables(&["stats"])
+        );
+        assert_eq!(
+            classify_sql("ALTER VIEW v RENAME TO w"),
+            vec![
+                SqlEffect::TaintTables(vec!["v".to_string()]),
+                SqlEffect::SchemaOpen
+            ]
+        );
+        for sql in [
+            "DO $$ BEGIN EXECUTE 'ALTER TABLE posts DROP title'; END $$",
+            "DROP FUNCTION f() CASCADE",
+            "DROP TYPE mood CASCADE",
+            "DROP POLICY p ON posts",
+            "ALTER TYPE mood RENAME TO feeling",
+        ] {
+            assert_eq!(classify_sql(sql), vec![SqlEffect::TaintAll], "{sql}");
+        }
+        // A quote that never closes does not hide the statement after it.
+        assert_eq!(
+            classify_sql("UPDATE a SET b = 'x; ALTER TABLE posts ADD c int"),
+            vec![SqlEffect::TaintTables(vec!["posts".to_string()])]
+        );
+    }
+
+    #[test]
+    fn included_module_helpers_run_with_bound_arguments() {
+        let helpers = "module Shop\n  module MigrationHelpers\n    include Shop::Columns\n\n    def widen(table, column, type = :bigint, null: true)\n      change_column table, column, type, null: null\n    end\n\n    private\n\n    def touch_index(table_name)\n      add_index table_name, :id\n    end\n  end\nend\n";
+        let columns = "module Shop\n  module Columns\n    def add_flag(table, name)\n      add_column table, name, :boolean, null: false, default: false\n    end\n  end\nend\n";
+        let migration = "require Rails.root.join('lib', 'shop', 'migration_helpers')\n\nclass Widen < ActiveRecord::Migration[7.1]\n  include Shop::MigrationHelpers\n\n  def up\n    widen :posts, :size\n    widen 'users', :name, :text, null: false\n    touch_index :posts\n    add_flag :posts, :hidden\n  end\nend\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("lib/shop/migration_helpers.rb", helpers),
+                ("app/models/concerns/shop/columns.rb", columns),
+                ("db/migrate/2_widen.rb", migration),
+            ],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "size"), Some(Type::Integer));
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+        assert!(!schema.tables["posts"].open);
+        let name = column(&schema, "users", "name").expect("name");
+        assert_eq!(name.ty, Type::String);
+        assert!(name.not_null);
+        let hidden = column(&schema, "posts", "hidden").expect("hidden");
+        assert_eq!(hidden.ty, Type::Bool);
+        assert!(!schema.open);
+    }
+
+    #[test]
+    fn included_module_lookup_follows_ruby_order() {
+        let first = "module First\n  def run_it\n    add_column :posts, :a, :integer\n  end\nend\n";
+        let second =
+            "module Second\n  def run_it\n    add_column :posts, :a, :string\n  end\nend\n";
+        let later_include_wins = "class M < ActiveRecord::Migration[7.1]\n  include First\n  include Second\n  def change\n    run_it\n  end\nend\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("lib/first.rb", first),
+                ("lib/second.rb", second),
+                ("db/migrate/2_m.rb", later_include_wins),
+            ],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "a"), Some(Type::String));
+
+        let class_wins = "class M < ActiveRecord::Migration[7.1]\n  include First\n  def change\n    run_it\n  end\n  def run_it\n    add_column :posts, :a, :text\n  end\nend\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("lib/first.rb", first),
+                ("db/migrate/2_m.rb", class_wins),
+            ],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "a"), Some(Type::String));
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+
+        // `Missing` may define `run_it` too, and it comes first in the lookup.
+        let hidden = "class M < ActiveRecord::Migration[7.1]\n  include First\n  include Missing\n  def change\n    run_it\n  end\nend\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("lib/first.rb", first),
+                ("db/migrate/2_m.rb", hidden),
+            ],
+            &GemStatements::all(),
+        );
+        assert!(schema.open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped));
+    }
+
+    #[test]
+    fn modules_are_accepted_only_when_the_file_defines_them() {
+        let wrong_name = "module Other\n  def helper\n  end\nend\n";
+        let opaque =
+            "module Concern\n  included do\n    def helper; end\n  end\n  def helper\n  end\nend\n";
+        let migration = |module: &str| {
+            format!(
+                "class M < ActiveRecord::Migration[7.1]\n  include {module}\n  def change\n    helper\n  end\nend\n"
+            )
+        };
+        for (path, source, module) in [
+            ("lib/concern.rb", wrong_name, "Concern"),
+            ("lib/concern.rb", opaque, "Concern"),
+        ] {
+            let schema = replay_project(
+                &[
+                    CREATE_TABLES,
+                    (path, source),
+                    ("db/migrate/2_m.rb", migration(module).as_str()),
+                ],
+                &GemStatements::all(),
+            );
+            assert!(schema.open, "{source}");
+            assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped));
+        }
+
+        let local = "class M < ActiveRecord::Migration[7.1]\n  module Local\n    def helper\n      add_column :posts, :b, :integer\n    end\n  end\n  include Local\n  def change\n    helper\n  end\nend\n";
+        let schema = replay_project(
+            &[CREATE_TABLES, ("db/migrate/2_m.rb", local)],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "b"), Some(Type::Integer));
+        assert!(!schema.open);
+    }
+
+    #[test]
+    fn unbound_parameters_keep_computed_names() {
+        let reassigned = "class M < ActiveRecord::Migration[7.1]\n  def change\n    helper :users, :name\n  end\n  def helper(table, column)\n    table = table.to_s + '_archive'\n    change_column table, column, :integer\n  end\nend\n";
+        let schema = replay(&[CREATE_TABLES.1, reassigned]);
+        // The table is computed, so every table with a `name` column may have changed.
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::Untyped));
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+
+        let splat = "class M < ActiveRecord::Migration[7.1]\n  def change\n    helper(*ARGS)\n  end\n  def helper(table, column)\n    remove_column table, column\n  end\nend\n";
+        let schema = replay(&[CREATE_TABLES.1, splat]);
+        assert!(schema.tables["posts"].open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped));
+
+        let shadowed = "class M < ActiveRecord::Migration[7.1]\n  def change\n    helper :posts\n  end\n  def helper(table)\n    [:users].each { |table| change_column table, :name, :integer }\n  end\nend\n";
+        let schema = replay(&[CREATE_TABLES.1, shadowed]);
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::Untyped));
+
+        let sql = "class M < ActiveRecord::Migration[7.1]\n  def change\n    retype 'posts', 'size'\n  end\n  def retype(table, column)\n    execute \"ALTER TABLE #{table} ALTER COLUMN #{column} TYPE bigint\"\n  end\nend\n";
+        let schema = replay(&[CREATE_TABLES.1, sql]);
+        assert_eq!(ty(&schema, "posts", "size"), Some(Type::Untyped));
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::String));
+        assert!(!schema.open);
+    }
+
+    #[test]
+    fn scenic_view_statements_touch_only_their_view() {
+        let views = "class V < ActiveRecord::Migration[7.1]\n  def change\n    create_view :stats, materialized: true\n    update_view :posts, version: 2\n    drop_view :users\n  end\nend\n";
+        let schema = replay(&[CREATE_TABLES.1, views]);
+        assert!(!schema.open);
+        assert!(schema.tables["stats"].open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped));
+        assert!(!schema.tables.contains_key("users"));
+
+        let schema = replay_with(&[CREATE_TABLES.1, views], &GemStatements::none());
+        assert!(schema.open);
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::Untyped));
+    }
+
+    #[test]
+    fn with_options_gives_default_options() {
+        let schema = replay(&[&migration(
+            "    create_table :posts do |t|\n      t.string :a\n    end\n    with_options null: false do\n      add_column :posts, :b, :string\n      add_column :posts, :c, :string, null: true\n      remove_index :posts, :a, if_exists: true\n    end\n    with_options(array: true) do |o|\n      o.add_column :posts, :d, :string\n      add_column :posts, :e, :string\n    end\n    with_options OPTIONS do\n      add_column :posts, :f, :string\n    end",
+        )]);
+        assert!(column(&schema, "posts", "b").is_some_and(|b| b.not_null && b.ty == Type::String));
+        assert!(column(&schema, "posts", "c").is_some_and(|c| !c.not_null));
+        assert_eq!(
+            ty(&schema, "posts", "d"),
+            Some(Type::Array(Some(Box::new(Type::String))))
+        );
+        assert_eq!(ty(&schema, "posts", "e"), Some(Type::String));
+        let f = column(&schema, "posts", "f").expect("f");
+        assert_eq!(f.ty, Type::Untyped);
+        assert!(!f.not_null);
+        assert_eq!(ty(&schema, "posts", "a"), Some(Type::String));
+        assert!(!schema.open);
+    }
+
+    #[test]
+    fn loaded_scripts_run_with_the_same_rules() {
+        let migration = |path: &str| {
+            format!(
+                "class M < ActiveRecord::Migration[7.1]\n  def up\n    load Rails.root.join('db', 'seeds', '{path}')\n  end\nend\n"
+            )
+        };
+        let seed = "%w(a b).each do |name|\n  Role.find_or_create_by(name: name)\nend\n";
+        let ddl = "ActiveRecord::Base.connection.execute('ALTER TABLE posts DROP COLUMN title')\n";
+        let unknown = "seed_everything\n";
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("db/seeds/roles.rb", seed),
+                ("db/migrate/2_m.rb", migration("roles.rb").as_str()),
+            ],
+            &GemStatements::all(),
+        );
+        assert!(!schema.open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+
+        let schema = replay_project(
+            &[
+                CREATE_TABLES,
+                ("db/seeds/ddl.rb", ddl),
+                ("db/migrate/2_m.rb", migration("ddl.rb").as_str()),
+            ],
+            &GemStatements::all(),
+        );
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::Untyped));
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::String));
+
+        for (files, name) in [
+            (vec![("db/seeds/unknown.rb", unknown)], "unknown.rb"),
+            (vec![], "missing.rb"),
+        ] {
+            let source = migration(name);
+            let mut files = files;
+            files.push(CREATE_TABLES);
+            files.push(("db/migrate/2_m.rb", source.as_str()));
+            let schema = replay_project(&files, &GemStatements::all());
+            assert!(schema.open, "{name}");
+            assert_eq!(ty(&schema, "users", "name"), Some(Type::Untyped));
+        }
+    }
+
+    #[test]
+    fn a_splatted_literal_array_passes_its_elements() {
+        let schema = replay(&[
+            CREATE_TABLES.1,
+            &migration("    remove_columns :posts, *%i[title size], type: :string"),
+        ]);
+        assert!(!schema.tables["posts"].open);
+        assert_eq!(ty(&schema, "posts", "title"), None);
+        assert_eq!(ty(&schema, "posts", "size"), None);
+        assert_eq!(ty(&schema, "users", "name"), Some(Type::String));
+
+        let schema = replay(&[
+            CREATE_TABLES.1,
+            &migration("    remove_columns :posts, *COLUMNS"),
+        ]);
+        assert!(schema.open);
+    }
+
+    #[test]
+    fn process_exits_and_transaction_checks_are_harmless_but_super_is_not() {
+        let schema = replay(&[
+            CREATE_TABLES.1,
+            &migration("    abort 'stop' if transaction_open?\n    exit 1 if ENV['X']"),
+        ]);
+        assert!(!schema.open);
+        assert_eq!(ty(&schema, "posts", "title"), Some(Type::String));
+
+        let schema = replay(&[CREATE_TABLES.1, &migration("    super")]);
+        assert!(schema.open);
     }
 }

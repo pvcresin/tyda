@@ -941,3 +941,280 @@ class Post < ApplicationRecord
   def a: -> Integer?
 end
 ```
+
+## Run helpers from a module the migration includes
+
+### update
+
+`db/migrate/1_create_tables.rb`
+
+```ruby
+class CreateTables < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.integer :size
+    end
+    create_table :users do |t|
+      t.string :name
+    end
+  end
+end
+```
+
+`lib/shop/migration_helpers.rb`
+
+```ruby
+module Shop
+  module MigrationHelpers
+    def widen_column(table, column, type = :bigint)
+      if transaction_open?
+        raise 'widen_column can not run inside a transaction'
+      end
+
+      change_column table, column, type
+    end
+  end
+end
+```
+
+`db/migrate/2_widen_sizes.rb`
+
+```ruby
+require Rails.root.join('lib', 'shop', 'migration_helpers')
+
+class WidenSizes < ActiveRecord::Migration[7.1]
+  include Shop::MigrationHelpers
+
+  def up
+    widen_column :posts, :size, :string
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = size
+end
+
+class User < ApplicationRecord
+  def a = name
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> String?
+end
+
+class User < ApplicationRecord
+  def a: -> String?
+end
+```
+
+## Leave every table untyped after a helper whose module cannot be found
+
+### update
+
+`db/migrate/1_create_posts.rb`
+
+```ruby
+class CreatePosts < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.string :title
+    end
+  end
+end
+```
+
+`db/migrate/2_rework_posts.rb`
+
+```ruby
+class ReworkPosts < ActiveRecord::Migration[7.1]
+  include Vendor::MigrationTools
+
+  def up
+    rework :posts
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = title
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> untyped
+end
+```
+
+## Keep other tables when a scenic view is created
+
+### update
+
+`Gemfile`
+
+```ruby
+source "https://rubygems.org"
+gem "rails"
+gem "scenic"
+```
+
+`db/migrate/1_create_posts.rb`
+
+```ruby
+class CreatePosts < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.string :title
+    end
+  end
+end
+```
+
+`db/migrate/2_create_post_stats.rb`
+
+```ruby
+class CreatePostStats < ActiveRecord::Migration[7.1]
+  def change
+    create_view :post_stats, materialized: true
+    add_index :post_stats, :post_id, unique: true
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = title
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> String?
+end
+```
+
+## Keep types after SQL that cannot change columns
+
+### update
+
+`db/migrate/1_create_posts.rb`
+
+```ruby
+class CreatePosts < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.string :title
+    end
+  end
+end
+```
+
+`db/migrate/2_fix_sequence.rb`
+
+```ruby
+class FixSequence < ActiveRecord::Migration[7.1]
+  def up
+    execute <<~SQL.squish
+      BEGIN;
+      LOCK TABLE posts IN EXCLUSIVE MODE;
+      SELECT setval('posts_id_seq'::regclass, id) FROM posts ORDER BY id DESC LIMIT 1;
+      COMMIT;
+    SQL
+    execute 'ALTER INDEX index_posts_on_title RENAME TO index_posts_title'
+    execute <<~SQL
+      CREATE OR REPLACE FUNCTION touch_title() RETURNS trigger AS $$
+      BEGIN
+        NEW.title := lower(NEW.title);
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql;
+    SQL
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = title
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> String?
+end
+```
+
+## Apply with_options defaults to the statements in its block
+
+### update
+
+`db/migrate/1_create_posts.rb`
+
+```ruby
+class CreatePosts < ActiveRecord::Migration[7.1]
+  def change
+    create_table :posts do |t|
+      t.string :title
+    end
+    with_options null: false do
+      add_column :posts, :slug, :string
+      add_column :posts, :summary, :text, null: true
+    end
+  end
+end
+```
+
+```ruby
+class ApplicationRecord; end
+
+class Post < ApplicationRecord
+  def a = slug
+  def b = summary
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord
+end
+
+class Post < ApplicationRecord
+  def a: -> String
+  def b: -> String?
+end
+```
