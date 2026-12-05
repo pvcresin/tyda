@@ -10201,6 +10201,8 @@ impl TypeRegistry {
             return;
         }
         for (class_name, method_name) in voids {
+            // Callers read the `void` whatever they pass.
+            self.forget_param_dependent_return(&class_name, method_name, false);
             self.update_method_return_type_variant(&class_name, &method_name, false, Type::Void);
         }
         self.invalidate_resolve_cache();

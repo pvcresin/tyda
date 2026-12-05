@@ -123,6 +123,32 @@ class Member < ApplicationRecord
 end
 ```
 
+## A caller passing an unknown argument sees void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_picked(items) = items.select { |item| item.ok? }
+  def pick(items) = set_picked(items)
+
+  def pick_and_count(items)
+    set_picked(items)
+    1
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_picked: (untyped items) -> void
+  def pick: (untyped items) -> void
+  def pick_and_count: (untyped items) -> 1
+end
+```
+
 ## A set_ method calling another file keeps its type
 
 ### update
