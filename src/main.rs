@@ -1162,7 +1162,7 @@ fn run_cli(
             eprintln!("coverage accumulator was not initialized");
             std::process::exit(1);
         };
-        coverage.resolve_constant_references(&workspace_rbs);
+        coverage.resolve_references(&workspace_rbs, Some(&pool));
         coverage.add_declarations(&workspace_rbs);
         let report = coverage.report(total_files);
         match serde_json::to_writer_pretty(&mut stdout, &report) {

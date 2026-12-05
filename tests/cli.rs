@@ -1008,6 +1008,82 @@ fn coverage_by_kind(source: &str) -> serde_json::Value {
     report["by_kind"].clone()
 }
 
+fn coverage_by_kind_of_files(files: &[(&str, &str)]) -> serde_json::Value {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (name, source) in files {
+        fs::write(dir.path().join(name), source).expect("failed to write");
+    }
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    report["by_kind"].clone()
+}
+
+#[test]
+fn coverage_counts_calls_to_later_methods_with_their_resolved_return() {
+    // `state` and `build_state` are defined after their calls, and no walk of `run` sees their
+    // returns. Hover shows `String` for each call, so coverage counts them as typed.
+    let by_kind = coverage_by_kind(concat!(
+        "class Worker\n",
+        "  def run\n",
+        "    state.size\n",
+        "  end\n",
+        "\n",
+        "  def state\n",
+        "    @state ||= build_state\n",
+        "  end\n",
+        "\n",
+        "  def build_state\n",
+        "    \"ready\"\n",
+        "  end\n",
+        "end\n",
+    ));
+    for kind in ["value", "method_call"] {
+        assert_eq!(by_kind[kind]["typed"], by_kind[kind]["total"], "{by_kind}");
+    }
+    assert_eq!(by_kind["method_call"]["total"], 3);
+}
+
+#[test]
+fn coverage_counts_cross_file_calls_with_their_resolved_return() {
+    let by_kind = coverage_by_kind_of_files(&[
+        (
+            "a.rb",
+            "class Caller\n  def run\n    Helper.new.name\n  end\nend\n",
+        ),
+        (
+            "b.rb",
+            "class Helper\n  def name\n    \"helper\"\n  end\nend\n",
+        ),
+    ]);
+    assert_eq!(by_kind["method_call"]["total"], 2);
+    assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
+}
+
+#[test]
+fn coverage_keeps_calls_on_unknown_results_below_typed() {
+    // `@payload` is never written, so `payload` stays `untyped` and the call on it unknown.
+    let by_kind = coverage_by_kind(concat!(
+        "class Worker\n",
+        "  def run\n",
+        "    payload.size\n",
+        "  end\n",
+        "\n",
+        "  def payload\n",
+        "    @payload\n",
+        "  end\n",
+        "end\n",
+    ));
+    assert_eq!(by_kind["method_call"]["typed"], 0, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["untyped"], 1, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["unknown"], 1, "{by_kind}");
+}
+
 #[test]
 fn coverage_walks_blocks_chained_on_deferred_receivers() {
     let by_kind = coverage_by_kind(concat!(

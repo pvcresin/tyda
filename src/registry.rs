@@ -11664,7 +11664,7 @@ impl TypeRegistry {
         self.resolve_deferred_refs_for_context(class_name, singleton_context, &ty)
     }
 
-    fn type_needs_deferred_resolution(ty: &Type) -> bool {
+    pub(crate) fn type_needs_deferred_resolution(ty: &Type) -> bool {
         Self::type_needs_deferred_resolution_depth(ty, 0)
     }
 
