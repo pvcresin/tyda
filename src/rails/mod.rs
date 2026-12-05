@@ -1,4 +1,5 @@
 pub mod inflector;
+mod migrations;
 mod model_tables;
 pub mod parameters;
 pub mod project;

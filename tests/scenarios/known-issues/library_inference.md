@@ -134,6 +134,28 @@ class Cl
 end
 ```
 
+## A hash with unknown keys merged with a literal keeps the unknown keys
+
+### update
+
+```ruby
+class Headers
+  # @rbs () -> Hash[untyped, untyped]
+  def raw = {}
+
+  def masked = raw.merge("k" => "x")
+end
+```
+
+### result
+
+```rbs
+class Headers
+  def raw: -> Hash[untyped, untyped]
+  def masked: -> Hash[untyped, untyped]
+end
+```
+
 ## Splat of a union of arrays spreads the elements
 
 ### update
@@ -190,6 +212,44 @@ class Validator
   def self.rules: -> Hash[untyped, Array[Rule]]
   def self.rule: (Array[String] keys) -> Array[String]
   def self.validate!: (untyped key) -> Array[Rule]
+end
+```
+
+## Arithmetic on a Float or Integer receiver does not pick the Complex overload
+
+### update
+
+```ruby
+class A
+  def hours = rand > 0.5 ? 1.5 : nil
+  def a = (hours || 0) * 3 / 100
+end
+```
+
+### result
+
+```rbs
+class A
+  def hours: -> Float?
+  def a: -> (Float | Integer)
+end
+```
+
+## Rational times an Integer is Rational
+
+### update
+
+```ruby
+class A
+  def a = Rational(1, 2) * 2
+end
+```
+
+### result
+
+```rbs
+class A
+  def a: -> Rational
 end
 ```
 

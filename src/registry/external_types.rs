@@ -702,6 +702,24 @@ impl TypeRegistry {
             if src_cold.has_dynamic_method_surface {
                 data.cold_mut().has_dynamic_method_surface = true;
             }
+            if src_cold.opening_mixin_hooks != 0 {
+                data.cold_mut().opening_mixin_hooks |= src_cold.opening_mixin_hooks;
+            }
+            for entry in &src_cold.deferred_constant_mixins {
+                if !data.cold().deferred_constant_mixins.contains(entry) {
+                    data.cold_mut().deferred_constant_mixins.push(entry.clone());
+                }
+            }
+            for name in &src_cold.unresolved_class_macro_calls {
+                if !data.cold().unresolved_class_macro_calls.contains(name) {
+                    data.cold_mut().unresolved_class_macro_calls.push(*name);
+                }
+            }
+            for entry in &src_cold.macro_surface_facts {
+                if !data.cold().macro_surface_facts.contains(entry) {
+                    data.cold_mut().macro_surface_facts.push(entry.clone());
+                }
+            }
             for entry in &src_cold.macro_forwarded_params {
                 if !data.cold().macro_forwarded_params.contains(entry) {
                     data.cold_mut().macro_forwarded_params.push(entry.clone());
@@ -751,14 +769,23 @@ impl TypeRegistry {
             // A method from source (`belongs_to :user`, `enum :status`, a `def`) replaces the
             // schema column or foreign-key reader it redefines. A source method whose return is
             // unknown (`def name = super || ""` before the column is visible) keeps the column
-            // reader, which describes the same attribute with a type.
+            // reader, which describes the same attribute with a type. A column a DSL replaced
+            // (`serialize :settings`) takes its untyped accessors from the source.
+            let column_replaced = rbs_data
+                .cold()
+                .replaced_column_accessors
+                .iter()
+                .any(|column| {
+                    let name = method.name.as_str();
+                    name == column.as_str() || name.strip_suffix('=') == Some(column.as_str())
+                });
             let generated_slot =
                 data.method_index
                     .get(method.name.as_str())
                     .and_then(|slots| slots.get(method.is_singleton))
                     .filter(|&idx| {
                         !method.origin.is_rbs_file_source()
-                            && !matches!(method.raw_return_type, Type::Untyped)
+                            && (column_replaced || !matches!(method.raw_return_type, Type::Untyped))
                             && data.methods.get(idx).is_some_and(|existing| {
                                 existing.origin == MethodOrigin::SyntheticDsl
                             })
@@ -782,6 +809,12 @@ impl TypeRegistry {
         for (method_key, file_path) in shared_method_file_paths {
             data.method_file_paths
                 .insert_if_absent(method_key, file_path);
+        }
+        for column in &rbs_data.cold().replaced_column_accessors {
+            if !data.cold().replaced_column_accessors.contains(column) {
+                data.cold_mut().replaced_column_accessors.push(*column);
+            }
+            data.replace_generated_column_accessor(column.as_str());
         }
         // merge visibility overrides with AddIfAbsent too (never overwrite existing entries).
         for (key, visibility) in &rbs_data.cold().method_visibility {

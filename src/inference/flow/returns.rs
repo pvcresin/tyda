@@ -249,6 +249,7 @@ impl<'a> InferenceEngine<'a> {
         let ProcessedStatement {
             deferred_effect,
             value,
+            stored_reader,
             ..
         } = self.process_statement_keeping_read_facts(class_name, node, parse_result, scope);
         // Inferring `x = f(x)` again would read the `x` it just wrote. In a loop or block that
@@ -269,10 +270,7 @@ impl<'a> InferenceEngine<'a> {
             Some(ty) => ty,
             None => self.infer_node_type(class_name, node, parse_result, scope),
         };
-        if let Some(effect) = deferred_effect {
-            scope.apply_self_fact_effect(&effect);
-        }
-        self.apply_self_call_non_nil_facts(class_name, node, scope);
+        self.finish_statement_self_facts(class_name, node, deferred_effect, stored_reader, scope);
         ty
     }
 

@@ -32,92 +32,57 @@ impl<'a> InferenceEngine<'a> {
         let Some(body) = def_node.body() else {
             return;
         };
-        self.collect_plain_mixin_hook_mixins_from_node(
-            class_name,
-            &body,
-            hook_kind,
-            base_param,
-            parse_result,
-        );
-    }
-
-    fn collect_plain_mixin_hook_mixins_from_node(
-        &mut self,
-        class_name: &str,
-        node: &Node<'_>,
-        hook_kind: MixinKind,
-        base_param: &str,
-        parse_result: &ParseResult<'_>,
-    ) {
-        match node {
-            Node::StatementsNode { .. } => {
-                let statements = node.as_statements_node().expect("must be StatementsNode");
-                for stmt in statements.body().iter() {
-                    self.collect_plain_mixin_hook_mixins_from_node(
-                        class_name,
-                        &stmt,
-                        hook_kind.clone(),
-                        base_param,
-                        parse_result,
-                    );
-                }
-            }
-            Node::CallNode { .. } => {
-                let call = node.as_call_node().expect("must be CallNode");
-                self.collect_plain_mixin_hook_mixin_call(
+        let mut scan = method_surface::MixinHookScan::new(base_param);
+        ruby_prism::Visit::visit(&mut scan, &body);
+        let mut opens_base = scan.opens_base || scan.too_deep;
+        for node in &scan.mixin_calls {
+            if let Some(call) = node.as_call_node() {
+                opens_base |= !self.collect_plain_mixin_hook_mixin_call(
                     class_name,
                     &call,
-                    hook_kind,
-                    base_param,
+                    &hook_kind,
                     parse_result,
                 );
             }
-            Node::IfNode { .. }
-            | Node::UnlessNode { .. }
-            | Node::BeginNode { .. }
-            | Node::CaseNode { .. }
-            | Node::CaseMatchNode { .. } => {
-                for statements in Self::class_body_branch_statement_nodes(node) {
-                    self.collect_plain_mixin_hook_mixins_from_node(
-                        class_name,
-                        &statements.as_node(),
-                        hook_kind.clone(),
-                        base_param,
-                        parse_result,
-                    );
-                }
-            }
-            _ => {}
+        }
+        if opens_base {
+            self.registry
+                .mark_mixin_hook_opens_base(class_name, &hook_kind);
         }
     }
 
+    /// Records `base.include M` (or `base.send(:include, M)`) from a mixin hook. Returns
+    /// false when a module argument is not a static constant.
     fn collect_plain_mixin_hook_mixin_call(
         &mut self,
         class_name: &str,
         call: &ruby_prism::CallNode<'_>,
-        hook_kind: MixinKind,
-        base_param: &str,
+        hook_kind: &MixinKind,
         parse_result: &ParseResult<'_>,
-    ) {
-        let method_name = String::from_utf8_lossy(call.name().as_slice());
-        let kind = match method_name.as_ref() {
-            "include" => MixinKind::Include,
-            "extend" => MixinKind::Extend,
-            "prepend" => MixinKind::Prepend,
-            _ => return,
+    ) -> bool {
+        let Some(kind) = method_surface::dispatched_method_name(call)
+            .as_deref()
+            .and_then(method_surface::mixin_kind_named)
+        else {
+            return false;
         };
-        let Some(receiver) = call.receiver() else {
-            return;
-        };
-        if !Self::node_is_local_variable_named(&receiver, base_param) {
-            return;
-        }
         let Some(args) = call.arguments() else {
-            return;
+            return true;
         };
-        for arg in args.arguments().iter() {
-            let module_name = self.resolve_constant_path(&arg, parse_result);
+        let mut all_static = true;
+        for arg in args
+            .arguments()
+            .iter()
+            .skip(method_surface::mixin_argument_offset(call))
+        {
+            // `base.extend self` mixes in the module that defines the hook.
+            let module_name = if matches!(arg, Node::SelfNode { .. }) {
+                class_name.to_string()
+            } else {
+                self.resolve_constant_path(&arg, parse_result)
+            };
             if module_name == "Unknown" {
+                all_static = false;
                 continue;
             }
             self.record_reference(&module_name);
@@ -128,11 +93,7 @@ impl<'a> InferenceEngine<'a> {
                 kind.clone(),
             );
         }
-    }
-
-    fn node_is_local_variable_named(node: &Node<'_>, name: &str) -> bool {
-        node.as_local_variable_read_node()
-            .is_some_and(|read| String::from_utf8_lossy(read.name().as_slice()).as_ref() == name)
+        all_static
     }
 
     pub(in crate::inference) fn collect_initialize_param_passthroughs(

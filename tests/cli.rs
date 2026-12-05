@@ -959,6 +959,43 @@ fn coverage_includes_arguments_of_unresolved_receiver_calls() {
 }
 
 #[test]
+fn coverage_counts_methods_a_source_dsl_call_declares() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let rb_file = dir.path().join("delegators.rb");
+    fs::write(
+        &rb_file,
+        concat!(
+            "require \"forwardable\"\n",
+            "class Basket\n",
+            "  extend Forwardable\n",
+            "  def_delegators :items, :size\n",
+            "  def items = [1, 2]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write");
+
+    let rbs = tyda_bin()
+        .arg(rb_file.to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    let rbs = String::from_utf8_lossy(&rbs.stdout).into_owned();
+    assert!(rbs.contains("def size: -> Integer"), "{rbs}");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(rb_file.to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // `items` and the delegated `size`: both are printed, so both are declarations.
+    assert_eq!(report["by_kind"]["method_return"]["total"], 2);
+    assert_eq!(report["by_kind"]["method_return"]["typed"], 2);
+}
+
+#[test]
 fn coverage_walks_blocks_chained_on_untyped_receivers() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("untyped_chain.rb");
@@ -1140,6 +1177,41 @@ fn coverage_resolves_cross_file_references_after_workspace_merge() {
             .as_u64()
             .is_some_and(|count| count > 0),
         "a method call resolved through the workspace should be typed: {report}"
+    );
+}
+
+#[test]
+fn coverage_keeps_a_mixin_call_on_a_class_from_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("base.rb"),
+        "module Greeting\n  def hi = 1\nend\n\nclass Base\nend\n",
+    )
+    .expect("failed to write base");
+    fs::write(dir.path().join("setup.rb"), "Base.include Greeting\n")
+        .expect("failed to write setup");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // The receiver and the argument in setup.rb stay reference sites.
+    assert_eq!(
+        report["by_kind"]["constant_reference"]["total"], 3,
+        "{report}"
+    );
+    assert_eq!(report["by_kind"]["constant_reference"]["typed"], 3);
+
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let rbs = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        rbs.contains("class Base\n  include Greeting\nend"),
+        "the mixin is still applied: {rbs}"
     );
 }
 
@@ -1668,6 +1740,384 @@ fn known_issue_setter_call_on_a_parameter_does_not_reach_the_ivar() {
     );
 }
 
+/// Writes a Rails project whose `imports` table has four text columns, and returns the
+/// rendered RBS for `app/` with the generated accessors included.
+fn render_import_model(model_body: &str) -> String {
+    render_import_model_with_files(model_body, &[])
+}
+
+fn render_import_model_with_files(model_body: &str, files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, source) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("failed to create dir");
+        fs::write(path, source).expect("failed to write file");
+    }
+    fs::create_dir_all(dir.path().join("config")).expect("failed to create config");
+    fs::create_dir_all(dir.path().join("db")).expect("failed to create db");
+    fs::create_dir_all(dir.path().join("app/models")).expect("failed to create app/models");
+    fs::write(
+        dir.path().join("config/application.rb"),
+        "module Dummy; class Application; end; end\n",
+    )
+    .expect("failed to write application.rb");
+    fs::write(
+        dir.path().join("db/schema.rb"),
+        concat!(
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+            "  create_table \"imports\", force: :cascade do |t|\n",
+            "    t.text \"settings\"\n",
+            "    t.text \"options\"\n",
+            "    t.text \"avatar\"\n",
+            "    t.text \"note\"\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write schema.rb");
+    fs::write(
+        dir.path().join("app/models/import.rb"),
+        format!(
+            "class ApplicationRecord < ActiveRecord::Base; end\nclass Import < ApplicationRecord\n{model_body}end\n"
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().join("app").to_str().unwrap())
+        .arg("--include-synthetic-dsl-methods")
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn replaced_column_accessors_do_not_read_the_schema_column_type() {
+    let stdout = render_import_model(concat!(
+        "  serialize :settings\n",
+        "  mount_uploader :avatar, AvatarUploader\n",
+        "  def a = settings\n",
+        "  def b = avatar\n",
+        "  def c = note\n",
+    ));
+    for line in [
+        "  def settings: -> untyped\n",
+        "  def settings=: (untyped settings) -> untyped\n",
+        "  def avatar: -> untyped\n",
+        "  def a: -> untyped\n",
+        "  def b: -> untyped\n",
+        "  def c: -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn concern_macros_replace_only_columns_they_may_define() {
+    let concern = concat!(
+        "module Columns\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def sanitizes(*attrs)\n",
+        "      before_validation { attrs.each { |attr| public_send(attr) } }\n",
+        "      validates_each(*attrs) { |record, attr, value| }\n",
+        "    end\n",
+        "    def mounts(*names) = mount_through(*names)\n",
+        "    def mount_through(*names) = mount_uploader(*names)\n",
+        "    def defines(name) = define_method(name) { 1 }\n",
+        "    def tracks(*names) = track_changes(*names)\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Columns\n",
+            "  sanitizes :note\n",
+            "  mounts :avatar\n",
+            "  defines :options\n",
+            "  tracks :settings\n",
+        ),
+        &[("app/models/concerns/columns.rb", concern)],
+    );
+    for line in [
+        "  def note: -> String?\n",
+        "  def note=: (String? note) -> String?\n",
+        "  def avatar: -> untyped\n",
+        "  def avatar=: (untyped avatar) -> untyped\n",
+        "  def options=: (untyped options) -> untyped\n",
+        "  def settings: -> untyped\n",
+        "  def settings=: (untyped settings) -> untyped\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn concern_macro_replaces_only_the_column_bound_to_a_defining_parameter() {
+    let concern = concat!(
+        "module Durations\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def duration_reader(virtual_attribute, source_attribute)\n",
+        "      define_method(virtual_attribute) { format_duration(source_attribute) }\n",
+        "    end\n",
+        "    def duration_writer(virtual_attribute, source_attribute, parameters = {})\n",
+        "      duration_reader(virtual_attribute, source_attribute)\n",
+        "      define_method(\"#{virtual_attribute}=\") do |value|\n",
+        "        assign_attributes(source_attribute => value)\n",
+        "      end\n",
+        "      validates virtual_attribute, allow_nil: true\n",
+        "    end\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Durations\n",
+            "  duration_writer :note_in_words, :note\n",
+        ),
+        &[("app/models/concerns/durations.rb", concern)],
+    );
+    for line in [
+        "  def note: -> String?\n",
+        "  def note=: (String? note) -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn known_issue_method_reading_a_column_a_concern_macro_replaced_keeps_the_schema_type() {
+    let concern = concat!(
+        "module Columns\n",
+        "  extend ActiveSupport::Concern\n",
+        "  class_methods do\n",
+        "    def mounts(*names) = mount_uploader(*names)\n",
+        "  end\n",
+        "end\n",
+    );
+    let stdout = render_import_model_with_files(
+        concat!(
+            "  include Columns\n",
+            "  mounts :avatar\n",
+            "  def a = avatar\n",
+        ),
+        &[("app/models/concerns/columns.rb", concern)],
+    );
+    assert!(
+        stdout.contains("  def avatar: -> untyped\n"),
+        "missing `def avatar: -> untyped`: {stdout}"
+    );
+    // Known issue: the macro is defined in another file, so the file-local pass still reads
+    // the schema type. The scenario runner gives `def a: -> untyped`.
+    assert!(
+        stdout.contains("  def a: -> String?\n"),
+        "known issue fixed: drop this check and assert `def a: -> untyped`: {stdout}"
+    );
+}
+
+#[test]
+fn column_accessor_overrides_keep_their_own_parameter_types() {
+    let stdout = render_import_model(concat!(
+        "  def note=(v)\n",
+        "    @parsed = v.is_a?(Integer) ? v : nil\n",
+        "  end\n",
+        "  def parsed = @parsed\n",
+        "  def note?(min) = min.is_a?(Integer) ? min : nil\n",
+        "  def avatar(size = 1) = super()\n",
+        "  def options = self[:options] || 1\n",
+        "  def raw_options = self[:options]\n",
+    ));
+    for line in [
+        "  def options: -> (String | 1)\n",
+        "  def raw_options: -> String?\n",
+        "  def note=: (untyped v) -> Integer?\n",
+        "  def parsed: -> Integer?\n",
+        "  def note?: (untyped min) -> Integer?\n",
+        "  def avatar: (?Integer size) -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+/// Writes a Rails project from `files` (path, content) and returns the rendered RBS.
+fn render_rails_project(files: &[(&str, &str)]) -> String {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let mut all = vec![
+        ("Gemfile", "gem \"rails\"\n"),
+        (
+            "app/models/application_record.rb",
+            "class ApplicationRecord < ActiveRecord::Base; end\n",
+        ),
+    ];
+    all.extend_from_slice(files);
+    for (path, content) in all {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn untyped_serialize_declares_its_accessors_beside_a_schema_column() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"queries\" do |t|\n    t.text \"filters\"\n    t.text \"column_names\"\n    t.string \"name\"\n  end\nend\n",
+        ),
+        (
+            "app/models/query.rb",
+            "class Query < ApplicationRecord\n  serialize :filters\n  serialize :column_names\n  def column_names=(names)\n    super(names)\n  end\n  def use = [filters, name]\nend\n",
+        ),
+    ]);
+    for line in [
+        "  def filters: -> untyped\n",
+        "  def filters=: (untyped filters) -> untyped\n",
+        "  def column_names: -> untyped\n",
+        "  def column_names=: (untyped names) -> untyped\n",
+        "  def use: -> [untyped, String?]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn untyped_reader_override_reads_the_column_type_in_every_file() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"settings\" do |t|\n    t.text \"value\"\n  end\nend\n",
+        ),
+        (
+            "app/models/setting.rb",
+            concat!(
+                "class Setting < ApplicationRecord\n",
+                "  def value\n",
+                "    v = read_attribute(:value)\n",
+                "    v = YAML.safe_load(v) if v.is_a?(String)\n",
+                "    v\n",
+                "  end\n",
+                "  def same_file = value\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/services/setting_reader.rb",
+            "class SettingReader\n  def other_file = Setting.new.value\nend\n",
+        ),
+    ]);
+    for line in [
+        "  def value: -> untyped\n",
+        "  def same_file: -> String?\n",
+        "  def other_file: -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn a_guarded_read_of_an_untyped_reader_override_narrows_the_column_type() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"auth_sources\" do |t|\n    t.string \"type\"\n    t.string \"account_password\"\n  end\nend\n",
+        ),
+        (
+            "app/models/auth_source.rb",
+            concat!(
+                "class AuthSource < ApplicationRecord\n",
+                "  def account_password = decode(read_attribute(:account_password))\n",
+                "  def decode(value) = Object.const_get(:Codec).call(value)\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/auth_source_ldap.rb",
+            concat!(
+                "class AuthSourceLdap < AuthSource\n",
+                "  def guarded_bare\n",
+                "    use_bare(account_password) if account_password.present?\n",
+                "  end\n",
+                "  def guarded_self\n",
+                "    use_self(self.account_password) if self.account_password.present?\n",
+                "  end\n",
+                "  def use_bare(value) = value.size\n",
+                "  def use_self(value) = value.size\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def account_password: -> untyped\n",
+        "  def use_bare: (String value) -> Integer\n",
+        "  def use_self: (String value) -> Integer\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn alias_of_a_predicate_override_never_reads_a_class_method() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"versions\" do |t|\n    t.boolean \"prerelease\"\n  end\nend\n",
+        ),
+        (
+            "app/models/version.rb",
+            concat!(
+                "class Version < ApplicationRecord\n",
+                "  def self.prerelease = where(prerelease: true)\n",
+                "  def prerelease? = !!to_gem_version.prerelease?\n",
+                "  alias prerelease prerelease?\n",
+                "  def update_prerelease\n",
+                "    self[:prerelease] = prerelease\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def update_prerelease: -> bool\n"),
+        "missing `def update_prerelease: -> bool`: {stdout}"
+    );
+}
+
+#[test]
+fn typed_serialize_keeps_its_type_after_the_model_was_looked_up() {
+    // The call on a constant loads the model, schema accessors included, before `serialize`.
+    let stdout = render_import_model(concat!(
+        "  def lookup = Import.first\n",
+        "  serialize :options, type: Hash\n",
+        "  def a = options\n",
+    ));
+    for line in [
+        "  def options: -> Hash[untyped, untyped]\n",
+        "  def options=: (Hash[untyped, untyped] options) -> Hash[untyped, untyped]\n",
+        "  def a: -> Hash[untyped, untyped]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn a_def_replaces_typed_serialize_accessors_wherever_it_is_written() {
+    for body in [
+        "  serialize :options, type: Hash\n  def options = 1\n",
+        "  def options = 1\n  serialize :options, type: Hash\n",
+        "  def lookup = Import.first\n  serialize :options, type: Hash\n  def options = 1\n",
+    ] {
+        let stdout = render_import_model(body);
+        assert!(
+            stdout.contains("  def options: -> 1\n"),
+            "`def options` lost to `serialize` in:\n{body}\n{stdout}"
+        );
+    }
+}
+
 #[test]
 fn known_issue_constant_declared_in_project_rbs_is_rendered_again() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
@@ -1831,6 +2281,127 @@ fn known_issue_self_call_into_a_module_from_another_file_drops_ivar_facts() {
     assert!(
         stdout.contains("NilClass#save!"),
         "known issue fixed; drop this check and assert no NilClass#save!: {stdout}"
+    );
+}
+
+/// A helper whose memoized reader renders `untyped`, read after `&.` guards. The other file
+/// names a `Gitlab` constant, which turns on the plugin that types `strong_memoize`.
+fn write_memoized_reader_project(dir: &std::path::Path) {
+    let files = [
+        (
+            "helpers/appearances_helper.rb",
+            concat!(
+                "module AppearancesHelper\n",
+                "  include Gitlab::Utils::StrongMemoize\n",
+                "\n",
+                "  def brand_image_path\n",
+                "    return current_appearance.logo_path if current_appearance&.logo?\n",
+                "\n",
+                "    \"logo.svg\"\n",
+                "  end\n",
+                "\n",
+                "  def brand_image_path_self\n",
+                "    return self.current_appearance.logo_path if self.current_appearance&.logo?\n",
+                "\n",
+                "    \"logo.svg\"\n",
+                "  end\n",
+                "\n",
+                "  def unguarded_logo_path\n",
+                "    current_appearance.logo_path\n",
+                "  end\n",
+                "\n",
+                "  def current_appearance\n",
+                "    strong_memoize(:current_appearance) do\n",
+                "      Appearance.current\n",
+                "    end\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "models/appearance.rb",
+            concat!(
+                "class Appearance < ApplicationRecord\n",
+                "  include CacheableAttributes\n",
+                "\n",
+                "  def logo_path = \"x\"\n",
+                "\n",
+                "  def logo? = true\n",
+                "end\n",
+            ),
+        ),
+        (
+            "models/project_level.rb",
+            concat!(
+                "class ProjectLevel\n",
+                "  def initialize(options:)\n",
+                "    @summary ||= ::Gitlab::StageSummary.new(\n",
+                "      current_user: options[:current_user]\n",
+                "    ).data\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ];
+    for (path, content) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write source");
+    }
+}
+
+fn missing_method_lines_in(dir: &std::path::Path, file: &str) -> Vec<(u64, String)> {
+    let output = tyda_bin()
+        .arg("--diagnostics")
+        .arg(dir)
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| {
+            diagnostic["code"] == "missing_method"
+                && diagnostic["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(file))
+        })
+        .filter_map(|diagnostic| {
+            Some((
+                diagnostic["line"].as_u64()?,
+                diagnostic["unresolved_method"].as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+#[test]
+fn diagnostics_a_safe_navigation_guard_keeps_a_memoized_reader_non_nil() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    write_memoized_reader_project(dir.path());
+    let missing = missing_method_lines_in(dir.path(), "appearances_helper.rb");
+    assert!(
+        !missing.iter().any(|(line, _)| *line == 5 || *line == 11),
+        "the `&.` guard proves the reader non-nil: {missing:?}"
+    );
+}
+
+#[test]
+fn known_issue_unguarded_memoized_reader_is_nil_in_diagnostics_but_untyped_in_rbs() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    write_memoized_reader_project(dir.path());
+    let rbs = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(
+        String::from_utf8_lossy(&rbs.stdout).contains("  def current_appearance: -> untyped\n"),
+        "{}",
+        String::from_utf8_lossy(&rbs.stdout)
+    );
+    // Known issue: the method renders `untyped`, but the diagnostic sees a nilable value for
+    // the unguarded call and reports `nil`.
+    let missing = missing_method_lines_in(dir.path(), "appearances_helper.rb");
+    assert!(
+        missing.contains(&(17, "NilClass#logo_path".to_string())),
+        "known issue fixed; drop this check and assert no report on line 17: {missing:?}"
     );
 }
 
@@ -7198,4 +7769,131 @@ fn value_constant_from_a_later_file_is_not_a_class() {
         stdout.contains("  def self.metric: (?String product) -> String\n"),
         "{stdout}"
     );
+}
+
+// A class macro defined in one file and called in another reaches the caller after the
+// per-file registries merge: its static mixins become known and a macro that defines
+// methods Tyda does not replay leaves the caller open.
+#[test]
+fn diagnostics_apply_class_macros_defined_in_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("acts_as_tagged.rb"),
+        concat!(
+            "module ActsAsTagged\n",
+            "  def self.included(base)\n",
+            "    base.extend ClassMethods\n",
+            "  end\n",
+            "  module ClassMethods\n",
+            "    def acts_as_tagged\n",
+            "      send :include, InstanceMethods\n",
+            "    end\n",
+            "    def acts_as_open\n",
+            "      class_eval do\n",
+            "        attr_reader :opened\n",
+            "      end\n",
+            "    end\n",
+            "  end\n",
+            "  module InstanceMethods\n",
+            "    def tags = [1]\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write macro file");
+    fs::write(
+        dir.path().join("post.rb"),
+        concat!(
+            "class Post\n",
+            "  include ActsAsTagged\n",
+            "  acts_as_tagged\n",
+            "end\n",
+            "class Note\n",
+            "  include ActsAsTagged\n",
+            "  acts_as_open\n",
+            "end\n",
+            "class Reader\n",
+            "  def tags = Post.new.tags\n",
+            "  def missing = Post.new.not_there\n",
+            "  def opened = Note.new.opened\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write caller file");
+
+    let output = tyda_bin()
+        .current_dir(dir.path())
+        .arg("--diagnostics")
+        .arg(".")
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| diagnostic["code"] == "missing_method")
+        .filter_map(|diagnostic| diagnostic["unresolved_method"].as_str().map(String::from))
+        .collect();
+    assert_eq!(missing, ["Post#not_there"], "{stdout}");
+}
+
+// A mixin call on a constant that another file defines, written in a method body or a
+// block, is resolved after the per-file registries merge.
+#[test]
+fn diagnostics_apply_constant_mixins_on_classes_from_another_file() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("models.rb"),
+        concat!(
+            "class Base\n",
+            "end\n",
+            "class Query < Base\n",
+            "  def label = l(:name)\n",
+            "  def missing = nope\n",
+            "end\n",
+            "class Report\n",
+            "  def title = heading\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write model file");
+    fs::write(
+        dir.path().join("setup.rb"),
+        concat!(
+            "module App\n",
+            "  module Translation\n",
+            "    def l(key) = key.to_s\n",
+            "  end\n",
+            "  module Headings\n",
+            "    def heading = \"title\"\n",
+            "  end\n",
+            "  module Preparation\n",
+            "    def self.prepare\n",
+            "      Base.include App::Translation\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+            "[1].each do\n",
+            "  Report.send(:include, App::Headings)\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write setup file");
+
+    let output = tyda_bin()
+        .current_dir(dir.path())
+        .arg("--diagnostics")
+        .arg(".")
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let missing: Vec<String> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|diagnostic| diagnostic["code"] == "missing_method")
+        .filter_map(|diagnostic| diagnostic["unresolved_method"].as_str().map(String::from))
+        .collect();
+    assert_eq!(missing, ["Query#nope"], "{stdout}");
 }

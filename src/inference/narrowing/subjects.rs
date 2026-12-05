@@ -40,7 +40,7 @@ impl<'a> InferenceEngine<'a> {
             ));
         }
         let call = node.as_call_node()?;
-        if call.receiver().is_some() || call.arguments().is_some() || call.block().is_some() {
+        if !is_self_reader_call(&call) {
             return None;
         }
         Some(NarrowSubject::SelfMethod(
@@ -80,6 +80,7 @@ impl<'a> InferenceEngine<'a> {
                         .registry
                         .resolve_attr_reader_return_type(class_name, name, false)
                     && !Self::contains_unresolved_ref(&ty)
+                    && ty != Type::Untyped
                 {
                     return Some(if self.reader_has_other_writers(class_name, name) {
                         deferred
@@ -90,11 +91,16 @@ impl<'a> InferenceEngine<'a> {
                 let Some(sig) = self.registry.lookup_method_sig(class_name, name) else {
                     return Some(deferred);
                 };
-                Some(if Self::contains_unresolved_ref(&sig.return_type) {
-                    deferred
-                } else {
-                    sig.return_type
-                })
+                // An untyped return stays deferred, so a read narrows what its call infers.
+                Some(
+                    if Self::contains_unresolved_ref(&sig.return_type)
+                        || sig.return_type == Type::Untyped
+                    {
+                        deferred
+                    } else {
+                        sig.return_type
+                    },
+                )
             }),
             NarrowSubject::SourceRead(key) => scope.self_facts.get(key).cloned(),
             NarrowSubject::HashKey(..) => None,
@@ -175,6 +181,16 @@ impl<'a> InferenceEngine<'a> {
         scope: &Scope,
         ty: &Type,
     ) -> Type {
+        if matches!(ty, Type::ParamRef(_) | Type::KeywordParamRef(_))
+            && let Some(method_name) = scope.method_name.as_deref()
+            && let Some(is_singleton) = scope.method_context_singleton_dispatch
+            && self
+                .registry
+                .is_generated_column_accessor(class_name, method_name, is_singleton)
+        {
+            // The method being defined replaces the generated accessor; its parameters are its own.
+            return ty.clone();
+        }
         match ty {
             Type::ParamRef(idx) => {
                 let Some(method_name) = scope.method_name.as_deref() else {
@@ -457,5 +473,32 @@ impl<'a> InferenceEngine<'a> {
 
     pub(crate) fn remove_nil(ty: &Type) -> Type {
         Type::project_non_nil(ty)
+    }
+
+    /// A subject proven non-nil; a deferred part keeps that proof as a projection. `None`
+    /// when nothing is left. A parameter reference stays as it is: its call-site types do not
+    /// reach a projection of it through an ivar write yet.
+    pub(in crate::inference) fn non_nil_subject_type(ty: &Type) -> Option<Type> {
+        let non_nil_part = |part: &Type| match part {
+            Type::ParamRef(_) | Type::KeywordParamRef(_) => part.clone(),
+            _ => Self::remove_nil(part),
+        };
+        let projected = match ty {
+            Type::Union(parts) => {
+                let parts: Vec<Type> = parts
+                    .iter()
+                    .filter(|part| **part != Type::Nil)
+                    .map(non_nil_part)
+                    .filter(|part| *part != Type::Bot)
+                    .collect();
+                match parts.len() {
+                    0 => return None,
+                    1 => parts.into_iter().next()?,
+                    _ => Type::from_type_vec_preserve_untyped(parts),
+                }
+            }
+            _ => non_nil_part(ty),
+        };
+        Some(projected).filter(|ty| *ty != Type::Bot)
     }
 }

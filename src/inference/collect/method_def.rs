@@ -291,6 +291,13 @@ impl<'a> InferenceEngine<'a> {
                 macro_forwarding::forwarded_macro_params(&def_node, &param_infos),
             );
         }
+        self.collect_method_body_surface(
+            class_name,
+            &method_name,
+            is_singleton,
+            &def_node,
+            parse_result,
+        );
 
         // Record hand-written bare ivar readers (no args, body is just reading a single `@ivar`) into the cold set. This is so they qualify for the pure-reader exception in self fact narrowing; it doesn't participate in render's return type resolution (independent of the attr_ivar channel).
         self.record_self_writes(class_name, &method_name, is_singleton, &def_node);
