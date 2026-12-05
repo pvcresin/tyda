@@ -13,8 +13,8 @@ use ruby_prism::{BlockNode, CallNode, ClassNode, DefNode, Node, StatementsNode, 
 
 use self::gem_statements::{GemEffect, GemStatements};
 use self::sources::{
-    Ancestor, FileInfo, FileLookup, Library, LoadKind, Resolver, analyze_sources, class_includes,
-    loaded_path, parse_sources,
+    Ancestor, FileInfo, FileLookup, Library, LoadKind, Resolver, SourceFile, analyze_sources,
+    class_includes, loaded_path, parse_sources,
 };
 use super::inflector::{
     column_type_keyword_to_type, column_type_to_type, resolve_model_class_name,
@@ -320,7 +320,23 @@ pub(super) fn replay_migrations(root: &Path) -> Vec<TableDef> {
         .collect()
 }
 
+/// How many times a replay may nest for new files before it unwinds to keep the stack
+/// bounded.
+const MAX_REPLAY_LEVELS: usize = 64;
+
 fn replay_schema(root: &Path, files: &[PathBuf], gems: &GemStatements) -> Schema {
+    replay_schema_with_levels(root, files, gems, MAX_REPLAY_LEVELS)
+}
+
+/// Replays from the top with every file read so far, and starts again from the top each
+/// time the nested replay unwinds. Each restart parses the files read so far once more,
+/// so with `max_levels` levels between restarts a file is parsed about once on average.
+fn replay_schema_with_levels(
+    root: &Path,
+    files: &[PathBuf],
+    gems: &GemStatements,
+    max_levels: usize,
+) -> Schema {
     let mut replay = Replay {
         root,
         files,
@@ -328,9 +344,23 @@ fn replay_schema(root: &Path, files: &[PathBuf], gems: &GemStatements) -> Schema
         schema: Schema::default(),
         lookup: FileLookup::new(root),
         next: 0,
+        max_levels,
+        unwound: Vec::new(),
     };
-    replay.run(&Library::empty());
-    replay.schema
+    let mut sources: Vec<SourceFile> = Vec::new();
+    loop {
+        let finished = {
+            let parsed = parse_sources(&sources);
+            let read = analyze_sources(&sources, &parsed, 0, root);
+            replay.run(&Library::empty().extend(&read), 0)
+        };
+        if finished {
+            return replay.schema;
+        }
+        for level in replay.unwound.drain(..).rev() {
+            sources.extend(level);
+        }
+    }
 }
 
 struct Replay<'r> {
@@ -340,15 +370,19 @@ struct Replay<'r> {
     schema: Schema,
     lookup: FileLookup,
     next: usize,
+    max_levels: usize,
+    /// Files of the levels that unwound, deepest level first.
+    unwound: Vec<Vec<SourceFile>>,
 }
 
 impl Replay<'_> {
-    /// Replays the migrations from `next` with the project files read so far. When a
-    /// migration needs a file that is not read yet, it stops before changing anything; the
-    /// new files are read and parsed, and a nested call goes on with them while this call
-    /// keeps the earlier files parsed, so each file is parsed once. The nesting depth is the
-    /// number of times new files were needed.
-    fn run(&mut self, library: &Library<'_>) {
+    /// Replays the migrations from `next` with the project files read so far; returns
+    /// whether it reached the end. When a migration needs a file that is not read yet, it
+    /// stops before changing anything; the new files are read and parsed, and a nested call
+    /// goes on with them while this call keeps the earlier files parsed. After `max_levels`
+    /// nested calls it unwinds instead, handing the files it read to the caller through
+    /// `unwound`, so the stack stays bounded while the result does not change.
+    fn run(&mut self, library: &Library<'_>, level: usize) -> bool {
         while self.next < self.files.len() {
             let path = &self.files[self.next];
             let Ok(source) = std::fs::read(path) else {
@@ -364,17 +398,26 @@ impl Replay<'_> {
                 self.gems,
                 &mut self.schema,
             );
-            match replayed {
-                Ok(()) => self.next += 1,
-                Err(paths) => {
-                    let sources = self.lookup.read(paths, library.len());
-                    let parsed = parse_sources(&sources);
-                    let more = analyze_sources(&sources, &parsed, library.len(), self.root);
-                    self.run(&library.extend(&more));
-                    return;
-                }
+            let Err(paths) = replayed else {
+                self.next += 1;
+                continue;
+            };
+            let sources = self.lookup.read(paths, library.len());
+            if level >= self.max_levels {
+                self.unwound.push(sources);
+                return false;
             }
+            let finished = {
+                let parsed = parse_sources(&sources);
+                let more = analyze_sources(&sources, &parsed, library.len(), self.root);
+                self.run(&library.extend(&more), level + 1)
+            };
+            if !finished {
+                self.unwound.push(sources);
+            }
+            return finished;
         }
+        true
     }
 }
 
@@ -2697,8 +2740,9 @@ fn classify_sql(text: &str, postgres: bool) -> Vec<SqlEffect> {
 ///   a comment only in MySQL. Where only one of them sees a comment, the text is kept, and
 ///   if a quote or comment opens in it, the whole text is unknown.
 /// - MySQL runs the body of `/*! ... */`, `/*!50100 ... */`, and MariaDB `/*M! ... */`,
-///   so it is kept. PostgreSQL nests `/* */` comments; ending at the first `*/` only keeps
-///   more text.
+///   so it is kept unless the project is PostgreSQL only; a kept body with a quote is
+///   unknown, because the readings may then split differently. PostgreSQL nests `/* */`
+///   comments while MySQL does not, so a comment body with `/*` is unknown.
 /// - Dollar-quoted bodies (`$$ ... $$`, `$tag$ ... $tag$`) are skipped only for
 ///   PostgreSQL; elsewhere `$` is ordinary text.
 /// - Backticks quote only in MySQL. For PostgreSQL they are ordinary text; elsewhere a
@@ -2765,13 +2809,21 @@ fn split_sql(text: &str, postgres: bool) -> Option<Vec<String>> {
             '/' if next == Some('*') => {
                 if let Some(close) = find_str(&chars, index + 2, &['*', '/']) {
                     let body = &chars[index + 2..close];
-                    let marker = if body.first() == Some(&'!') {
+                    if body.windows(2).any(|pair| pair == ['/', '*']) {
+                        return None;
+                    }
+                    let marker = if postgres {
+                        None
+                    } else if body.first() == Some(&'!') {
                         Some(1)
                     } else if body.starts_with(&['M', '!']) {
                         Some(2)
                     } else {
                         None
                     };
+                    if marker.is_some() && body.iter().any(|ch| matches!(ch, '\'' | '"' | '`')) {
+                        return None;
+                    }
                     current.push(' ');
                     index = match marker {
                         // Keep reading after the marker and version; the closing `*/` is
@@ -3174,8 +3226,28 @@ fn classify_alter_action(action: &str) -> Option<AlterAction> {
         let column = sql_column(words.get(name_index)?)?;
         let at = name_index + 1;
         let set = is(at, "set");
-        let ignored = (set && is(at + 1, "default"))
-            || (set && is(at + 1, "not") && is(at + 2, "null") && words.len() == at + 3)
+        if set && is(at + 1, "default") {
+            // `SET DEFAULT NULL` removes the default; any expression that may be NULL
+            // loosens too.
+            let expression = &words[at + 2..];
+            let keeps_default = !expression.is_empty()
+                && !expression.iter().any(|word| {
+                    word.contains(SQL_PLACEHOLDER)
+                        || word
+                            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                            .any(|token| token.eq_ignore_ascii_case("null"))
+                });
+            return Some(if keeps_default {
+                AlterAction::Unchanged
+            } else {
+                AlterAction::Loosen {
+                    column,
+                    not_null: false,
+                    default: true,
+                }
+            });
+        }
+        let ignored = (set && is(at + 1, "not") && is(at + 2, "null") && words.len() == at + 3)
             || (set
                 && ["statistics", "storage", "compression"]
                     .iter()
@@ -3986,6 +4058,60 @@ mod tests {
     }
 
     #[test]
+    fn unwinding_the_nested_replay_keeps_the_result() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |path: &str, content: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, content).expect("write");
+        };
+        write(CREATE_TABLES.0, CREATE_TABLES.1);
+        for step in 0..7 {
+            // Each module also includes the one before it, so files are needed at seven
+            // points and some lookups reach files read at earlier levels.
+            let include = if step > 0 {
+                format!("  include Step{}\n", step - 1)
+            } else {
+                String::new()
+            };
+            write(
+                &format!("lib/step{step}.rb"),
+                &format!(
+                    "module Step{step}\n{include}  def add_step{step}(table)\n    add_column table, :c{step}, :integer, null: false\n  end\nend\n"
+                ),
+            );
+            let calls = (0..=step)
+                .map(|known| format!("    add_step{known} :users\n"))
+                .collect::<String>();
+            write(
+                &format!("db/migrate/{}_step.rb", step + 2),
+                &format!(
+                    "class Step{step}Migration < ActiveRecord::Migration[7.1]\n  include Step{step}\n\n  def up\n    add_step{step} :posts\n{calls}  end\nend\n"
+                ),
+            );
+            write(
+                &format!("db/migrate/{}_load.rb", step + 20),
+                &format!(
+                    "class Load{step} < ActiveRecord::Migration[7.1]\n  def up\n    load Rails.root.join('db', 'scripts', 'script{step}.rb')\n  end\nend\n"
+                ),
+            );
+            write(
+                &format!("db/scripts/script{step}.rb"),
+                &format!("change_column_null :posts, :c{step}, true\n"),
+            );
+        }
+        let migrations = migration_files(&dir.path().join("db").join("migrate"));
+        let gems = GemStatements::all();
+        let render = |schema: &Schema| format!("{:?} {}", schema.tables, schema.open);
+        let expected = render(&replay_schema(dir.path(), &migrations, &gems));
+        assert!(!expected.contains("Untyped"), "{expected}");
+        for levels in [0, 1, 2, 3] {
+            let unwound = replay_schema_with_levels(dir.path(), &migrations, &gems, levels);
+            assert_eq!(render(&unwound), expected, "max_levels = {levels}");
+        }
+    }
+
+    #[test]
     fn included_module_lookup_follows_ruby_order() {
         let first = "module First\n  def run_it\n    add_column :posts, :a, :integer\n  end\nend\n";
         let second =
@@ -4242,6 +4368,17 @@ mod tests {
             vec![alter.clone()]
         );
         assert!(any_db("/* ALTER TABLE x ADD c int; */ UPDATE t SET a = 1").is_empty());
+        // PostgreSQL reads them as comments.
+        assert!(pg("UPDATE t SET a = 1 /*!50100 ; ALTER TABLE x ADD c int */").is_empty());
+        // A quote in a kept body may open a string that only one database sees.
+        assert_eq!(
+            any_db("/*! it's */ ALTER TABLE x ADD c int; UPDATE t SET a = 'b'"),
+            vec![SqlEffect::TaintAll]
+        );
+        // PostgreSQL nests comments, so the tail after the first `*/` may be a comment.
+        let nested = "/* a /* b */ it's */ ALTER TABLE x ADD c int; UPDATE t SET a = 'b'";
+        assert_eq!(pg(nested), vec![SqlEffect::TaintAll]);
+        assert_eq!(any_db(nested), vec![SqlEffect::TaintAll]);
         // An unclosed comment is read as text.
         assert_eq!(
             any_db("UPDATE t SET a = 1; /* ; ALTER TABLE x ADD c int"),
@@ -4306,6 +4443,18 @@ mod tests {
                 loosen("size", true, true, false)
             ]
         );
+        let dynamic_default =
+            format!("ALTER TABLE posts ALTER title SET DEFAULT {SQL_PLACEHOLDER}");
+        for sql in [
+            "ALTER TABLE posts ALTER COLUMN title SET DEFAULT NULL",
+            "ALTER TABLE posts ALTER COLUMN title SET DEFAULT null::text",
+            "ALTER TABLE posts ALTER COLUMN title SET DEFAULT (NULL)",
+            "ALTER TABLE posts ALTER COLUMN title SET DEFAULT",
+            dynamic_default.as_str(),
+        ] {
+            assert_eq!(pg(sql), vec![loosen("title", false, false, true)], "{sql}");
+        }
+        assert!(pg("ALTER TABLE posts ALTER COLUMN title SET DEFAULT 'nullable'").is_empty());
         let taint = vec![SqlEffect::TaintTables(vec!["posts".to_string()])];
         for sql in [
             "ALTER TABLE posts ADD COLUMN c int",
@@ -4358,6 +4507,26 @@ mod tests {
         let size = column(&schema, "posts", "size").unwrap();
         assert_eq!((size.ty.clone(), size.has_default), (Type::Integer, false));
         assert!(column(&schema, "posts", "body").unwrap().not_null);
+
+        for change in [
+            "    execute 'ALTER TABLE posts ALTER COLUMN size SET DEFAULT NULL'",
+            "    change_column_default :posts, :size, nil",
+            "    change_column_default :posts, :size, from: 0, to: nil",
+        ] {
+            let schema = replay(&[&create, &migration(change)]);
+            let size = column(&schema, "posts", "size").unwrap();
+            assert_eq!(
+                (size.ty.clone(), size.has_default),
+                (Type::Integer, false),
+                "{change}"
+            );
+        }
+        let kept = migration("    change_column_default :posts, :size, from: nil, to: 1");
+        assert!(
+            column(&replay(&[&create, &kept]), "posts", "size")
+                .unwrap()
+                .has_default
+        );
 
         let missing = migration("    execute 'ALTER TABLE posts ALTER COLUMN gone DROP DEFAULT'");
         let schema = replay(&[&create, &missing]);
