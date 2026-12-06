@@ -157,9 +157,9 @@ impl<'a> InferenceEngine<'a> {
         })
     }
 
-    /// A block call on an unknown or deferred receiver inside a call chain
-    /// (`x.then { }.tap { |a| a.y }`) gets no value walk. The statement's walk enters it here
-    /// once, like a statement call.
+    /// A block call on an unknown or deferred receiver inside a call chain or an argument
+    /// (`x.then { }.tap { |a| a.y }`, `update(names: x.reject { |a| a.y })`) gets no value walk.
+    /// The statement's walk enters it here once, like a statement call.
     fn process_receiver_chain_unwalked_block(
         &mut self,
         class_name: &str,
@@ -170,18 +170,17 @@ impl<'a> InferenceEngine<'a> {
         if self.unwalked_receiver_blocks.is_empty() {
             return;
         }
-        let mut receiver = call_node.receiver();
-        while let Some(inner) = receiver.as_ref().and_then(|node| node.as_call_node()) {
-            if let Some(block) = inner.block().and_then(|block| block.as_block_node())
-                && self
-                    .unwalked_receiver_blocks
-                    .remove(&block.location().start_offset())
-            {
-                // That call's own walk enters the blocks further down the chain.
-                self.process_call_block_side_effects(class_name, &inner, parse_result, scope);
-                return;
-            }
-            receiver = inner.receiver();
+        let mut scan = UnwalkedBlockCalls {
+            engine: self,
+            class_name,
+            parse_result,
+            scope,
+        };
+        if let Some(receiver) = call_node.receiver() {
+            ruby_prism::Visit::visit(&mut scan, &receiver);
+        }
+        if let Some(arguments) = call_node.arguments() {
+            ruby_prism::Visit::visit_arguments_node(&mut scan, &arguments);
         }
     }
 
@@ -730,4 +729,39 @@ impl<'a> InferenceEngine<'a> {
             _ => IterationCardinality::Maybe,
         }
     }
+}
+
+/// Walks the outermost calls whose block still waits for a walk; each call's own walk enters
+/// the blocks below it. Blocks and lambdas are left to their own walks.
+struct UnwalkedBlockCalls<'e, 'a, 'p, 'r> {
+    engine: &'e mut InferenceEngine<'a>,
+    class_name: &'e str,
+    parse_result: &'p ParseResult<'r>,
+    scope: &'e mut Scope,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for UnwalkedBlockCalls<'_, '_, '_, '_> {
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if let Some(block) = node.block().and_then(|block| block.as_block_node())
+            && self
+                .engine
+                .unwalked_receiver_blocks
+                .remove(&block.location().start_offset())
+        {
+            self.engine.process_call_block_side_effects(
+                self.class_name,
+                node,
+                self.parse_result,
+                self.scope,
+            );
+            return;
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
+
+    fn visit_block_node(&mut self, _node: &ruby_prism::BlockNode<'pr>) {}
+
+    fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+
+    fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
 }
