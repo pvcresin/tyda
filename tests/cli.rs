@@ -1131,6 +1131,55 @@ fn coverage_counts_cross_file_calls_with_their_resolved_return() {
     assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
 }
 
+/// The schema gives `Issue` its column methods in every file, but its body, where `open` is a
+/// scope, is in another file. `Issue.open` and `Issue.select` must not stop at the private
+/// `Kernel#open` and `Kernel#select`.
+#[test]
+fn coverage_counts_schema_model_calls_named_like_private_kernel_methods() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let files = [
+        (
+            "config/application.rb",
+            "module Dummy; class Application; end; end\n",
+        ),
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"issues\", force: :cascade do |t|\n",
+                "    t.boolean \"is_closed\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/issue.rb",
+            "class Issue < ActiveRecord::Base\n  scope :open, -> { where(is_closed: false) }\nend\n",
+        ),
+        (
+            "app/models/reminder.rb",
+            "class Reminder\n  def self.issues = Issue.open\n  def self.ids = Issue.select(:id)\nend\n",
+        ),
+    ];
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write");
+    }
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    let calls = &report["by_kind"]["method_call"];
+    // Only `Issue.open` and `Issue.select` resolve to a type.
+    assert_eq!(calls["total"], 5, "{calls}");
+    assert_eq!(calls["typed"], 2, "{calls}");
+}
+
 #[test]
 fn coverage_keeps_calls_on_unknown_results_below_typed() {
     // `@payload` is never written, so `payload` stays `untyped` and the call on it unknown.

@@ -183,7 +183,7 @@ impl<'a> InferenceEngine<'a> {
                 .external_rbs
                 .and_then(|external| external.class_data_for(&class_name))
                 .is_some_and(|external| external.user_defined);
-        if !data.has_type_substance()
+        if !data.has_declared_substance()
             || (workspace_defined
                 && !self
                     .registry

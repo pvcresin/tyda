@@ -2534,6 +2534,20 @@ impl ClassData {
             || !self.mixins.is_empty()
     }
 
+    /// Like `has_type_substance`, but methods a framework generates (schema columns, DSLs)
+    /// do not count: they say nothing about the class body, which can live in another file.
+    pub fn has_declared_substance(&self) -> bool {
+        self.user_defined
+            || self.loc.is_some()
+            || self.file_path.is_some()
+            || self.superclass.is_some()
+            || !self.mixins.is_empty()
+            || self
+                .methods
+                .iter()
+                .any(|method| method.origin != MethodOrigin::SyntheticDsl)
+    }
+
     pub fn merge_dirty_pattern(&mut self, src: &DirtyPattern) {
         if src.is_empty() {
             return;
