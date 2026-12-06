@@ -2025,6 +2025,55 @@ fn known_issue_correlated_conditions_do_not_narrow_a_local() {
 }
 
 #[test]
+fn known_issue_returned_lists_of_different_lengths_mix_their_positions() {
+    let source = concat!(
+        "class Opts\n",
+        "  def find(arg)\n",
+        "    return { shortcut: \"x\" }, :a if arg == 1\n",
+        "    return { type: :switch }, :b, true if arg == 2\n",
+        "    nil\n",
+        "  end\n",
+        "  def parse(arg)\n",
+        "    opt, id, no = find(arg)\n",
+        "    opt[:shortcut] if opt\n",
+        "  end\n",
+        "end\n",
+    );
+    // Known issue: `find` returns `[Hash, Symbol]` or `[Hash, Symbol, true]`, so `opt` is a
+    // Hash. Tyda joins the two lists into one `Array` of every element, so `opt` may be `true`.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [(9, "TrueClass#[]".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_reader_inherited_from_an_active_model_class_is_missing() {
+    let source = concat!(
+        "class DupValidator < ActiveModel::EachValidator\n",
+        "  def validate_each(record, attribute, value)\n",
+        "    record.errors.add(attribute, \"dup\") if options[:scope]\n",
+        "  end\n",
+        "end\n",
+    );
+    // Known issue: `ActiveModel::EachValidator` has no definition here, so `options` may be
+    // inherited (`ActiveModel::Validator#options`). A superclass under another undefined
+    // namespace is not reported.
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [(3, "DupValidator#options".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
 fn date_minus_a_nullable_date_reads_the_date_overload() {
     let source = concat!(
         "require \"date\"\n",
@@ -2047,6 +2096,158 @@ fn date_minus_a_nullable_date_reads_the_date_overload() {
             .map(|diagnostic| (diagnostic.line, diagnostic.code, diagnostic.message))
             .collect();
         assert!(found.is_empty(), "compact={compact}: {found:?}");
+    }
+}
+
+#[test]
+fn argument_appended_to_a_string_local_is_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def text\n",
+        "    s = +\"\"\n",
+        "    s << suffix.upcase\n",
+        "    s << \" (#{suffix.upcase})\"\n",
+        "    s\n",
+        "  end\n",
+        "  def list\n",
+        "    items = []\n",
+        "    items << suffix.upcase\n",
+        "    items\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [
+                (5, "NilClass#upcase".to_string()),
+                (6, "NilClass#upcase".to_string()),
+                (11, "NilClass#upcase".to_string()),
+            ],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn arguments_a_collection_result_does_not_need_are_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def initialize\n",
+        "    @items = []\n",
+        "    @map = {}\n",
+        "  end\n",
+        "  def take(value) = value\n",
+        "  def text\n",
+        "    s = +\"\"\n",
+        "    s.insert(0, suffix.upcase)\n",
+        "    take(s.concat(suffix.downcase))\n",
+        "    take(@items << suffix.upcase)\n",
+        "    take(@map.store(suffix.upcase, 1))\n",
+        "    take(@map.merge!(k: suffix.downcase))\n",
+        "    h = { a: 1 }\n",
+        "    h.merge!(suffix.upcase => 1)\n",
+        "    list = [1, 2]\n",
+        "    list.pop(1)\n",
+        "    list.slice!(suffix.size)\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let lines: Vec<u32> = missing_methods_in(source, compact)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(lines, [10, 11, 12, 13, 14, 16, 19], "compact={compact}");
+    }
+}
+
+#[test]
+fn block_argument_of_a_call_settled_early_is_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def text\n",
+        "    h = { a: 1 }\n",
+        "    h.fetch(:a, &suffix.upcase.method(:center))\n",
+        "    Label.new(&suffix.downcase.method(:center))\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [
+                (5, "NilClass#upcase".to_string()),
+                (6, "NilClass#downcase".to_string()),
+            ],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn argument_of_a_core_function_called_on_self_in_a_module_is_checked() {
+    let source = concat!(
+        "module Helper\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def show\n",
+        "    self.puts(suffix.upcase)\n",
+        "    1\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert_eq!(
+            missing,
+            [(4, "NilClass#upcase".to_string())],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn value_of_a_sorbet_assertion_is_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def text\n",
+        "    T.let(suffix.upcase, String)\n",
+        "    T.cast(suffix.downcase, String)\n",
+        "    T.unsafe(suffix.upcase)\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let lines: Vec<u32> = missing_methods_in(source, compact)
+            .into_iter()
+            .map(|(line, _)| line)
+            .collect();
+        assert_eq!(lines, [4, 5, 6], "compact={compact}");
+    }
+}
+
+#[test]
+fn arguments_after_a_receiver_that_never_returns_are_not_checked() {
+    let source = concat!(
+        "class Label\n",
+        "  def suffix = rand > 0.5 ? \"x\" : nil\n",
+        "  def skip\n",
+        "    nil&.insert(0, suffix.upcase)\n",
+        "  end\n",
+        "  def stop\n",
+        "    exit.insert(0, suffix.upcase)\n",
+        "  end\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        let missing = missing_methods_in(source, compact);
+        assert!(missing.is_empty(), "compact={compact}: {missing:?}");
     }
 }
 

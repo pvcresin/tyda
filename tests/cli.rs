@@ -1220,6 +1220,38 @@ fn coverage_resolves_cross_file_references_after_workspace_merge() {
 }
 
 #[test]
+fn coverage_records_calls_inside_an_argument_appended_to_a_string() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let rb_file = dir.path().join("label.rb");
+    fs::write(
+        &rb_file,
+        r#"class Label
+  def suffix = "x"
+  def text
+    s = +""
+    s << suffix.upcase
+    s << " (#{suffix.upcase})"
+    s
+  end
+end
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(rb_file.to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    // `+@`, both `<<`, and `suffix` and `upcase` inside each argument.
+    assert_eq!(report["by_kind"]["method_call"]["total"], 7, "{report}");
+    assert_eq!(report["by_kind"]["method_call"]["typed"], 7, "{report}");
+}
+
+#[test]
 fn coverage_types_splat_argument_resolved_from_caller_block() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("packager.rb");
@@ -2714,6 +2746,48 @@ fn dsl_flag_can_disable_auto_detected_collector() {
     assert!(
         !disabled_stdout.contains("def draft?"),
         "--dsl -aasm should disable AASM collector: {disabled_stdout}"
+    );
+}
+
+#[test]
+fn known_issue_form_helper_in_a_helper_module_a_controller_includes_is_missing() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(dir.path().join("Gemfile"), "gem \"rails\"\n").expect("failed to write Gemfile");
+    fs::create_dir_all(dir.path().join("app/helpers")).expect("failed to create dir");
+    fs::create_dir_all(dir.path().join("app/controllers")).expect("failed to create dir");
+    fs::write(
+        dir.path().join("app/helpers/queries_helper.rb"),
+        concat!(
+            "module QueriesHelper\n",
+            "  def box = content_tag(:div, \"x\")\n",
+            "  def hidden = hidden_field_tag(\"f[]\", 1)\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("app/controllers/queries_controller.rb"),
+        concat!(
+            "class QueriesController < ActionController::Base\n",
+            "  include QueriesHelper\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg("--diagnostics")
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("content_tag"), "{stdout}");
+    // Known issue: Rails mixes every helper module into the view, where
+    // `ActionView::Helpers::FormTagHelper#hidden_field_tag` exists. Tyda knows only some view
+    // helpers, so the others are reported once a controller includes the module.
+    assert!(
+        stdout.contains("QueriesHelper#hidden_field_tag"),
+        "known issue fixed; drop this check and assert no diagnostics: {stdout}"
     );
 }
 

@@ -93,9 +93,13 @@ receiver 候補が ivar 参照だけなら再推論を起動しない。receiver
 
 explicit receiver の呼び出しは `expr/call/receiver_call.rs` の `infer_receiver_call` が段を順に試す。
 各段は `ReceiverCall`（receiver の型、safe navigation、scope）を受け取り、結果が決まれば `Some` を
-返す。receiver なしの呼び出しは `self_call.rs` の `infer_receiverless_call` が `SelfCall` を使って
-同様に段を試す。新しい特殊ケースは該当する段に呼び出しを 1 つ足し、実装は `builtins/` や `calls/` などの
-該当モジュールに置く。
+返す。一般の dispatch より前の段（override、静的な reflection、core メソッド）は結果に引数を一部しか
+使わないことがあるので、その間に推論した引数の式を記録し、段が結果を返したら残りの引数を 1 回だけ推論する
+（Ruby は引数をすべて評価するので、中の呼び出しも call site と診断を持つ）。引数の式は位置引数、splat の
+中身、keyword の key と value、`&expr` の block 引数を指す。段より前に結果を返す経路も引数を推論してから
+返す。receiver が終了する（`Bot`）呼び出しの引数は評価されないので推論しない。receiver なしの呼び出しは
+`self_call.rs` の `infer_receiverless_call` が `SelfCall` を使って同様に段を試す。新しい特殊ケースは
+該当する段に呼び出しを 1 つ足し、実装は `builtins/` や `calls/` などの該当モジュールに置く。
 
 Sorbet `sig { ... }` のブロック本体は型 DSL として扱い、通常コードとして推論しない。ブロック内の
 `returns` / `void` / `params` を enclosing class のメソッド呼び出しとして診断しない（実行時の

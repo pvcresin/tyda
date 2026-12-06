@@ -549,3 +549,28 @@ class Pair
   def take: [A] (A a, String b) -> A
 end
 ```
+
+## Call inside an argument appended to a String is a call site
+
+### update
+
+```ruby
+class Label
+  def render
+    text = +""
+    text << width("x").to_s
+    text
+  end
+
+  def width(part) = part.size
+end
+```
+
+### result
+
+```rbs
+class Label
+  def render: -> String
+  def width: (String part) -> Integer
+end
+```

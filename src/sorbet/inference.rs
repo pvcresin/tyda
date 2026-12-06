@@ -32,40 +32,24 @@ impl<'a> InferenceEngine<'a> {
         let args = call_node.arguments()?;
         let arg_list: Vec<Node<'_>> = args.arguments().iter().collect();
 
-        match method_name {
-            "let" | "cast" | "assert_type!" => {
-                if arg_list.len() >= 2 {
-                    let type_arg = &arg_list[1];
-                    return self.resolve_sorbet_assertion_type_arg(
-                        class_name,
-                        type_arg,
-                        parse_result,
-                    );
-                }
-                None
-            }
+        let asserted = match method_name {
+            "let" | "cast" | "assert_type!" | "bind" => arg_list.get(1).and_then(|type_arg| {
+                self.resolve_sorbet_assertion_type_arg(class_name, type_arg, parse_result)
+            }),
             "must" | "must_because" => {
-                if !arg_list.is_empty() {
-                    let inner = self.infer_node_type(class_name, &arg_list[0], parse_result, scope);
-                    return Some(Self::remove_nil(&inner));
-                }
-                None
+                let value = arg_list.first()?;
+                let inner = self.infer_node_type(class_name, value, parse_result, scope);
+                return Some(Self::remove_nil(&inner));
             }
             "unsafe" => Some(Type::Untyped),
             "absurd" => Some(Type::Bot),
-            "bind" => {
-                if arg_list.len() >= 2 {
-                    let type_arg = &arg_list[1];
-                    return self.resolve_sorbet_assertion_type_arg(
-                        class_name,
-                        type_arg,
-                        parse_result,
-                    );
-                }
-                None
-            }
             _ => None,
+        }?;
+        // The asserted type replaces the value's type, but Ruby still evaluates the value.
+        if let Some(value) = arg_list.first() {
+            self.infer_node_type(class_name, value, parse_result, scope);
         }
+        Some(asserted)
     }
 
     fn resolve_sorbet_assertion_type_arg(
