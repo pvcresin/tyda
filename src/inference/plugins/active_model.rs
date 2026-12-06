@@ -151,6 +151,9 @@ pub(in crate::inference) fn synthetic_method_return(
         }
         return errors_method_return(method_name);
     }
+    if let Some(result) = validator_method_return(engine, class_name, method_name) {
+        return Some(result);
+    }
     let result = match method_name {
         "errors" => Type::Class(Sym::new("ActiveModel::Errors")),
         "valid?" | "invalid?" | "validate" | "validate!" => Type::Bool,
@@ -161,6 +164,38 @@ pub(in crate::inference) fn synthetic_method_return(
         return None;
     }
     is_active_model_class(engine, class_name).then_some(result)
+}
+
+const VALIDATOR_BASES: &[&str] = &[
+    "ActiveModel::Validator",
+    "ActiveModel::EachValidator",
+    "ActiveModel::BlockValidator",
+];
+
+fn validator_method_return(
+    engine: &PluginCx<'_, '_>,
+    class_name: &str,
+    method_name: &str,
+) -> Option<Type> {
+    let result = match method_name {
+        "options" => Type::Hash(Some(Box::new(Type::Untyped)), Some(Box::new(Type::Untyped))),
+        "kind" => Type::Symbol,
+        "attributes" => Type::Array(Some(Box::new(Type::Untyped))),
+        "validate" | "validate_each" | "check_validity!" | "prepare_value_for_validation" => {
+            Type::Untyped
+        }
+        _ => return None,
+    };
+    if !engine.dsl_enabled(DslLibrary::ActiveModelValidations) {
+        return None;
+    }
+    let bases: &[&str] = match method_name {
+        "options" | "kind" | "validate" => VALIDATOR_BASES,
+        _ => &VALIDATOR_BASES[1..],
+    };
+    engine
+        .class_matches_or_inherits(class_name, bases)
+        .then_some(result)
 }
 
 fn errors_method_return(method_name: &str) -> Option<Type> {

@@ -548,3 +548,42 @@ fn reader_after_a_column_write_in_an_included_module() {
         "a module writes the includer's column; a mixin writer may do anything"
     );
 }
+
+#[test]
+fn validator_subclasses_know_the_validator_api() {
+    let missing = missing_methods(&[
+        (
+            "app/validators/dup_validator.rb",
+            concat!(
+                "class DupValidator < ActiveModel::EachValidator\n",
+                "  def validate_each(record, attribute, value)\n",
+                "    record.errors.add(attribute, \"x\") if options[:scope] && attributes\n",
+                "  end\n",
+                "  def check_validity! = kind\n",
+                "  def broken = optionz\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/validators/any_validator.rb",
+            concat!(
+                "class AnyValidator < ActiveModel::Validator\n",
+                "  def validate(record) = options[:fields] && kind\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/validators/child_validator.rb",
+            concat!(
+                "class ChildValidator < DupValidator\n",
+                "  def validate_each(record, attribute, value) = options\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert_eq!(
+        missing,
+        BTreeSet::from(["DupValidator#optionz".to_string()]),
+        "{missing:?}"
+    );
+}
