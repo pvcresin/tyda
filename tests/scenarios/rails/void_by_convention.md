@@ -91,6 +91,49 @@ class Member < ApplicationRecord
 end
 ```
 
+## A set_ method is void wherever the unknown method it calls is defined
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_early = label
+
+  def label
+    if @custom
+      @custom
+    else
+      "default"
+    end
+  end
+
+  def custom=(value)
+    @custom = value
+  end
+
+  def set_late = label
+
+  def set_stored
+    self.custom = label
+  end
+
+  def show_late = label
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_early: -> void
+  def label: -> untyped
+  def custom=: (untyped value) -> untyped
+  def set_late: -> void
+  def set_stored: -> void
+  def show_late: -> untyped
+end
+```
+
 ## A caller of a set_ method sees its type
 
 ### update

@@ -766,8 +766,10 @@ impl<'a> InferenceEngine<'a> {
             ) {
                 return_type = Type::Void;
             } else {
-                // A deferred return may still resolve to a type, so the rule waits for it.
-                convention_facts.void_when_unknown = Self::return_waits_on_call(&return_type)
+                // A deferred return may still resolve to a type, so the rule waits for it. A
+                // union with an `untyped` member renders as `untyped` and is decided there too.
+                convention_facts.void_when_unknown = (Self::return_waits_on_call(&return_type)
+                    || return_type.has_untyped_member())
                     && self.is_void_when_unknown_by_name(class_name, &method_name);
             }
         }

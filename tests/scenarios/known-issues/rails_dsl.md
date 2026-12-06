@@ -159,3 +159,50 @@ class Download < ApplicationRecord
   def a: -> untyped
 end
 ```
+
+## A caller of a set_ method reads void wherever it is written
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Member < ApplicationRecord
+  def set_label = label
+
+  def read_early = set_label
+
+  def label
+    if @custom
+      @custom
+    else
+      "default"
+    end
+  end
+
+  def custom=(value)
+    @custom = value
+  end
+
+  def read_late = set_label
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Member < ApplicationRecord
+  def set_label: -> void
+  def read_early: -> void
+  def label: -> untyped
+  def custom=: (untyped value) -> untyped
+  def read_late: -> void
+end
+```
