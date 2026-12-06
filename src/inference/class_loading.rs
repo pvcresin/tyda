@@ -169,8 +169,25 @@ impl<'a> InferenceEngine<'a> {
             })
             .collect();
         for (owner, name) in forgotten {
+            let Some(accessor) = self
+                .registry
+                .lookup_method_def(&owner, name.as_str(), false)
+                .cloned()
+            else {
+                continue;
+            };
             self.registry
                 .remove_method_variant(&owner, name.as_str(), false);
+            // An ancestor's method of the same name would answer the read here, while the
+            // merged registry still reaches the column accessor first.
+            if self
+                .registry
+                .first_method_call_owner_cached(class_name, name.as_str(), false)
+                .is_some_and(|(exposed, _)| exposed.as_ref() != owner)
+            {
+                self.registry.add_method_def(&owner, accessor);
+                self.registry.clear_owner_lookup_cache_after_method_change();
+            }
         }
     }
 

@@ -4631,7 +4631,7 @@ impl TypeRegistry {
         true
     }
 
-    fn clear_owner_lookup_cache_after_method_change(&self) {
+    pub(crate) fn clear_owner_lookup_cache_after_method_change(&self) {
         if self
             .owner_lookup_cache_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -5280,6 +5280,8 @@ impl TypeRegistry {
         if removed {
             self.refresh_mixin_hook_method_flag();
             self.mixin_hook_mixins_applied = false;
+            self.invalidate_owner_walks();
+            self.clear_owner_lookup_cache_after_method_change();
         }
     }
 
