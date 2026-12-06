@@ -145,6 +145,12 @@ pub(in crate::inference) trait Plugin: Sync {
         &[]
     }
 
+    /// Class-body calls the plugin collects that name attributes without replacing their
+    /// readers (`validates :name`).
+    fn class_body_methods_keeping_accessors(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     fn register_on_class(
         &self,
         _cx: &mut PluginCx<'_, '_>,
@@ -344,6 +350,56 @@ pub(in crate::inference) fn class_body_dsl_defines_no_accessor(method_name: &str
                     .iter()
                     .any(|prefix| method_name.starts_with(prefix))
             }))
+}
+
+/// What a class-body call does to the accessors of the names it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AccessorCall {
+    /// A known library call that defines none (`before_save`), one a plugin collects as
+    /// reading attributes (`validates`), or a Ruby visibility call.
+    Keeps,
+    /// A Ruby call that defines methods (`attr_accessor`), or a library macro a plugin
+    /// collects or knows to replace accessors (`serialize`, `mount_uploader`).
+    Defines,
+    /// A macro Tyda does not know. Defined in source, it may define methods.
+    Unknown,
+}
+
+pub(crate) fn class_body_accessor_call(method_name: &str) -> AccessorCall {
+    if defines_methods(method_name) {
+        AccessorCall::Defines
+    } else if keeps_accessors(method_name) {
+        AccessorCall::Keeps
+    } else {
+        AccessorCall::Unknown
+    }
+}
+
+/// Whether a call of this name defines methods: `AccessorCall::Defines`.
+pub(crate) fn defines_methods(method_name: &str) -> bool {
+    static DEFINING: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            PLUGINS
+                .iter()
+                .flat_map(|plugin| plugin.class_body_method_names().iter().copied())
+                .chain(ACCESSOR_REPLACING_MACROS.iter().copied())
+                .chain(super::method_surface::METHOD_DEFINING_CALLS.iter().copied())
+                .filter(|name| !keeps_accessors(name))
+                .collect()
+        });
+    DEFINING.contains(method_name)
+}
+
+fn keeps_accessors(method_name: &str) -> bool {
+    matches!(
+        method_name,
+        "private" | "protected" | "public" | "module_function" | "private_constant"
+    ) || class_body_dsl_defines_no_accessor(method_name)
+        || PLUGINS.iter().any(|plugin| {
+            plugin
+                .class_body_methods_keeping_accessors()
+                .contains(&method_name)
+        })
 }
 
 /// A gem macro that replaces the accessor of the column it names.

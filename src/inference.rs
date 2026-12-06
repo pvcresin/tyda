@@ -89,7 +89,9 @@ use hover::{
 use local_map::LocalMap;
 use node_guard::InferNodeGuard;
 pub use node_guard::set_infer_node_fuel_budget;
-pub(crate) use plugins::builtin_plugin_manifests;
+pub(crate) use plugins::{
+    AccessorCall, builtin_plugin_manifests, class_body_accessor_call, defines_methods,
+};
 pub(crate) use scope::Scope;
 use scope::{CorrelatedWorlds, ExceptionEntry, merge_identical_scope_maps, union_jump_locals};
 use self_effects::{SelfFactEffect, SelfWriteSummaries, SelfWrites};
@@ -678,6 +680,9 @@ pub struct InferenceEngine<'a> {
     late_ivar_reads: FxHashSet<(String, String)>,
     external_rbs: Option<&'a TypeRegistry>,
     merged_external_classes: FxHashSet<String>,
+    /// The classes and modules whose bodies this source has, when another source may replace a
+    /// column accessor (see `forget_column_accessors_replaced_elsewhere`).
+    source_class_bodies: Option<FxHashSet<String>>,
     /// How many class declarations were merged in from stdlib or external RBS on demand. An
     /// inference that saw this change may resolve more when it runs again.
     class_loads: usize,

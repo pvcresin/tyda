@@ -120,6 +120,15 @@ impl Plugin for ActiveModel {
         // diagnostics suppression even though only `validates` has a collector.
         &["validates_"]
     }
+
+    fn class_body_methods_keeping_accessors(&self) -> &'static [&'static str] {
+        // Confirmation defines `<name>_confirmation`, not `<name>`.
+        &[
+            "validates",
+            "validates_confirmation_of",
+            "define_model_callbacks",
+        ]
+    }
 }
 
 const ACTIVE_MODEL_MODULES: &[&str] = &[

@@ -257,6 +257,19 @@ impl Plugin for ActiveRecord {
     fn class_body_method_names(&self) -> &'static [&'static str] {
         CLASS_BODY_METHODS
     }
+
+    fn class_body_methods_keeping_accessors(&self) -> &'static [&'static str] {
+        // `scope` defines a class method; the others decorate an existing attribute or define
+        // methods under other names (`regenerate_token`).
+        &[
+            "scope",
+            "connects_to",
+            "encrypts",
+            "normalizes",
+            "generates_token_for",
+            "has_secure_token",
+        ]
+    }
 }
 
 pub(in crate::inference) fn synthetic_method_return(

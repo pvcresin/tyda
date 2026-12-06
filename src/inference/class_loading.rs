@@ -128,6 +128,50 @@ impl<'a> InferenceEngine<'a> {
         // By the `include M` convention, `M::ClassMethods` can be resolved as the includer's class methods, so once the module itself is merged, also explicitly load the nested `ClassMethods`. The gem's actual implementation does `base.extend(ClassMethods)` in a `self.included` hook (Concern just formalizes this), but a tapioca-generated RBI strips the body, so that hook edge isn't visible statically.
         // ClassMethods is a nested constant, not a mixin edge, so it needs to be loaded separately.
         self.ensure_external_class(&crate::sym::join_scope(class_name, "ClassMethods"));
+        self.forget_column_accessors_replaced_elsewhere(class_name);
+    }
+
+    /// A class body in another source may replace a column accessor the schema generated
+    /// (`serialize :settings`, `def settings`), and that body is merged only after this file.
+    /// Until then the accessor is unknown here, like any method another file defines, so calls
+    /// to it wait for the merged definition instead of taking the column type. The class whose
+    /// table has the column keeps the accessor when its body is in this source.
+    fn forget_column_accessors_replaced_elsewhere(&mut self, class_name: &str) {
+        let Some(bodies) = &self.source_class_bodies else {
+            return;
+        };
+        // A replay that reads the merged registry has the real accessors.
+        if self.replay_loads_workspace_classes || bodies.contains(class_name) {
+            return;
+        }
+        let Some(names) = self
+            .external_rbs
+            .and_then(|registry| registry.source_accessor_overrides(class_name))
+        else {
+            return;
+        };
+        let forgotten: Vec<(String, Sym)> = names
+            .iter()
+            .filter_map(|name| {
+                let (owner, false) = self.registry.first_method_call_owner_cached(
+                    class_name,
+                    name.as_str(),
+                    false,
+                )?
+                else {
+                    return None;
+                };
+                (!bodies.contains(owner.as_ref())
+                    && self
+                        .registry
+                        .is_schema_column_accessor(owner.as_ref(), name.as_str()))
+                .then(|| (owner.to_string(), *name))
+            })
+            .collect();
+        for (owner, name) in forgotten {
+            self.registry
+                .remove_method_variant(&owner, name.as_str(), false);
+        }
     }
 
     fn ensure_external_class_in_scope(&mut self, scope_class: &str, raw_name: &str) {

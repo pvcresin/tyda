@@ -8342,11 +8342,10 @@ fn diagnostics_apply_constant_mixins_on_classes_from_another_file() {
     assert_eq!(missing, ["Query#nope"], "{stdout}");
 }
 
-// Known issue: a model's body can serialize a column or redefine its reader, but another file
-// sees only the schema, so a read there takes the raw column type. Both reads should be
-// `Hash[untyped, untyped]?`, the return of `Repository#extra_info`.
+// A model's body can serialize a column or redefine its reader. A read in another file waits
+// for the merged definition instead of taking the schema type.
 #[test]
-fn known_issue_read_in_another_file_ignores_serialize_and_reader_override() {
+fn read_in_another_file_sees_serialize_and_reader_override() {
     let stdout = render_rails_project(&[
         (
             "db/schema.rb",
@@ -8369,6 +8368,7 @@ fn known_issue_read_in_another_file_ignores_serialize_and_reader_override() {
                 "    h = read_attribute(:extra_info)\n",
                 "    h.is_a?(Hash) ? h : nil\n",
                 "  end\n",
+                "  def local_info = extra_info\n",
                 "end\n",
             ),
         ),
@@ -8381,15 +8381,120 @@ fn known_issue_read_in_another_file_ignores_serialize_and_reader_override() {
             "class RepositoryReader\n  def info = Repository.new.extra_info\nend\n",
         ),
     ]);
-    assert!(
-        stdout.contains("  def extra_info: -> Hash[untyped, untyped]?\n"),
-        "{stdout}"
-    );
-    for line in ["  def own_info: -> String?\n", "  def info: -> String?\n"] {
-        assert!(
-            stdout.contains(line),
-            "known issue fixed; drop this check and expect Hash[untyped, untyped]?: {stdout}"
-        );
+    for line in [
+        "  def extra_info: -> Hash[untyped, untyped]?\n",
+        "  def local_info: -> Hash[untyped, untyped]?\n",
+        "  def own_info: -> Hash[untyped, untyped]?\n",
+        "  def info: -> Hash[untyped, untyped]?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+// Only a column the model's body may replace waits for the merged definition. One the body
+// only validates keeps the schema type, and so does one a call names without replacing it.
+#[test]
+fn read_in_another_file_keeps_columns_the_model_does_not_replace() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"users\" do |t|\n",
+                "    t.string \"email\"\n",
+                "    t.string \"nickname\"\n",
+                "    t.string \"avatar\"\n",
+                "    t.json \"settings\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/user.rb",
+            concat!(
+                "class User < ApplicationRecord\n",
+                "  validates :email, presence: true\n",
+                "  audited_attribute :nickname\n",
+                "  mount_uploader :avatar, AvatarUploader\n",
+                "  serialize :settings, type: Hash\n",
+                "  def own_email = email\n",
+                "  def email=(value)\n",
+                "    super(value.strip)\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/services/profile.rb",
+            concat!(
+                "class Profile\n",
+                "  def email = User.new.email\n",
+                "  def nickname = User.new.nickname\n",
+                "  def avatar = User.new.avatar\n",
+                "  def settings = User.new.settings\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def own_email: -> String?\n",
+        "  def email: -> String?\n",
+        "  def nickname: -> String?\n",
+        "  def avatar: -> untyped\n",
+        "  def settings: -> Hash[untyped, untyped]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn read_in_another_file_takes_a_typed_reader_override_and_the_column_for_an_untyped_one() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"users\" do |t|\n",
+                "    t.string \"name\"\n",
+                "    t.string \"nickname\"\n",
+                "    t.string \"token\"\n",
+                "    t.boolean \"admin\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/user.rb",
+            concat!(
+                "class User < ApplicationRecord\n",
+                "  def nickname = name.to_s\n",
+                "  def token = Object.const_get(:Vault).call(self[:token])\n",
+                "  def admin? = Object.const_get(:Roles).call(self)\n",
+                "  def own_nickname = nickname\n",
+                "  def own_token = token\n",
+                "  def own_admin = admin?\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/services/profile.rb",
+            concat!(
+                "class Profile\n",
+                "  def nickname = User.new.nickname\n",
+                "  def token = User.new.token\n",
+                "  def admin = User.new.admin?\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def nickname: -> String\n",
+        "  def own_token: -> String?\n",
+        "  def token: -> String?\n",
+        "  def own_admin: -> bool\n",
+        "  def admin: -> bool\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
     }
 }
 
@@ -8419,6 +8524,69 @@ fn self_receiver_call_into_another_file_types_the_argument() {
     assert!(
         stdout.contains("  def measure: (String value) -> Integer\n"),
         "{stdout}"
+    );
+}
+
+// Known issue: in the model's own file, a read of a column whose reader the model replaces with
+// a typed def keeps the schema type. `User#own_nickname` should return `String`, the return of
+// `User#nickname`, as a read from another file does.
+#[test]
+fn known_issue_own_file_read_ignores_typed_reader_override() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"users\" do |t|\n",
+                "    t.string \"name\"\n",
+                "    t.string \"nickname\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/user.rb",
+            concat!(
+                "class User < ApplicationRecord\n",
+                "  def nickname = name.to_s\n",
+                "  def own_nickname = nickname\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(stdout.contains("  def nickname: -> String\n"), "{stdout}");
+    assert!(
+        stdout.contains("  def own_nickname: -> String?\n"),
+        "{stdout}"
+    );
+}
+
+// Known issue: a reader that a concern defines over a column is only known in the model's own
+// file, which includes the concern. A read from another file keeps the schema type.
+// `Profile#nickname` should return `Integer`, the return of `Nicknamed#nickname`.
+#[test]
+fn known_issue_read_in_another_file_ignores_reader_override_from_concern() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"users\" do |t|\n    t.string \"nickname\"\n  end\nend\n",
+        ),
+        (
+            "app/models/concerns/nicknamed.rb",
+            "module Nicknamed\n  extend ActiveSupport::Concern\n  def nickname = 1\nend\n",
+        ),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\n  include Nicknamed\nend\n",
+        ),
+        (
+            "app/services/profile.rb",
+            "class Profile\n  def nickname = User.new.nickname\nend\n",
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def nickname: -> String?\n"),
+        "known issue fixed; drop this check and expect `def nickname: -> Integer`: {stdout}"
     );
 }
 

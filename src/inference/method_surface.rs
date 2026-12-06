@@ -12,7 +12,7 @@ use crate::registry::{MacroSurfaceFacts, MixinKind};
 use crate::types::Sym;
 
 /// Calls on self that define methods Tyda does not replay from a macro body.
-const METHOD_DEFINING_CALLS: &[&str] = &[
+pub(super) const METHOD_DEFINING_CALLS: &[&str] = &[
     "class_eval",
     "class_exec",
     "module_eval",

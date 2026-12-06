@@ -3156,11 +3156,15 @@ pub(crate) struct SourceDeclarationIndex {
     namespaces: FxHashSet<Box<str>>,
     /// `Owner.method` -> the keys of the literal Hash its body is.
     literal_hash_methods: FxHashMap<Box<str>, Box<[Box<str>]>>,
+    /// Class -> instance methods its body may define over a column accessor.
+    accessor_overrides: FxHashMap<Sym, FxHashSet<Sym>>,
 }
 
 impl SourceDeclarationIndex {
     fn is_empty(&self) -> bool {
-        self.namespaces.is_empty() && self.literal_hash_methods.is_empty()
+        self.namespaces.is_empty()
+            && self.literal_hash_methods.is_empty()
+            && self.accessor_overrides.is_empty()
     }
 
     fn extend(&mut self, other: &Self) {
@@ -3168,6 +3172,12 @@ impl SourceDeclarationIndex {
         for (method, keys) in &other.literal_hash_methods {
             self.literal_hash_methods
                 .insert(method.clone(), keys.clone());
+        }
+        for (class, names) in &other.accessor_overrides {
+            self.accessor_overrides
+                .entry(*class)
+                .or_default()
+                .extend(names.iter().copied());
         }
     }
 }
@@ -3461,10 +3471,44 @@ impl TypeRegistry {
                 .literal_hash_methods
                 .insert(method.into_boxed_str(), keys);
         }
+        // Only a column of some table has a generated accessor to replace.
+        let columns: FxHashSet<&str> = self
+            .class_data
+            .values()
+            .filter_map(|data| data.cold().dirty_method_pattern.as_ref())
+            .flat_map(|pattern| pattern.columns.iter().map(|(column, _)| column.as_str()))
+            .collect();
+        let index = Arc::make_mut(&mut self.source_declarations);
+        for (class, names) in declarations.accessor_overrides.resolve() {
+            let mut names = names
+                .iter()
+                .filter(|name| columns.contains(name.as_str()))
+                .map(Sym::new)
+                .peekable();
+            if names.peek().is_some() {
+                index
+                    .accessor_overrides
+                    .entry(Sym::new(&class))
+                    .or_default()
+                    .extend(names);
+            }
+        }
     }
 
     pub(crate) fn source_declares_namespace(&self, name: &str) -> bool {
         self.source_declarations.namespaces.contains(name)
+    }
+
+    pub(crate) fn has_source_accessor_overrides(&self) -> bool {
+        !self.source_declarations.accessor_overrides.is_empty()
+    }
+
+    /// The instance methods the body of `class_name` in some source may define over a column
+    /// accessor (see `analysis::source_accessor_overrides`).
+    pub(crate) fn source_accessor_overrides(&self, class_name: &str) -> Option<&FxHashSet<Sym>> {
+        self.source_declarations
+            .accessor_overrides
+            .get(&Sym::new(class_name))
     }
 
     /// The keys of the literal Hash `owner.method` returns in some source file.
@@ -4723,6 +4767,31 @@ impl TypeRegistry {
     ) -> bool {
         self.generated_column_accessor_slot(class_name, method_name, is_singleton)
             .is_some()
+    }
+
+    /// Whether `owner`'s instance method `name` is still the column accessor generated from the
+    /// schema, which no DSL or definition known here has replaced.
+    pub(crate) fn is_schema_column_accessor(&self, owner: &str, name: &str) -> bool {
+        let Some(data) = self.class_data.get(owner) else {
+            return false;
+        };
+        let Some(idx) = self.generated_column_accessor_slot(owner, name, false) else {
+            return false;
+        };
+        let column = name
+            .strip_suffix('=')
+            .or_else(|| name.strip_suffix('?'))
+            .unwrap_or(name);
+        let cold = data.cold();
+        data.methods[idx].attr_ivar.is_none()
+            && !cold
+                .replaced_column_accessors
+                .iter()
+                .any(|replaced| replaced.as_str() == column)
+            && !cold
+                .generated_module_methods
+                .iter()
+                .any(|((method, is_singleton), _)| !*is_singleton && method.as_str() == name)
     }
 
     /// The column's schema type when every class `class_name` reaches (a module reaches its
@@ -7020,14 +7089,61 @@ impl TypeRegistry {
         prefer_singleton: bool,
         ty: Type,
     ) -> Type {
-        if prefer_singleton || !matches!(ty, Type::Untyped) {
+        if prefer_singleton {
             return ty;
         }
-        if !self.resolved_method_is_synthetic_dsl(class_name, method_name) {
-            return ty;
+        if !matches!(ty, Type::Untyped)
+            || !self.resolved_method_is_synthetic_dsl(class_name, method_name)
+        {
+            return self.column_type_under_untyped_override(class_name, method_name, ty);
         }
         self.schema_column_accessor_type(class_name, method_name)
             .unwrap_or(ty)
+    }
+
+    /// A read of a column reader that a source `def` replaces, made in a file without the
+    /// `def` (see `analysis::AccessorOverrides`), takes the column type when the `def` returns
+    /// `untyped`, as a read in the model's own file does. `resolved` is the `def`'s return as
+    /// far as it resolves; a reference left in it prints as `untyped`, and once it resolves
+    /// the reads of the `def` run again.
+    fn column_type_under_untyped_override(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        resolved: Type,
+    ) -> Type {
+        if !self.has_source_accessor_overrides() {
+            return resolved;
+        }
+        let untyped = match &resolved {
+            Type::Union(parts) => parts.iter().all(Type::renders_as_untyped),
+            _ => resolved.renders_as_untyped(),
+        };
+        if !untyped || !self.is_column_reader_replaced_by_source_def(class_name, method_name) {
+            return resolved;
+        }
+        self.schema_column_accessor_type(class_name, method_name)
+            .unwrap_or(resolved)
+    }
+
+    fn is_column_reader_replaced_by_source_def(&self, class_name: &str, method_name: &str) -> bool {
+        let Some((owner, false)) =
+            self.resolve_first_method_call_owner_ref(class_name, method_name, false)
+        else {
+            return false;
+        };
+        let Some(data) = self.class_data.get(owner) else {
+            return false;
+        };
+        self.source_accessor_overrides(owner)
+            .is_some_and(|names| names.contains(&Sym::new(method_name)))
+            && Self::method_for_lookup_kind(data, method_name, Some(false))
+                .is_some_and(|method| method.origin.is_user_source() && method.attr_ivar.is_none())
+            && !data
+                .cold()
+                .replaced_column_accessors
+                .iter()
+                .any(|replaced| replaced.as_str() == method_name)
     }
 
     fn resolved_method_is_synthetic_dsl(&self, class_name: &str, method_name: &str) -> bool {
@@ -11333,6 +11449,11 @@ impl TypeRegistry {
             let resolved = Self::deferred_self_return(&resolved, &resolved_receiver);
             let resolved =
                 Self::keep_receiver_type_arguments(resolved, &resolved_receiver, &method_name);
+            let resolved = if prefer_singleton {
+                resolved
+            } else {
+                self.column_type_under_untyped_override(receiver_class, &method_name, resolved)
+            };
             if Self::is_concrete_for_global_resolve(&resolved) {
                 resolved
             } else if let Some(ivar_ty) =
@@ -11451,6 +11572,11 @@ impl TypeRegistry {
                             budget,
                         );
                         visiting.remove(&(*class_name, *method_name));
+                        let resolved = self.column_type_under_untyped_override(
+                            class_name,
+                            method_name,
+                            resolved,
+                        );
                         if Self::is_concrete_for_global_resolve(&resolved) {
                             self.bind_instance_outside_ref_class(
                                 context_class,
@@ -12533,6 +12659,10 @@ impl TypeRegistry {
                 let mut resolved = self.resolve_param_refs_from_resolved(&raw, &params);
                 if let Some(block) = own_block {
                     resolved = Self::substitute_block_return_refs(&resolved, &|| block.clone());
+                }
+                if !is_singleton {
+                    resolved =
+                        self.column_type_under_untyped_override(ref_class, method_name, resolved);
                 }
                 if resolved != Type::Untyped {
                     return self.bind_instance_outside_ref_class(class_name, ref_class, resolved);
