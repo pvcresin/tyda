@@ -2051,7 +2051,7 @@ fn date_minus_a_nullable_date_reads_the_date_overload() {
 }
 
 #[test]
-fn known_issue_argument_appended_to_a_string_local_is_not_checked() {
+fn argument_appended_to_a_string_local_is_checked() {
     let source = concat!(
         "class Label\n",
         "  def suffix = rand > 0.5 ? \"x\" : nil\n",
@@ -2068,15 +2068,18 @@ fn known_issue_argument_appended_to_a_string_local_is_not_checked() {
         "  end\n",
         "end\n",
     );
-    // Known issue: the argument of `<<` on a String local is not inferred, so lines 5 and 6
-    // are not reported (and hold no reference sites for coverage). The same call on an Array
-    // is checked.
+    // `String#<<` returns its receiver whatever it is given, but the argument is still an
+    // expression: it is checked like the argument of the same call on an Array.
     for compact in [false, true] {
         let missing = missing_methods_in(source, compact);
         assert_eq!(
             missing,
-            [(11, "NilClass#upcase".to_string())],
-            "known issue fixed (compact: {compact}); drop this check and assert lines 5, 6 and 11"
+            [
+                (5, "NilClass#upcase".to_string()),
+                (6, "NilClass#upcase".to_string()),
+                (11, "NilClass#upcase".to_string()),
+            ],
+            "compact: {compact}"
         );
     }
 }

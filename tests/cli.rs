@@ -959,6 +959,15 @@ fn coverage_includes_arguments_of_unresolved_receiver_calls() {
 }
 
 #[test]
+fn coverage_includes_arguments_appended_to_a_string() {
+    let by_kind =
+        coverage_by_kind("def text\n  s = +\"\"\n  s << \"value\".length.to_s\n  s\nend\n");
+    // `+""`, `<<`, and the two calls inside the argument of `<<`.
+    assert_eq!(by_kind["method_call"]["total"], 4);
+    assert_eq!(by_kind["method_call"]["typed"], 4);
+}
+
+#[test]
 fn coverage_counts_methods_a_source_dsl_call_declares() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let rb_file = dir.path().join("delegators.rb");
