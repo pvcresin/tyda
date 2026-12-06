@@ -157,10 +157,11 @@ impl<'a> InferenceEngine<'a> {
         })
     }
 
-    /// A block call on an unknown or deferred receiver inside a call chain or an argument
-    /// (`x.then { }.tap { |a| a.y }`, `update(names: x.reject { |a| a.y })`) gets no value walk.
-    /// The statement's walk enters it here once, like a statement call.
-    fn process_receiver_chain_unwalked_block(
+    /// A block call on an unknown or deferred receiver gets no value walk. In the receiver chain
+    /// or an argument of a statement call (`x.then { }.tap { |a| a.y }`,
+    /// `update(names: x.reject { |a| a.y })`), the statement's walk enters it here once, like a
+    /// statement call.
+    fn process_unwalked_operand_blocks(
         &mut self,
         class_name: &str,
         call_node: &ruby_prism::CallNode<'_>,
@@ -191,7 +192,7 @@ impl<'a> InferenceEngine<'a> {
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
     ) {
-        self.process_receiver_chain_unwalked_block(class_name, call_node, parse_result, scope);
+        self.process_unwalked_operand_blocks(class_name, call_node, parse_result, scope);
         if self.process_rspec_dsl_call(class_name, call_node, parse_result, scope) {
             return;
         }
