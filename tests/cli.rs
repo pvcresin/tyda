@@ -8319,3 +8319,111 @@ fn diagnostics_apply_constant_mixins_on_classes_from_another_file() {
         .collect();
     assert_eq!(missing, ["Query#nope"], "{stdout}");
 }
+
+// Known issue: a model's body can serialize a column or redefine its reader, but another file
+// sees only the schema, so a read there takes the raw column type. Both reads should be
+// `Hash[untyped, untyped]?`, the return of `Repository#extra_info`.
+#[test]
+fn known_issue_read_in_another_file_ignores_serialize_and_reader_override() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"repositories\" do |t|\n",
+                "    t.string \"type\"\n",
+                "    t.text \"extra_info\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/repository.rb",
+            concat!(
+                "class Repository < ApplicationRecord\n",
+                "  serialize :extra_info\n",
+                "\n",
+                "  def extra_info\n",
+                "    h = read_attribute(:extra_info)\n",
+                "    h.is_a?(Hash) ? h : nil\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/repository/fossil.rb",
+            "class Repository::Fossil < Repository\n  def own_info = extra_info\nend\n",
+        ),
+        (
+            "app/services/repository_reader.rb",
+            "class RepositoryReader\n  def info = Repository.new.extra_info\nend\n",
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def extra_info: -> Hash[untyped, untyped]?\n"),
+        "{stdout}"
+    );
+    for line in ["  def own_info: -> String?\n", "  def info: -> String?\n"] {
+        assert!(
+            stdout.contains(line),
+            "known issue fixed; drop this check and expect Hash[untyped, untyped]?: {stdout}"
+        );
+    }
+}
+
+// Known issue: a class method's self call to a method defined in another file resolves at the
+// end without knowing it ran on the class object, so an instance method of the same name wins.
+// `Child.baz` should return `"s"`, the return of `Base.foo`.
+#[test]
+fn known_issue_class_method_self_call_into_another_file_reaches_the_instance_method() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("a_base.rb"),
+        "class Base\n  def foo = 1\n  def self.foo = \"s\"\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("b_child.rb"),
+        "class Child < Base\n  def self.baz = foo\nend\n",
+    )
+    .expect("failed to write source");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def self.baz: -> 1\n"),
+        "known issue fixed; drop this check and expect `def self.baz: -> \"s\"`: {stdout}"
+    );
+}
+
+// Known issue: `Issue.open` is deferred in a file without the model body, but resolving the
+// local that holds it for the next call reaches the private `Kernel#open`, so `where` runs on
+// `IO?`. `Reminder.split` should return `ActiveRecord::Relation[Issue]`.
+#[test]
+fn known_issue_deferred_scope_named_like_kernel_open_resolves_to_io_for_the_next_call() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"issues\" do |t|\n    t.boolean \"is_closed\"\n  end\nend\n",
+        ),
+        (
+            "app/models/issue.rb",
+            "class Issue < ApplicationRecord\n  scope :open, -> { where(is_closed: false) }\nend\n",
+        ),
+        (
+            "app/models/reminder.rb",
+            concat!(
+                "class Reminder\n",
+                "  def self.split\n",
+                "    opened = Issue.open\n",
+                "    opened.where(is_closed: true)\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def self.split: -> untyped\n"),
+        "known issue fixed; drop this check and expect ActiveRecord::Relation[Issue]: {stdout}"
+    );
+}
