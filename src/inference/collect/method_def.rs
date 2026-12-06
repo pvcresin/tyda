@@ -729,18 +729,40 @@ impl<'a> InferenceEngine<'a> {
         if let Some(body) = def_node.body() {
             last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
         }
+        let mut convention_facts = crate::registry::ConventionFacts {
+            is_abstract: !is_singleton
+                && def_node
+                    .body()
+                    .is_some_and(|body| Self::body_only_raises_not_implemented(&body)),
+            tail_self_call: if is_singleton {
+                None
+            } else {
+                def_node
+                    .body()
+                    .and_then(|body| Self::last_statement_self_call_name(&body))
+                    .filter(|_| {
+                        self.registry
+                            .class_data_for(class_name)
+                            .is_some_and(|data| data.is_module)
+                    })
+            },
+            void_when_unknown: false,
+        };
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
-        if !is_singleton
-            && !return_is_replay_placeholder
-            && self.is_void_by_convention_ex(
+        if !is_singleton && !return_is_replay_placeholder {
+            if self.is_void_by_convention_ex(
                 class_name,
                 &method_name,
                 &return_type,
                 last_is_ivar_assign,
-            )
-        {
-            return_type = Type::Void;
+            ) {
+                return_type = Type::Void;
+            } else {
+                // A deferred return may still resolve to a type, so the rule waits for it.
+                convention_facts.void_when_unknown = Self::return_waits_on_call(&return_type)
+                    && self.is_void_when_unknown_by_name(class_name, &method_name);
+            }
         }
 
         // A bare `new` builds an instance unless the class defines its own `self.new`.
@@ -803,6 +825,14 @@ impl<'a> InferenceEngine<'a> {
                 None
             },
         );
+        if !is_singleton && convention_facts.any() {
+            self.registry.set_convention_facts(
+                class_name,
+                &method_name,
+                method_loc,
+                convention_facts,
+            );
+        }
 
         if method_name == "initialize" && !is_singleton {
             let passthroughs = def_node

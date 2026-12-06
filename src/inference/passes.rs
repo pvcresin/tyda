@@ -632,7 +632,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = Self::resolve_general_method_refs_depth(
                     registry,
                     context_class,
@@ -649,6 +650,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::TruthyProjection(inner)
                         | Type::FalsyProjection(inner)
                         | Type::NonNilProjection(inner)
+                        | Type::OrWriteReader(inner)
                             if Self::type_contains_method_ref(inner) =>
                         {
                             part.clone()
@@ -723,7 +725,8 @@ impl<'a> InferenceEngine<'a> {
             ),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = Self::resolve_general_method_refs_depth(
                     registry,
                     context_class,
@@ -749,6 +752,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::TruthyProjection(_) => Type::TruthyProjection(Box::new(resolved_inner)),
                 Type::FalsyProjection(_) => Type::FalsyProjection(Box::new(resolved_inner)),
                 Type::NonNilProjection(_) => Type::NonNilProjection(Box::new(resolved_inner)),
+                Type::OrWriteReader(_) => Type::OrWriteReader(Box::new(resolved_inner)),
                 _ => ty.clone(),
             }
         } else {
@@ -756,6 +760,7 @@ impl<'a> InferenceEngine<'a> {
                 Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                 Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                 Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                 _ => None,
             };
             projected.unwrap_or(Type::Bot)
@@ -774,7 +779,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => Self::type_contains_method_ref(inner),
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => Self::type_contains_method_ref(inner),
             Type::Array(Some(inner)) => Self::type_contains_method_ref(inner),
             Type::SplatRef(_) => true,
             Type::Tuple(elems) => elems.iter().any(Self::type_contains_method_ref),
@@ -1127,7 +1133,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => Self::type_contains_param_ref(subject),
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::type_contains_param_ref(subject),
             Type::ReceiverMethodRef(receiver_type, _) => {
                 Self::type_contains_param_ref(receiver_type)
             }
@@ -1385,6 +1392,57 @@ impl<'a> InferenceEngine<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Loads, from the workspace context, the classes of other files that replace this file's
+    /// abstract methods (`raise NotImplementedError`) read by self calls, so those calls read
+    /// the same definitions as the workspace does.
+    pub fn load_abstract_method_overriders(&mut self) {
+        let Some(external) = self.external_rbs else {
+            return;
+        };
+        let file_classes: FxHashSet<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        let abstract_methods = self
+            .registry
+            .abstract_methods_read_by_self_calls(&file_classes);
+        let mut to_load: Vec<String> = Vec::new();
+        for (class_name, method_name) in abstract_methods {
+            to_load
+                .extend(external.overriding_descendants(class_name.as_str(), method_name.as_str()));
+        }
+        for class_name in to_load {
+            self.ensure_external_class(&class_name);
+        }
+    }
+
+    /// Settles this file's module methods that end in an abstract self call (see
+    /// `TypeRegistry::settle_abstract_self_call_returns`).
+    pub fn settle_abstract_self_call_returns(&mut self) {
+        let file_classes: FxHashSet<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        self.registry
+            .settle_abstract_self_call_returns(&file_classes);
+    }
+
+    /// `void` for this file's convention methods whose return stays unknown.
+    pub fn apply_void_when_unknown_returns(&mut self) {
+        let class_names: Vec<Sym> = self
+            .registry
+            .file_contribution_names()
+            .iter()
+            .map(Sym::new)
+            .collect();
+        self.registry
+            .apply_void_when_unknown_returns(Some(&class_names));
     }
 
     pub fn preload_receiver_reference_types(&mut self) {
@@ -1930,7 +1988,8 @@ impl<'a> InferenceEngine<'a> {
             ),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner =
                     Self::substitute_param_refs_with_keywords(inner, param_types, keyword_types);
                 if Self::type_contains_param_ref(&resolved_inner) {
@@ -1942,6 +2001,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::NonNilProjection(_) => {
                             Type::NonNilProjection(Box::new(resolved_inner))
                         }
+                        Type::OrWriteReader(_) => Type::OrWriteReader(Box::new(resolved_inner)),
                         _ => unreachable!(),
                     }
                 } else {
@@ -1949,6 +2009,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                         Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                         Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                        Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                         _ => unreachable!(),
                     };
                     projected.unwrap_or(Type::Bot)

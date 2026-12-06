@@ -10,7 +10,8 @@ impl<'a> InferenceEngine<'a> {
             Type::ParamRef(_) | Type::KeywordParamRef(_) => true,
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => Self::ivar_value_names_writer_param(inner),
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => Self::ivar_value_names_writer_param(inner),
             Type::Union(parts) => parts.iter().any(Self::ivar_value_names_writer_param),
             _ => false,
         }

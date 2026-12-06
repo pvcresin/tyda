@@ -68,7 +68,7 @@ Tyda は Ruby / Rails のコードから型を推論し、RBS を出力する CL
 - 多重代入（右辺の要素数が分からない splat は Array として分解する）、右辺型を使った RBS operator overload の選択と source-defined operator を優先する operator-write、method 内の instance variable 再代入（literal を receiver にする引数・block なしの call の結果も含む。式が読む fact は末尾の call より先に評価される）、文字列・シンボル補間（静的な literal / union の展開を含む）
 - RBS overload は呼び出しの引数の型で選ぶ。union の引数を丸ごと受け取る overload がなければメンバーごとに選び、戻り値を union にする（`Date.today - (flag ? 1 : Date.today)` は `Date | Rational`）。どの overload も受け取らないメンバーは実行時に例外になるので戻り値に加えない。`T | nil` の receiver は `T` と同じ overload を選び、引数が分からず overload ごとに戻り値が違う場合は `T` と同じく `untyped` にする。型が分かっている instance variable の receiver も引数で選ぶ（`@to - @from` は `Rational`、`@level * 256` は `Integer`）。引数を保持しない遅延参照は、すべての overload が引数を必要とし戻り値が異なる method（`Date#-` など）を先頭の overload で推測せず `untyped` にする
 - Thread / Fiber / Queue の bounded な値伝播。Queue は未解決の要素型を既知の sentinel 要素で上書きしない
-- 呼び出し側の引数から parameter 型を集める。`untyped` だけの引数と `untyped` の腕を持つ引数は型を加えず、`untyped` と `nil` の union は `untyped` のまま保ち、到達不能な分岐の `bot` 引数は加えない。要素数が分からない splat 引数は arity が合うすべての要素数で束縛し、optional parameter にも要素型を加える。Ruby が暗黙に呼ぶ writer（多重代入の `a.b, c[i] = ...` の `b=` / `[]=`、`a.b += 1` や `a.b &&= v` の `b=`）も通常の呼び出しとして記録する。親クラスの本体にある `self` 呼び出しの引数は、その method を上書きするすべてのサブクラスの定義へ渡す（superclass chain が対象で、mixin の上書きは対象外）。呼び先が親自身にないか、本体が返らない（`raise NotImplementedError` の）場合は、親の呼び出しがサブクラスの戻り値を読む
+- 呼び出し側の引数から parameter 型を集める。`untyped` だけの引数と `untyped` の腕を持つ引数は型を加えず、`untyped` と `nil` の union は `untyped` のまま保ち、到達不能な分岐の `bot` 引数は加えない。要素数が分からない splat 引数は arity が合うすべての要素数で束縛し、optional parameter にも要素型を加える。Ruby が暗黙に呼ぶ writer（多重代入の `a.b, c[i] = ...` の `b=` / `[]=`、`a.b += 1` や `a.b &&= v` の `b=`）も通常の呼び出しとして記録する。親クラスの本体にある `self` 呼び出しの引数は、その method を上書きするすべてのサブクラスの定義へ渡す（superclass chain が対象で、mixin の上書きは対象外）。呼び先が親自身にないか、本体が返らない（`raise NotImplementedError` の）場合は、親の呼び出しがサブクラスの戻り値を読む。module のメソッドが、本体が `raise NotImplementedError` だけの同じ module のメソッドへの self 呼び出しで終わり、そのために戻り値が `bot` になる場合は、module を include するクラス（とそのサブクラス）の定義の戻り値の union を宣言の戻り値にする（上書きの型が不明なら `untyped`。union の一部の `bot` には何も足さない）。LSP の表示は、現在のファイルの抽象メソッドを上書きする別ファイルのクラスを workspace から読み込んで同じ規則で解決する
 - splat は Ruby の `to_a` 変換に従う。`[*x]`、`Kernel#Array(x)`、`push(*x)`、呼び出しの `*x` で同じ規則を使い、Array / Tuple はその要素、`nil` は要素なし、`to_a` を持つ値はその戻り値、`to_a` を持たない値は自身を要素にする（literal 以外の名前型はサブクラスが `to_a` を足し得るので要素数を確定しない）。parameter など後で分かる値は要素型だけを遅延参照として残し（値は `Array` のまま扱う）、型が分かってから展開する。`a[start, length] = v` と `a[range] = v` は Array の `v` を要素として加える。複数の block parameter は yield された単一の Array を分解し、`*rest` だけの block parameter は分解せずにそのまま受け取る（`[[1, "a"]].map { |*xs| xs }` は `Array[[[1, "a"]]]`）。`each_with_index` / `each_with_object` / `with_index` / `with_object` の Enumerator は 1 回に 2 つの値を yield する。`map` / `flat_map` / `filter_map` / `each` / `take_while` / `count` / `find_index` / `any?` 系 / `to_h` / `uniq` の block はそれを別々の引数として受け取り（`each_with_index.map { |s| s }` の `s` は要素）、ほかの Enumerable メソッドは 1 つの Array にまとめて渡す（`select` / `find` / `sort_by` など）。この Enumerator は直接の呼び出し、`lazy` を挟んだ呼び出し、同じスコープでそれだけを代入したローカル変数から判別する。`Enumerator#each` に block を渡すと、RBS どおり元の反復の戻り値（`R`）を返す。異なるクラスの union を receiver にした block 呼び出しは、クラスごとに解決して union にする（`(x ? [1] : (1..2)).each { }` は `Range[Integer] | [1]`）。Tuple の `each_slice(n)` は最後の短い slice を `nil` で埋めずに別の Tuple として yield する（`[1, 2, 3].each_slice(2)` は `[1, 2]` と `[3]`）。分解して受け取る block parameter では足りない位置が `nil` になる
 - local / ivar の配列への `<<` / `push` などの追加は、method 本体で1回だけ走る位置なら要素数を保った Tuple（`@items = []` の後の `def add = @items << 1` は `[1]`）、block / loop の本体では何回走るか分からないので Array にする。その method で代入していない ivar も local と同じく、block の走査回数に依存しない。要素型がまだ分からない（`untyped` を含む）Array に `<<` / `push` / `unshift` / `insert` / `concat` で追加しても `untyped` は残し、追加した要素だけの Array として確定させない（block の引数が呼び出し側の型で決まる場合、その型で本体を推論し直す）。`reduce([])` / `each_with_object([])` の空の初期値は「要素がまだない」配列で、要素が不明な配列とは区別する。block 内で別の block を呼んだ後の合流でも空のまま保つ。逆に `list += x` の `x` が不明なら、`list` の要素に `untyped` を加え、要素がまだない配列としては扱わない。`ids |= other` などの配列の演算子代入は、`other` の要素がまだ決まらない他の method の戻り値でも配列のまま参照を要素に残し、統合後に解決する。`concat` の引数がまだ決まらない他の method の戻り値（多重代入で取り出したその一部を含む）なら、`push(*x)` と同じく要素型を遅延参照として残し、戻り値が分かってから展開する。
 - 静的に名前を求められる `alias` / `define_method` / `attr_*`（Record / Tuple と小さな整数 literal の範囲（`(1..3).each`）の静的 iterator 内で束縛された属性名、静的に判定できる `next if` / `next unless`、束縛やDSLに影響しない条件付き代入を含む。receiver上でiterator methodが上書きされている場合は展開しない。生成 writer の戻り値は引数型に一致し、代入値は対応する reader にも反映。class body に直接書いた `define_method(:name) { |x| ... }` の block は `def` と同じく呼び出し元の引数型で推論し直す。名前を静的に求められない `define_method` を含むクラスは、計算された `include` と同じくメソッドの有無を証明できないとして `missing_method` を出さない）。self に対する attr_writer の呼び出し（`self.conn = nil`）は `@conn = nil` と同じく ivar の型に含める。class method の本体の最上位で `define_method` を呼ぶマクロ（`def self.flag(name) = define_method("#{name}?") { ... }`）は、class body でリテラル引数を渡して呼ぶと（`flag :admin`）、呼んだクラスにそのメソッドを定義する。block 内の self 呼び出しは呼んだクラスのメソッドで解決し、別ファイルのマクロも全ファイルの統合後に展開する。必須位置引数以外を持つ block と、条件付きで呼ぶ `define_method` は対象外 /
@@ -125,9 +125,14 @@ position 順（line/column 昇順）で並ぶため、複数回実行した出�
 ### 型カバレッジ
 
 `--coverage` は、compact scan が記録した推論サイトを最終 workspace registry で再解決し、
-宣言スロットと合わせて決定的な JSON として出力する。ファイル単体の解析で解決できなかった
-定数参照は、workspace merge 後の registry で改めて解決する。通常の RBS 出力ではサイトを
-保持しないため、明示的に指定した実行だけがこの追加コストを負う。
+宣言スロットと合わせて決定的な JSON として出力する。各参照サイトは、workspace 全体を merge・
+解決したあとに hover が表示する型で数える。ファイル単体の解析で解決できなかった定数参照と、
+走査時点では遅延参照（後方や別ファイルで定義された method の戻り値、ivar など）のまま `typed`
+にならなかったサイトは、merge 後の registry で RBS 出力と同じ遅延参照の解決を通して改めて分類する。
+分類は上がる方向だけに変わり、method 呼び出しは解決後の receiver が `typed` でなければ
+`unknown` のままである。遅延参照を持つサイトは coverage 実行でだけ保持し、そのうち格上げの
+余地があるものだけを残す。通常の RBS 出力ではサイトを保持しないため、明示的に指定した実行だけが
+この追加コストを負う。
 
 宣言と参照は意味の違う単位なので、レポートでは分母を分ける。
 
@@ -143,6 +148,7 @@ position 順（line/column 昇順）で並ぶため、複数回実行した出�
 
 同じサイトを複数回走査した場合（RBS の block を宣言の型なしと型ありで 2 回走査する、遅延参照の
 受け手が解決してから method を再走査するなど）は、hover と同じく型の付いた走査の結果を数える。
+遅延参照の再解決があるため、method の本体がたまたま再走査されたかどうかで数え方は変わらない。
 
 型構造が極端に大きい、または深い場合は、報告処理の上限を超えたサイトを安全側に `untyped`
 として扱う。これにより coverage の計測自体が入力によって無制限に膨らまないようにする。
@@ -213,7 +219,7 @@ routes、schema と、主要な gem plugin を扱う。対応 gem の正本は `
 - `normalizes` の `with:` lambda を `normalize_value_for` の本体として扱い、`value` 引数の型から戻り値を推論する
 - ActiveRecord model の `reflections` / `base_class` と instance の `readonly!` は既知 API として扱い、返り値は未解決なら `untyped` にする
 - ActiveRecord model の `connected_to` は block の値を返す。literal block ならその block の値、メソッド自身の block を `&block` で渡すなら `yield` と同じ値になる
-- ActiveRecord の `find_each` / `find_in_batches` / `in_batches` は block なしで enumerator（`in_batches` は `ActiveRecord::Batches::BatchEnumerator`）、block ありで `nil` を返す（Rails 7.1 / 8.0 の実装どおり）。model class がまだ分からない呼び出しも block の有無を覚えておき、統合後に同じ規則で解決する
+- ActiveRecord の `find_each` / `find_in_batches` / `in_batches` は block なしで enumerator（`in_batches` は `ActiveRecord::Batches::BatchEnumerator`）、block ありで `nil` を返す（Rails 7.1 / 8.0 の実装どおり）。model class がまだ分からない呼び出しも block の有無を覚えておき、統合後に同じ規則で解決する（別ファイルの model から始まる relation の連鎖 `Item.where(...).order(:id).find_each { }` も、受け手が決まるまで block の有無を保つ）
 - StateMachines は `state_machine` reader、`<attribute>_name`（`Symbol`）、state predicate、event method（`can_<event>?`、`<event>_transition` を含む）を追加する。machine descriptor の内部 API は `untyped` にする
 - Devise は `devise` に指定した module に対応する model instance method を追加し、`current_<scope>` はサインイン前に `nil` を返すため `Model?` にする。Paperclip は ActiveRecord model の `has_attached_file` から attachment reader を追加する。Rack::Attack が有効な場合、`Rack::Attack::Request` は `Rack::Request` の request method surface を継承する
 - `config/routes.rb` から `*_path` / `*_url` helper を生成する。ActionDispatch の命名規則に沿って `namespace` / `scope`（`as:`、動的 segment）/ `resources` / `resource`（`as:`、`only:` / `except:`、`shallow`）/ `member` / `collection` / `new` / `concern` / `concerns` / `direct` を合成し、除外された action の helper は生成しない。`config/routes/*.rb` の `draw` は未対応
@@ -222,6 +228,7 @@ routes、schema と、主要な gem plugin を扱う。対応 gem の正本は `
 - Concern などの module 内の self call は、別ファイルで include するクラスの定義から戻り値を解決する（controller concern の `params.permit(...)` は `ActionController::Parameters`）
 - `Rails.application.configure` の block では、receiver のない呼び出しを application の `self` で推論する
 - ActiveJob の `perform_later` と ActionMailer の `deliver_later` は Rails 7.0 以降 enqueue callback の中断で `false` を返し、`perform_now` は perform callback の中断で `false` を返す。Sidekiq の `perform_async` などは client middleware の中断で `nil` を返す。ActiveJob の判定は継承関係を優先し、名前が `Job` で終わることによる補完は superclass が未解決のクラスに限る（`Sidekiq::Job` を include するクラスや既知の ActiveRecord / controller / mailer の基底を継承するクラスは対象外）
+- 副作用のために呼ぶ慣習のメソッド（Rails mode の `set_*` / `assign_*` と migration の `up` / `down` / `change`、`*Job` / `*Worker` の `perform`）は、戻り値の型が最後まで分からない（`untyped`）ときだけ `void` にする。収集時に未解決だった呼び出し（`nil` との union、つまり `else` のない `if` の形も含む）は、戻り値の解決後に判定する。解決して型が分かればその型を返し、呼び出し側（別ファイルの呼び出しや、親 class の `perform_now` が読む subclass の `perform` も含む）は同じ結果を読む。CLI と LSP の表示で同じ判定になる
 - ActiveSupport の core extension は `active_support_core_ext`、時刻系は `active_support_time_ext` で有効化し、plugin の戻り値テーブルで補う。引数の型で戻り値が決まるもの（`Array#including` / `in_groups` など）は plugin が名前を宣言した呼び出しだけ引数を推論する。`String#to_date` などは空白だけの文字列で `nil` を返す。`humanize` などの文字列 inflection は、別ファイルの includer から解決した遅延 receiver でも Rails project では `String` を返す。`with_indifferent_access` は key を文字列にした `ActiveSupport::HashWithIndifferentAccess[K, V]` を返し、`Hash` の method をその型引数で解決する
 - Grape、GraphQL-Ruby、Devise、Doorkeeper、Sidekiq、Draper、AASM、CanCanCan などを plugin で補う。gem が生成しないメソッドは追加しない（GraphQL の `field` と resolver / mutation の `argument`、AMS 0.10 の serializer の association、Kredis の writer）
 - Rake が有効な project では、`String#ext` / `String#pathmap` の戻り値を `String` として扱う。Gemfile の引数なし `gemspec` は root の唯一の `*.gemspec` の gem 名も宣言済み gem として扱う

@@ -666,6 +666,8 @@ impl WorkspaceState {
             registry.add_external_type_param_counts(loader.loaded_class_type_param_counts());
         }
         report("stdlib-declarations");
+        registry.apply_void_when_unknown_returns(None);
+        report("void-when-unknown-returns");
         registry.prewarm_and_freeze_resolve_params();
         report("param-prewarm-total");
         registry.compact_after_batch_freeze();

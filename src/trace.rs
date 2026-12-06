@@ -167,6 +167,7 @@ fn has_ref(ty: &Type) -> bool {
         | Type::TruthyProjection(inner)
         | Type::FalsyProjection(inner)
         | Type::NonNilProjection(inner)
+        | Type::OrWriteReader(inner)
         | Type::SplatRef(inner)
         | Type::PatternIndexRef(inner, _)
         | Type::PatternRestRef(inner)
@@ -273,6 +274,7 @@ fn write_symbolic(ty: &Type, out: &mut String) {
         Type::TruthyProjection(inner) => projection("truthy", inner, out),
         Type::FalsyProjection(inner) => projection("falsy", inner, out),
         Type::NonNilProjection(inner) => projection("non-nil", inner, out),
+        Type::OrWriteReader(inner) => projection("or-write reader", inner, out),
         Type::PatternIndexRef(subject, index) => pattern(subject, &index.to_string(), out),
         Type::PatternRestRef(subject) => pattern(subject, "*", out),
         Type::PatternTrailingRef(subject, index) => {
@@ -553,6 +555,7 @@ impl Emitter<'_> {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner)
             | Type::PatternIndexRef(inner, _)
             | Type::PatternRestRef(inner)
