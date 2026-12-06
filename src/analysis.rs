@@ -2435,11 +2435,88 @@ struct AccessorOverrideScan {
     /// The call whose literal names continue on the next line (`attr_accessor :a,\n :b`),
     /// with the macro Tyda does not know it calls.
     continued: Option<Option<String>>,
+    /// A `delegate` call whose options may continue on the next lines.
+    delegate: Option<PendingDelegate>,
+}
+
+/// The names and argument text of a `delegate` call, read in full before naming the methods
+/// it defines.
+struct PendingDelegate {
+    owner: String,
+    names: Vec<String>,
+    arguments: String,
+}
+
+impl PendingDelegate {
+    /// The methods the call defines: the names, with the `prefix:` option applied
+    /// (`prefix: true` takes the `to:` target). A prefix or target that is not a literal
+    /// name leaves no name known.
+    fn defined_names(mut self) -> Vec<String> {
+        // A `:key => value` option is not a name.
+        let arguments = &self.arguments;
+        self.names.retain(|name| {
+            ![format!(":{name} =>"), format!(":{name}=>")]
+                .iter()
+                .any(|key| arguments.contains(key.as_str()))
+        });
+        let prefix = match keyword_option(&self.arguments, "prefix") {
+            None | Some("false" | "nil") => return self.names,
+            Some("true") => keyword_option(&self.arguments, "to").and_then(literal_name),
+            Some(value) => literal_name(value),
+        };
+        let Some(prefix) = prefix else {
+            return Vec::new();
+        };
+        self.names
+            .into_iter()
+            .map(|name| format!("{prefix}_{name}"))
+            .collect()
+    }
+}
+
+/// The value text of a keyword option (`key: value` or `:key => value`) in call arguments.
+fn keyword_option<'t>(arguments: &'t str, key: &str) -> Option<&'t str> {
+    let mut rest = arguments;
+    while let Some(at) = rest.find(key) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + key.len()..];
+        rest = after;
+        let value = if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            None
+        } else if let Some(value) = after.strip_prefix(':') {
+            (before != Some(':')).then_some(value)
+        } else if before == Some(':') {
+            after.trim_start().strip_prefix("=>")
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            let value = value.trim_start();
+            let end = value.find([',', ')']).unwrap_or(value.len());
+            return Some(value[..end].trim_end());
+        }
+    }
+    None
+}
+
+/// The method name a literal Symbol or String option value names.
+fn literal_name(value: &str) -> Option<&str> {
+    let name = match value.strip_prefix(':') {
+        Some(symbol) => symbol,
+        None => value
+            .strip_prefix(['"', '\''])
+            .and_then(|quoted| quoted.strip_suffix(['"', '\'']))?,
+    };
+    (method_name_prefix(name, false) == Some(name)).then_some(name)
 }
 
 impl AccessorOverrideScan {
     /// The names by class, with those of macros this file defines with a method definer.
-    fn finish(self) -> AccessorOverrides {
+    fn finish(mut self) -> AccessorOverrides {
+        if let Some(delegate) = self.delegate.take() {
+            let owner = delegate.owner.clone();
+            self.add_names(&owner, delegate.defined_names());
+        }
         let defining = self.defining_methods;
         let mut names = self.names;
         names.extend(
@@ -2452,6 +2529,24 @@ impl AccessorOverrideScan {
     }
 
     fn read(&mut self, line: &DeclarationLine<'_>) {
+        if let Some(mut delegate) = self.delegate.take() {
+            if let DeclarationLine::Body(Some(owner), text) = *line
+                && owner == delegate.owner
+            {
+                literal_name_args(text.trim_start(), &mut delegate.names);
+                delegate.arguments.push(' ');
+                delegate.arguments.push_str(text);
+                if text.trim_end().ends_with(',') {
+                    self.delegate = Some(delegate);
+                } else {
+                    let owner = delegate.owner.clone();
+                    self.add_names(&owner, delegate.defined_names());
+                }
+                return;
+            }
+            let owner = delegate.owner.clone();
+            self.add_names(&owner, delegate.defined_names());
+        }
         let (owner, line) = match *line {
             DeclarationLine::Body(Some(owner), line) => (owner, line),
             DeclarationLine::MethodBody(method, line) => {
@@ -2468,6 +2563,22 @@ impl AccessorOverrideScan {
                 return;
             }
         };
+        if let Some(arguments) = delegate_arguments(line) {
+            self.continued = None;
+            let mut names = Vec::new();
+            literal_name_args(arguments, &mut names);
+            let delegate = PendingDelegate {
+                owner: owner.to_string(),
+                names,
+                arguments: arguments.to_string(),
+            };
+            if line.trim_end().ends_with(',') {
+                self.delegate = Some(delegate);
+            } else {
+                self.add_names(owner, delegate.defined_names());
+            }
+            return;
+        }
         let mut names = Vec::new();
         let (continues, unknown) = match self.continued.take() {
             Some(unknown) if line.starts_with([':', '"', '\'']) => {
@@ -2478,22 +2589,38 @@ impl AccessorOverrideScan {
                 None => (false, None),
             },
         };
-        names.retain(|name| !name.ends_with(['=', '?']));
-        if !names.is_empty() {
-            match &unknown {
-                Some(callee) => self
-                    .macro_names
-                    .push((callee.clone(), owner.to_string(), names)),
-                None => match self.names.last_mut() {
-                    Some((class, class_names)) if class == owner => class_names.extend(names),
-                    _ => self.names.push((owner.to_string(), names)),
-                },
+        match &unknown {
+            Some(callee) => {
+                names.retain(|name| !name.ends_with(['=', '?']));
+                if !names.is_empty() {
+                    self.macro_names
+                        .push((callee.clone(), owner.to_string(), names));
+                }
             }
+            None => self.add_names(owner, names),
         }
         if continues {
             self.continued = Some(unknown);
         }
     }
+
+    fn add_names(&mut self, owner: &str, mut names: Vec<String>) {
+        names.retain(|name| !name.ends_with(['=', '?']));
+        if names.is_empty() {
+            return;
+        }
+        match self.names.last_mut() {
+            Some((class, class_names)) if class == owner => class_names.extend(names),
+            _ => self.names.push((owner.to_string(), names)),
+        }
+    }
+}
+
+/// The argument text of an ActiveSupport `delegate` call line.
+fn delegate_arguments(line: &str) -> Option<&str> {
+    let args = strip_visibility_prefix(line).strip_prefix("delegate")?;
+    let args = args.strip_prefix('(').or_else(|| args.strip_prefix(' '))?;
+    Some(args.trim_start())
 }
 
 /// Whether a method body line calls one that defines methods, as a Ruby call
@@ -5002,6 +5129,43 @@ end
                 "User#after_arguments",
                 "User#login",
                 "User#theme",
+            ]
+        );
+    }
+
+    #[test]
+    fn accessor_overrides_name_the_methods_a_delegate_defines() {
+        let source = r#"
+class Namespace < ApplicationRecord
+  delegate :name, :path, to: :owner, allow_nil: true, prefix: true
+  delegate :title, to: :route, prefix: :main
+  delegate :email, to: :user, prefix: false
+  delegate :plan,
+           :limit,
+           to: :settings,
+           prefix: "billing"
+  delegate :color, to: :theme
+  delegate :size, to: :@box, prefix: true
+  delegate :kind, to: :owner, prefix: method_prefix
+  delegate(:state,
+    :prefix => :ci, to: :pipeline)
+  delegate :stage, :prefix => :ci, :to => :pipeline
+  serialize :settings
+end
+"#;
+        assert_eq!(
+            resolved_accessor_overrides(&[source]),
+            [
+                "Namespace#owner_name",
+                "Namespace#owner_path",
+                "Namespace#main_title",
+                "Namespace#email",
+                "Namespace#billing_plan",
+                "Namespace#billing_limit",
+                "Namespace#color",
+                "Namespace#ci_state",
+                "Namespace#ci_stage",
+                "Namespace#settings",
             ]
         );
     }
