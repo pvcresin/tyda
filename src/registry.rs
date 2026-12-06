@@ -3158,6 +3158,27 @@ impl SourceDeclarationIndex {
     }
 }
 
+/// A fact about one definition: its class, its name, and where it is defined, since a later
+/// `def` of the same name may or may not be the one calls find.
+pub(crate) type MethodFactKey = (Sym, Sym, SourceLocation);
+
+/// What a source `def` tells the registry beyond its signature (see `set_convention_facts`).
+#[derive(Debug, Default)]
+pub(crate) struct ConventionFacts {
+    /// The body is only `raise NotImplementedError`.
+    pub(crate) is_abstract: bool,
+    /// The method of a module ends in a self call to this method.
+    pub(crate) tail_self_call: Option<String>,
+    /// The name makes the method `void` by convention, and its return still waits on a call.
+    pub(crate) void_when_unknown: bool,
+}
+
+impl ConventionFacts {
+    pub(crate) fn any(&self) -> bool {
+        self.is_abstract || self.void_when_unknown || self.tail_self_call.is_some()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TypeRegistry {
     // boxed: a 392-byte `ClassData` inline makes the map shell dominate per-file snapshots.
@@ -3191,6 +3212,18 @@ pub struct TypeRegistry {
     /// Returns that read their own parameters, kept before the callers' merged argument types
     /// replace those parameters, so a caller whose argument is unknown can read them again.
     param_dependent_returns: FxHashMap<(Sym, Sym, bool), Type>,
+    /// Instance methods whose names make them `void` by convention, but whose returns were still
+    /// deferred when collected. Each is `void` only if its return stays unknown.
+    void_when_unknown_returns: FxHashSet<MethodFactKey>,
+    /// Instance methods whose body is only `raise NotImplementedError`: a definition to replace.
+    abstract_methods: FxHashSet<MethodFactKey>,
+    /// Instance methods of modules whose last statement is a self call, with the method called.
+    tail_self_calls: FxHashMap<MethodFactKey, Sym>,
+    /// The names in `tail_self_calls`, to pass over other calls quickly.
+    tail_self_call_names: FxHashSet<Sym>,
+    /// Module methods whose return `settle_abstract_self_call_returns` replaced with the union of
+    /// the includers' definitions: a call on one includer still reads only that includer's.
+    settled_abstract_returns: FxHashSet<(Sym, Sym)>,
     /// resolved-param cache: valid because the registry is immutable during resolution. Call `invalidate_resolve_cache` after mutation.
     resolve_params_cache: ParamCache,
     /// frozen param cache: write-locked to make parallel render deterministic. Inserting under the degraded guard would leak scheduling-dependent signatures.
@@ -3316,6 +3349,11 @@ impl Clone for TypeRegistry {
             generated_artifacts_present: self.generated_artifacts_present,
             has_dirty_patterns: self.has_dirty_patterns,
             param_dependent_returns: self.param_dependent_returns.clone(),
+            void_when_unknown_returns: self.void_when_unknown_returns.clone(),
+            abstract_methods: self.abstract_methods.clone(),
+            tail_self_calls: self.tail_self_calls.clone(),
+            tail_self_call_names: self.tail_self_call_names.clone(),
+            settled_abstract_returns: self.settled_abstract_returns.clone(),
             resolve_params_cache: ParamCache::default(),
             resolve_params_cache_frozen: std::sync::atomic::AtomicBool::new(false),
             owner_lookup_cache: OwnerLookupCache::default(),
@@ -5130,6 +5168,15 @@ impl TypeRegistry {
         is_singleton: bool,
     ) {
         self.forget_param_dependent_return(class_name, Sym::new(method_name), is_singleton);
+        if !is_singleton {
+            let (class_key, method_key) = (Sym::new(class_name), Sym::new(method_name));
+            let other = |key: &MethodFactKey| key.0 != class_key || key.1 != method_key;
+            self.void_when_unknown_returns.retain(other);
+            self.abstract_methods.retain(other);
+            self.tail_self_calls.retain(|key, _| other(key));
+            self.settled_abstract_returns
+                .remove(&(class_key, method_key));
+        }
         let mut removed = false;
         if let Some(data) = self.class_data.get_mut(class_name)
             && let Some(idx) = data.methods.iter().position(|method| {
@@ -6152,6 +6199,7 @@ impl TypeRegistry {
         self.resolve_method_param_refs_from_call_sites();
         self.resolve_param_refs_global();
         self.resolve_method_return_refs_global();
+        self.apply_void_when_unknown_returns(None);
     }
 
     pub fn apply_display_resolution_for_targets(&mut self, target_classes: &HashSet<String>) {
@@ -6701,7 +6749,8 @@ impl TypeRegistry {
             let mut part = part;
             while let Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) = part
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) = part
             {
                 part = inner;
             }
@@ -6710,7 +6759,10 @@ impl TypeRegistry {
         let has_projection = |part: &Type| {
             matches!(
                 part,
-                Type::TruthyProjection(_) | Type::FalsyProjection(_) | Type::NonNilProjection(_)
+                Type::TruthyProjection(_)
+                    | Type::FalsyProjection(_)
+                    | Type::NonNilProjection(_)
+                    | Type::OrWriteReader(_)
             )
         };
         match ty {
@@ -7424,10 +7476,20 @@ impl TypeRegistry {
         }
         let mut types: Vec<Type> = Vec::new();
         for &(owner, is_singleton) in &owners {
-            if let Some(ty) = self.lookup_method_in_class_kind(owner, method_name, is_singleton)
-                && !types.contains(&ty)
-            {
-                types.push(ty);
+            if let Some(ty) = self.lookup_method_in_class_kind(owner, method_name, is_singleton) {
+                // A return still waiting for the `void` convention is read through its method,
+                // so the union sees the decision made once returns resolve.
+                let ty = if !is_singleton
+                    && Self::global_type_contains_ref(&ty)
+                    && self.is_void_candidate(Sym::new(owner), Sym::new(method_name))
+                {
+                    Type::MethodReturnRef(Sym::new(owner), Sym::new(method_name))
+                } else {
+                    ty
+                };
+                if !types.contains(&ty) {
+                    types.push(ty);
+                }
             }
         }
         if types.is_empty() {
@@ -9022,6 +9084,10 @@ impl TypeRegistry {
         if self.argless_overloads_disagree(class_name, method_name, prefer_singleton) {
             return None;
         }
+        if !prefer_singleton && let Some(ret) = self.abstract_tail_dispatch(class_name, method_name)
+        {
+            return Some(ret);
+        }
         if prefer_singleton
             && let Some(ret) = self.class_new_instance_return(class_name, method_name)
         {
@@ -9258,7 +9324,8 @@ impl TypeRegistry {
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => {
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => {
                 *subject.as_ref() == Type::Untyped || Self::is_projection_of_unknown(subject)
             }
             Type::SplatRef(parts) => match parts.as_ref() {
@@ -9410,7 +9477,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 self.collect_deferred_receiver_classes(inner, classes);
             }
             Type::SplatRef(parts) => {
@@ -9729,6 +9797,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
             | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject)
             | Type::SplatRef(subject) => contains(subject),
             Type::DeferredSafeNavigation(receiver, result)
             | Type::BlockCallRef(receiver, result) => contains(receiver) || contains(result),
@@ -9942,6 +10011,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => Self::type_contains_subclass_ref_candidate(inner),
             Type::Proc(proc_type) => {
                 Self::type_contains_subclass_ref_candidate(&proc_type.return_type)
@@ -10018,12 +10088,14 @@ impl TypeRegistry {
             ),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = self.resolve_subclass_refs_in_type(inner);
                 let projection = match ty {
                     Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                     Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                     Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                    Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                     _ => unreachable!(),
                 };
                 projection.unwrap_or(Type::Bot)
@@ -10132,6 +10204,469 @@ impl TypeRegistry {
             }
             _ => ty.clone(),
         }
+    }
+
+    /// Records the facts of the instance method `class_name#method_name` defined at `loc`. They
+    /// are keyed by the definition, so they hold only while it is the one calls find.
+    pub(crate) fn set_convention_facts(
+        &mut self,
+        class_name: &str,
+        method_name: &str,
+        loc: SourceLocation,
+        facts: ConventionFacts,
+    ) {
+        let (class_key, method_key) = (Sym::new(class_name), Sym::new(method_name));
+        let key = (class_key, method_key, loc);
+        if facts.is_abstract {
+            self.abstract_methods.insert(key);
+        }
+        if facts.void_when_unknown {
+            self.void_when_unknown_returns.insert(key);
+        }
+        if let Some(called) = facts.tail_self_call {
+            self.tail_self_calls.insert(key, Sym::new(&called));
+            self.tail_self_call_names.insert(method_key);
+        }
+        self.settled_abstract_returns
+            .remove(&(class_key, method_key));
+    }
+
+    /// The key of the instance method calls find as `class_name#method_name`.
+    fn found_fact_key(&self, class_name: Sym, method_name: Sym) -> Option<MethodFactKey> {
+        let loc = self
+            .class_data
+            .get(&class_name)
+            .and_then(|data| Self::method_for_lookup_kind(data, &method_name, Some(false)))?
+            .loc?;
+        Some((class_name, method_name, loc))
+    }
+
+    fn is_void_candidate(&self, class_name: Sym, method_name: Sym) -> bool {
+        !self.void_when_unknown_returns.is_empty()
+            && self
+                .found_fact_key(class_name, method_name)
+                .is_some_and(|key| self.void_when_unknown_returns.contains(&key))
+    }
+
+    fn is_abstract_method(&self, class_name: Sym, method_name: Sym) -> bool {
+        !self.abstract_methods.is_empty()
+            && self
+                .found_fact_key(class_name, method_name)
+                .is_some_and(|key| self.abstract_methods.contains(&key))
+    }
+
+    fn tail_self_call_of(&self, class_name: Sym, method_name: Sym) -> Option<Sym> {
+        if self.tail_self_calls.is_empty() {
+            return None;
+        }
+        let key = self.found_fact_key(class_name, method_name)?;
+        self.tail_self_calls.get(&key).copied()
+    }
+
+    /// The classes and modules whose instances run `name`'s instance methods only after their
+    /// own: the ones that `include` it or inherit from it. `extend` reaches the singleton, and a
+    /// `prepend`ed module's method runs before the class's own, so neither replaces it. Read from
+    /// the subclass index, or from the class bodies when this registry has none (a file snapshot).
+    pub(crate) fn direct_descendants(&self, name: &str) -> Vec<&str> {
+        let includes = |class_name: &str, data: &ClassData| {
+            data.mixins.iter().any(|mixin| {
+                mixin.kind == MixinKind::Include
+                    && self.resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
+                        == name
+            })
+        };
+        let tail = self.tail();
+        if tail.subclass_index.is_some() || tail.module_includer_index.is_some() {
+            return self
+                .includers_of(name)
+                .iter()
+                .filter(|child| {
+                    self.class_data
+                        .get(child.as_ref())
+                        .is_some_and(|data| includes(child.as_ref(), data))
+                })
+                .chain(self.subclasses_of(name))
+                .map(|child| child.as_ref())
+                .collect();
+        }
+        let mut children: Vec<&str> = self
+            .class_data
+            .iter()
+            .filter(|(class_name, data)| {
+                includes(class_name.as_str(), data)
+                    || data.superclass.as_ref().is_some_and(|superclass| {
+                        self.resolve_superclass_ref_borrow(class_name, superclass.as_ref()) == name
+                    })
+            })
+            .map(|(class_name, _)| class_name.as_str())
+            .collect();
+        children.sort_unstable();
+        children
+    }
+
+    /// The instance methods of `classes` whose (class, method) key passes `keep`, walking
+    /// only those classes: the registry-wide sets can also hold entries merged from other files.
+    fn methods_of_classes_in(
+        &self,
+        classes: &FxHashSet<Sym>,
+        keep: impl Fn(&(Sym, Sym)) -> bool,
+    ) -> Vec<(Sym, Sym)> {
+        classes
+            .iter()
+            .filter_map(|class_name| {
+                self.class_data
+                    .get(class_name)
+                    .map(|data| (*class_name, data))
+            })
+            .flat_map(|(class_name, data)| {
+                data.methods
+                    .iter()
+                    .filter(|method| !method.is_singleton)
+                    .map(move |method| (class_name, method.name))
+            })
+            .filter(|key| keep(key))
+            .collect()
+    }
+
+    /// The abstract methods of `classes` whose value a method of `classes` returns through a
+    /// self call: a method of a module ending in the call, or a class method's return naming it.
+    /// Only those read the definitions that replace them.
+    pub(crate) fn abstract_methods_read_by_self_calls(
+        &self,
+        classes: &FxHashSet<Sym>,
+    ) -> Vec<(Sym, Sym)> {
+        self.abstract_methods_of(classes)
+            .into_iter()
+            .filter(|&(class_name, abstract_method)| {
+                let Some(data) = self.class_data.get(&class_name) else {
+                    return false;
+                };
+                data.methods
+                    .iter()
+                    .filter(|method| !method.is_singleton)
+                    .any(|method| {
+                        self.tail_self_call_of(class_name, method.name) == Some(abstract_method)
+                            || Self::type_contains_matching(&method.raw_return_type, &|leaf| {
+                                matches!(
+                                    leaf,
+                                    Type::MethodReturnRef(owner, called)
+                                        if *owner == class_name && *called == abstract_method
+                                )
+                            })
+                    })
+            })
+            .collect()
+    }
+
+    /// The abstract methods (`note_abstract_method`) of `classes`, in a stable order.
+    pub(crate) fn abstract_methods_of(&self, classes: &FxHashSet<Sym>) -> Vec<(Sym, Sym)> {
+        let mut methods: Vec<(Sym, Sym)> =
+            self.methods_of_classes_in(classes, |key| self.is_abstract_method(key.0, key.1));
+        methods.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+        });
+        methods
+    }
+
+    /// The classes that replace `class_name#method_name` by mixing in or inheriting from it,
+    /// with the ones in between that do not define it.
+    pub(crate) fn overriding_descendants(
+        &self,
+        class_name: &str,
+        method_name: &str,
+    ) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut queue: Vec<&str> = self.direct_descendants(class_name);
+        let mut visited: FxHashSet<&str> = FxHashSet::default();
+        visited.insert(class_name);
+        while let Some(child) = queue.pop() {
+            if !visited.insert(child) {
+                continue;
+            }
+            found.push(child.to_string());
+            let defines = self
+                .class_data
+                .get(child)
+                .and_then(|data| Self::method_for_lookup_kind(data, method_name, Some(false)))
+                .is_some();
+            if !defines {
+                queue.extend(self.direct_descendants(child));
+            }
+        }
+        found
+    }
+
+    /// Writes, for the module methods of `classes` that end in an abstract self call and never
+    /// return, the return of the definitions that replace the abstract method. A file snapshot
+    /// keeps only its own classes, so the result is kept before the replacing classes go.
+    pub(crate) fn settle_abstract_self_call_returns(&mut self, classes: &FxHashSet<Sym>) {
+        let mut keys: Vec<(Sym, Sym)> = self.methods_of_classes_in(classes, |key| {
+            self.tail_self_call_of(key.0, key.1).is_some()
+        });
+        keys.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+        });
+        let updates: Vec<(Sym, Sym, Type)> = keys
+            .into_iter()
+            .filter_map(|(class_name, method_name)| {
+                let method = self.class_data.get(&class_name).and_then(|data| {
+                    Self::method_for_lookup_kind(data, &method_name, Some(false))
+                })?;
+                let resolved = self.resolve_deferred_refs_for_context(
+                    &class_name,
+                    false,
+                    &method.raw_return_type,
+                );
+                if resolved != Type::Bot {
+                    return None;
+                }
+                let replaced = self.abstract_self_call_override_return(&class_name, method)?;
+                Some((class_name, method_name, replaced))
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        for (class_name, method_name, replaced) in updates {
+            self.update_method_return_type_variant(&class_name, &method_name, false, replaced);
+            self.settled_abstract_returns
+                .insert((class_name, method_name));
+        }
+        self.invalidate_resolve_cache();
+    }
+
+    /// For an instance call of `method_name` on `receiver_class` that lands on a module method
+    /// returning only a self call to an abstract method of that module, what the call returns:
+    /// Ruby dispatches the self call on the receiver, so it reads the receiver's own definition.
+    /// `None` when the receiver has no other definition.
+    pub(crate) fn abstract_tail_dispatch(
+        &self,
+        receiver_class: &str,
+        method_name: &str,
+    ) -> Option<Type> {
+        if self.abstract_methods.is_empty()
+            || !self.tail_self_call_names.contains(&Sym::new(method_name))
+        {
+            return None;
+        }
+        let (owner, owner_singleton) =
+            self.first_method_call_owner_cached(receiver_class, method_name, false)?;
+        let owner = Sym::new(owner.as_ref());
+        let method_key = (owner, Sym::new(method_name));
+        let called = self.tail_self_call_of(owner, method_key.1)?;
+        if owner_singleton || !self.is_abstract_method(owner, called) {
+            return None;
+        }
+        let method = self
+            .class_data
+            .get(&owner)
+            .and_then(|data| Self::method_for_lookup_kind(data, method_name, Some(false)))?;
+        let returns_only_the_call = self.settled_abstract_returns.contains(&method_key)
+            || method.raw_return_type == Type::Bot
+            || method.raw_return_type == Type::MethodReturnRef(owner, called);
+        if !returns_only_the_call {
+            return None;
+        }
+        let (called_owner, called_singleton) =
+            self.first_method_call_owner_cached(receiver_class, called.as_str(), false)?;
+        (!called_singleton && called_owner.as_ref() != owner.as_str())
+            .then(|| Type::MethodReturnRef(Sym::new(called_owner.as_ref()), called))
+    }
+
+    /// Copies what `source` knows about `class_name`'s abstract methods and tail self calls,
+    /// for a class merged from it one at a time.
+    pub(crate) fn copy_abstract_method_facts_from(
+        &mut self,
+        source: &TypeRegistry,
+        class_name: &str,
+    ) {
+        let Some((class_key, data)) = source.class_data.get_key_value(class_name) else {
+            return;
+        };
+        for method in data.methods.iter().filter(|method| !method.is_singleton) {
+            let Some(loc) = method.loc else {
+                continue;
+            };
+            let key = (*class_key, method.name, loc);
+            if source.abstract_methods.contains(&key) {
+                self.abstract_methods.insert(key);
+            }
+            if let Some(called) = source.tail_self_calls.get(&key) {
+                self.tail_self_calls.insert(key, *called);
+                self.tail_self_call_names.insert(method.name);
+            }
+            if source
+                .settled_abstract_returns
+                .contains(&(*class_key, method.name))
+            {
+                self.settled_abstract_returns
+                    .insert((*class_key, method.name));
+            }
+        }
+    }
+
+    /// The return of a module method that never returns only because it ends in a self call to an
+    /// abstract method of the module (`raise NotImplementedError`): the union of the definitions in
+    /// the classes that mix the module in, which replace it. `None` when no includer defines it.
+    pub(crate) fn abstract_self_call_override_return(
+        &self,
+        module_name: &str,
+        method: &MethodDef,
+    ) -> Option<Type> {
+        let module_key = Sym::new(module_name);
+        let called = &self.tail_self_call_of(module_key, method.name)?;
+        if method.is_singleton
+            || !self
+                .class_data
+                .get(module_name)
+                .is_some_and(|data| data.is_module)
+            || !self.is_abstract_method(module_key, *called)
+        {
+            return None;
+        }
+        let mut owners: Vec<&str> = Vec::new();
+        let mut queue: Vec<&str> = self.direct_descendants(module_name);
+        let mut visited: FxHashSet<&str> = FxHashSet::default();
+        visited.insert(module_name);
+        while let Some(class_name) = queue.pop() {
+            if !visited.insert(class_name) {
+                continue;
+            }
+            let Some(data) = self.class_data.get(class_name) else {
+                continue;
+            };
+            if Self::method_for_lookup_kind(data, called.as_str(), Some(false)).is_some() {
+                owners.push(class_name);
+            } else {
+                queue.extend(self.direct_descendants(class_name));
+            }
+        }
+        if owners.is_empty() {
+            return None;
+        }
+        owners.sort_unstable();
+        let returns: Vec<Type> = owners
+            .into_iter()
+            .filter_map(|owner| {
+                let data = self.class_data.get(owner)?;
+                let definition = Self::method_for_lookup_kind(data, called.as_str(), Some(false))?;
+                let resolved = self.resolve_deferred_refs_for_context(
+                    owner,
+                    false,
+                    &definition.raw_return_type,
+                );
+                Some(if Self::is_concrete_for_global_resolve(&resolved) {
+                    resolved
+                } else {
+                    Type::Untyped
+                })
+            })
+            .collect();
+        (!returns.is_empty()).then(|| Type::from_type_vec_preserve_untyped(returns))
+    }
+
+    /// Writes `void` for the methods noted by `note_void_when_unknown_return` (of `classes`, or
+    /// all) whose returns still render as `untyped`. Runs once returns settle, so a deferred
+    /// return that resolves keeps its type, and callers read the `void`.
+    pub fn apply_void_when_unknown_returns(&mut self, classes: Option<&[Sym]>) {
+        if self.void_when_unknown_returns.is_empty() {
+            return;
+        }
+        let mut candidates: Vec<(Sym, Sym)> = match classes {
+            Some(names) => {
+                let names: FxHashSet<Sym> = names.iter().copied().collect();
+                self.methods_of_classes_in(&names, |key| self.is_void_candidate(key.0, key.1))
+            }
+            None => {
+                let mut keys: Vec<(Sym, Sym)> = self
+                    .void_when_unknown_returns
+                    .iter()
+                    .map(|key| (key.0, key.1))
+                    .collect();
+                keys.sort_unstable_by(|a, b| {
+                    (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+                });
+                keys.dedup();
+                keys
+            }
+        };
+        // The decisions fill the resolve cache, so they run in a fixed order.
+        candidates.sort_unstable_by(|a, b| {
+            (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()))
+        });
+        // The registry does not change until the writes below, so the decisions share memos.
+        let voids: Vec<(Sym, Sym)> = {
+            let _memo = ResolutionMemoGuard::enter();
+            candidates
+                .into_iter()
+                .filter(|&(class_name, method_name)| {
+                    self.return_stays_unknown(class_name, method_name)
+                })
+                .collect()
+        };
+        if voids.is_empty() {
+            return;
+        }
+        for (class_name, method_name) in voids {
+            // Callers read the `void` whatever they pass.
+            self.forget_param_dependent_return(&class_name, method_name, false);
+            self.update_method_return_type_variant(&class_name, &method_name, false, Type::Void);
+        }
+        self.invalidate_resolve_cache();
+    }
+
+    /// Whether `class_name#method_name`, noted by `note_void_when_unknown_return`, still renders
+    /// an unknown return, so it is `void` by convention.
+    fn return_stays_unknown(&self, class_name: Sym, method_name: Sym) -> bool {
+        let Some(method) = self
+            .class_data
+            .get(&class_name)
+            .and_then(|data| Self::method_for_lookup_kind(data, &method_name, Some(false)))
+        else {
+            return false;
+        };
+        self.is_void_candidate(class_name, method_name)
+            && method.origin.is_user_source()
+            && method.attr_ivar.is_none()
+            && !method.has_annotation()
+            // A `bot` ending in an abstract method renders the replacing definitions.
+            && (method.raw_return_type == Type::Bot
+                || !Self::is_concrete_for_global_resolve(&method.raw_return_type))
+            && self
+                .resolve_source_return(&class_name, method, || {
+                    let mut params = self.rendered_params(&class_name, method);
+                    if method
+                        .rbs_method_types
+                        .iter()
+                        .any(|method_type| method_type.block.is_some())
+                    {
+                        params.retain(|param| param.kind != ParamKind::Block);
+                    }
+                    params
+                })
+                .to_string()
+                == "untyped"
+    }
+
+    /// The methods of `class_name` that `apply_void_when_unknown_returns` turns into `void` in
+    /// this registry, in a stable order. A file's analysis reads them for the classes it loads
+    /// from the workspace, so it decides only the classes it uses.
+    pub(crate) fn void_when_unknown_methods_of(&self, class_name: &str) -> Vec<Sym> {
+        let Some((class_key, data)) = self.class_data.get_key_value(class_name) else {
+            return Vec::new();
+        };
+        let mut methods: Vec<Sym> = data
+            .methods
+            .iter()
+            .filter(|method| {
+                !method.is_singleton && self.is_void_candidate(*class_key, method.name)
+            })
+            .map(|method| method.name)
+            .filter(|&method_name| self.return_stays_unknown(*class_key, method_name))
+            .collect();
+        methods.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        methods.dedup();
+        methods
     }
 
     pub fn resolve_method_return_refs_global(&mut self) {
@@ -10403,7 +10938,8 @@ impl TypeRegistry {
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => Self::global_type_contains_ref(subject),
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::global_type_contains_ref(subject),
             Type::SplatRef(_) => true,
             _ => false,
         }
@@ -10423,6 +10959,7 @@ impl TypeRegistry {
                 | Type::TruthyProjection(..)
                 | Type::FalsyProjection(..)
                 | Type::NonNilProjection(..)
+                | Type::OrWriteReader(..)
         )
     }
 
@@ -10570,7 +11107,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 self.is_own_ivar_read(class_name, is_singleton, ivar, inner)
             }
             _ => false,
@@ -10603,6 +11141,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => reads(inner),
             Type::Hash(key, value) => {
                 key.as_deref().is_some_and(reads) || value.as_deref().is_some_and(reads)
@@ -10755,6 +11294,11 @@ impl TypeRegistry {
         let ret = if self.argless_overloads_disagree(receiver_class, &method_name, prefer_singleton)
         {
             None
+        } else if let Some(dispatched) = (!prefer_singleton)
+            .then(|| self.abstract_tail_dispatch(receiver_class, &method_name))
+            .flatten()
+        {
+            Some(dispatched)
         } else {
             self.lookup_method_return_type_direct(receiver_class, &method_name)
                 .or_else(|| {
@@ -10909,7 +11453,7 @@ impl TypeRegistry {
             }
             // The callee's block return reads this call's own block, which the round-based
             // resolution of method returns does not track.
-            Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
+            Type::BlockCallRef(call, block) if !self.call_reads_own_block(call) => {
                 if let Type::ReceiverMethodRef(receiver, method_name) = &**call {
                     let receiver = self.resolve_global_refs(
                         context_class,
@@ -10925,7 +11469,21 @@ impl TypeRegistry {
                         return result;
                     }
                 }
-                self.resolve_global_refs(context_class, call, visiting, memo, depth + 1, budget)
+                let resolved = self.resolve_global_refs(
+                    context_class,
+                    call,
+                    visiting,
+                    memo,
+                    depth + 1,
+                    budget,
+                );
+                // Until the call resolves, it stays a block call: its receiver may still turn out
+                // to be a relation whose block form differs (`rel.order(:id).find_each { }`).
+                if matches!(resolved, Type::ReceiverMethodRef(..)) {
+                    Type::BlockCallRef(Box::new(resolved), block.clone())
+                } else {
+                    resolved
+                }
             }
             Type::BlockCallRef(..) => {
                 let singleton = budget.cycle_root_singleton.unwrap_or(false);
@@ -11489,6 +12047,10 @@ impl TypeRegistry {
                 let resolved_inner = self.resolve_param_refs_from_resolved(inner, params);
                 Type::project_non_nil(&resolved_inner)
             }
+            Type::OrWriteReader(inner) => {
+                let resolved_inner = self.resolve_param_refs_from_resolved(inner, params);
+                Type::project_or_write_reader(&resolved_inner).unwrap_or(Type::Bot)
+            }
             _ => ty.clone(),
         }
     }
@@ -11511,7 +12073,7 @@ impl TypeRegistry {
         self.resolve_deferred_refs_for_context(class_name, singleton_context, &ty)
     }
 
-    fn type_needs_deferred_resolution(ty: &Type) -> bool {
+    pub(crate) fn type_needs_deferred_resolution(ty: &Type) -> bool {
         Self::type_needs_deferred_resolution_depth(ty, 0)
     }
 
@@ -11535,6 +12097,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(..)
             | Type::FalsyProjection(..)
             | Type::NonNilProjection(..)
+            | Type::OrWriteReader(..)
             | Type::SplatRef(_) => true,
             Type::Union(parts) | Type::Intersection(parts) => parts
                 .iter()
@@ -12135,7 +12698,8 @@ impl TypeRegistry {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner = self.resolve_deferred_refs_depth(
                     class_name,
                     singleton_context,
@@ -12148,6 +12712,7 @@ impl TypeRegistry {
                     Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                     Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                     Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                    Type::OrWriteReader(_) => Type::settle_or_write_reader(&resolved_inner),
                     _ => unreachable!(),
                 };
                 // An ivar resolves to its stored value, which can itself be a reference; the
@@ -12247,6 +12812,7 @@ impl TypeRegistry {
                         Type::TruthyProjection(_)
                             | Type::FalsyProjection(_)
                             | Type::NonNilProjection(_)
+                            | Type::OrWriteReader(_)
                     )
                 });
                 let resolved: Vec<Type> = parts
@@ -12424,7 +12990,8 @@ impl TypeRegistry {
             let mut part = part;
             while let Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) = part
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) = part
             {
                 part = inner;
             }
@@ -12970,6 +13537,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(..)
             | Type::FalsyProjection(..)
             | Type::NonNilProjection(..)
+            | Type::OrWriteReader(..)
             | Type::DeferredSafeNavigation(..)
             | Type::BlockCallRef(..) => false,
             Type::MethodReturnRef(..) => !resolve_method_return_refs,
@@ -13038,6 +13606,7 @@ impl TypeRegistry {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => Self::type_contains_receiver_method_ref(inner, method_name),
             Type::Proc(proc_type) => {
                 Self::type_contains_receiver_method_ref(&proc_type.return_type, method_name)
@@ -13302,7 +13871,8 @@ impl TypeRegistry {
             }))),
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner =
                     self.resolve_call_site_type_from_caller_context(call_site, inner, visiting);
                 if Self::type_contains_param_ref(&resolved_inner)
@@ -13316,6 +13886,7 @@ impl TypeRegistry {
                         Type::NonNilProjection(_) => {
                             Type::NonNilProjection(Box::new(resolved_inner))
                         }
+                        Type::OrWriteReader(_) => Type::OrWriteReader(Box::new(resolved_inner)),
                         _ => unreachable!(),
                     }
                 } else {
@@ -13323,6 +13894,7 @@ impl TypeRegistry {
                         Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                         Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                         Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                        Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                         _ => unreachable!(),
                     };
                     projected.unwrap_or(Type::Bot)
@@ -14494,6 +15066,7 @@ impl TypeRegistry {
             Type::TruthyProjection(inner) => Type::TruthyProjection(Box::new(recurse(inner))),
             Type::FalsyProjection(inner) => Type::FalsyProjection(Box::new(recurse(inner))),
             Type::NonNilProjection(inner) => Type::NonNilProjection(Box::new(recurse(inner))),
+            Type::OrWriteReader(inner) => Type::OrWriteReader(Box::new(recurse(inner))),
             Type::Array(Some(inner)) => Type::Array(Some(Box::new(recurse(inner)))),
             Type::Proc(proc_type) => Type::Proc(Box::new(proc_type.map_types(recurse))),
             other => other.map_children(recurse),
@@ -15758,7 +16331,9 @@ impl TypeRegistry {
             Type::TruthyProjection(inner) | Type::FalsyProjection(inner) => {
                 Self::type_contains_param_ref(inner)
             }
-            Type::NonNilProjection(inner) => Self::type_contains_param_ref(inner),
+            Type::NonNilProjection(inner) | Type::OrWriteReader(inner) => {
+                Self::type_contains_param_ref(inner)
+            }
             Type::Proc(proc_type) => Self::type_contains_param_ref(&proc_type.return_type),
             _ => false,
         }
@@ -16096,7 +16671,8 @@ impl TypeRegistry {
             // later pass can resolve it.
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved = recur(inner);
                 if Self::type_contains_untyped_member(&resolved)
                     || !Self::is_concrete_for_global_resolve(&resolved)

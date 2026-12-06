@@ -1,24 +1,25 @@
 use std::collections::BTreeMap;
 
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 
 use crate::inference::FileAnalysisSnapshot;
 use crate::inference::hover::{HoverSnapshot, HoverTarget, UnresolvedConstantSite};
 use crate::registry::TypeRegistry;
-use crate::sym::NamePath;
+use crate::sym::{NamePath, Sym};
 use crate::types::Type;
 
 const COVERAGE_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum CoverageLevel {
     Unknown,
     Untyped,
     Typed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum CoverageSiteKind {
     Value,
     MethodCall,
@@ -66,11 +67,11 @@ impl CoverageCounts {
         self.unknown = self.unknown.saturating_add(other.unknown);
     }
 
-    fn promote(&mut self, from: CoverageLevel, to: CoverageLevel) {
+    fn promote(&mut self, from: CoverageLevel, to: CoverageLevel, count: usize) {
         let from_slot = self.slot(from);
-        *from_slot = from_slot.saturating_sub(1);
+        *from_slot = from_slot.saturating_sub(count);
         let to_slot = self.slot(to);
-        *to_slot = to_slot.saturating_add(1);
+        *to_slot = to_slot.saturating_add(count);
     }
 
     fn slot(&mut self, level: CoverageLevel) -> &mut usize {
@@ -135,6 +136,7 @@ struct CoverageCandidate {
     kind: CoverageSiteKind,
     level: CoverageLevel,
     explicit_unknown: bool,
+    mixed_kinds: bool,
 }
 
 /// Per-file coverage is reduced to counters before the file analysis snapshot
@@ -145,6 +147,48 @@ pub(crate) struct CoverageFile {
     references: CoverageCounts,
     by_kind: BTreeMap<CoverageSiteKind, CoverageCounts>,
     unresolved_constants: Vec<ConstantName>,
+    deferred_sites: Vec<DeferredSpan>,
+}
+
+/// A site counted below `typed` whose walks still hold deferred references. Hover resolves
+/// them against the merged workspace, so the accumulator grades them again there.
+#[derive(Clone)]
+struct DeferredSpan {
+    kind: CoverageSiteKind,
+    level: CoverageLevel,
+    walks: Vec<DeferredWalk>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DeferredWalk {
+    target: DeferredTarget,
+    class_context: Sym,
+    in_method: bool,
+    singleton_dispatch: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum DeferredTarget {
+    Value(Type),
+    MethodCall { receiver: Type, result: Type },
+}
+
+impl DeferredWalk {
+    fn level(&self, registry: &TypeRegistry) -> CoverageLevel {
+        let class_context = self.class_context.as_str();
+        let resolve = |ty: &Type| {
+            registry.resolve_deferred_refs_for_context(class_context, self.singleton_dispatch, ty)
+        };
+        match &self.target {
+            DeferredTarget::Value(ty) => type_level(&resolve(ty), class_context, self.in_method),
+            DeferredTarget::MethodCall { receiver, result } => method_call_level(
+                &resolve(receiver),
+                &resolve(result),
+                class_context,
+                self.in_method,
+            ),
+        }
+    }
 }
 
 /// A constant read the file-local pass could not bind. A file sees other files' declarations
@@ -159,6 +203,7 @@ struct ConstantName {
 pub(crate) struct CoverageRecorder {
     candidates: FxHashMap<(usize, usize), CoverageCandidate>,
     constant_names: FxHashMap<(usize, usize), ConstantName>,
+    deferred_walks: FxHashMap<(usize, usize), Vec<DeferredWalk>>,
 }
 
 impl CoverageRecorder {
@@ -174,8 +219,9 @@ impl CoverageRecorder {
         if start >= end {
             return;
         }
+        let in_method = method_context.is_some();
 
-        let (kind, level) = match target {
+        let (kind, level, deferred) = match target {
             HoverTarget::Value(ty) => {
                 let kind = if looks_like_constant_reference(&snapshot.name) {
                     CoverageSiteKind::ConstantReference
@@ -187,7 +233,7 @@ impl CoverageRecorder {
                 {
                     CoverageLevel::Unknown
                 } else {
-                    type_level(&ty, &class_context, method_context.as_deref())
+                    type_level(&ty, &class_context, in_method)
                 };
                 if kind == CoverageSiteKind::ConstantReference {
                     self.constant_names
@@ -197,23 +243,50 @@ impl CoverageRecorder {
                             class_context: class_context.clone(),
                         });
                 }
-                (kind, level)
+                let deferred = (kind == CoverageSiteKind::Value
+                    && level < CoverageLevel::Typed
+                    && TypeRegistry::type_needs_deferred_resolution(&ty))
+                .then_some((DeferredTarget::Value(ty), false));
+                (kind, level, deferred)
             }
             HoverTarget::MethodCall {
                 receiver_type,
                 result_type,
+                singleton_dispatch,
                 ..
-            } => (
-                CoverageSiteKind::MethodCall,
-                method_call_level(
-                    &receiver_type,
-                    &result_type,
-                    &class_context,
-                    method_context.as_deref(),
-                ),
-            ),
+            } => {
+                let level =
+                    method_call_level(&receiver_type, &result_type, &class_context, in_method);
+                let receiver_deferred =
+                    TypeRegistry::type_needs_deferred_resolution(&receiver_type);
+                let may_promote = level < CoverageLevel::Typed
+                    && (receiver_deferred
+                        || (type_level(&receiver_type, &class_context, in_method)
+                            == CoverageLevel::Typed
+                            && TypeRegistry::type_needs_deferred_resolution(&result_type)));
+                let deferred = may_promote.then_some((
+                    DeferredTarget::MethodCall {
+                        receiver: receiver_type,
+                        result: result_type,
+                    },
+                    singleton_dispatch,
+                ));
+                (CoverageSiteKind::MethodCall, level, deferred)
+            }
             HoverTarget::MethodDefinition { .. } => return,
         };
+        if let Some((target, singleton_dispatch)) = deferred {
+            let walk = DeferredWalk {
+                target,
+                class_context: Sym::new(&class_context),
+                in_method,
+                singleton_dispatch,
+            };
+            let walks = self.deferred_walks.entry((start, end)).or_default();
+            if !walks.contains(&walk) {
+                walks.push(walk);
+            }
+        }
         self.record_candidate((start, end), kind, level);
     }
 
@@ -234,7 +307,7 @@ impl CoverageRecorder {
         }
     }
 
-    pub(crate) fn finish(self) -> CoverageFile {
+    pub(crate) fn finish(mut self) -> CoverageFile {
         let mut file = CoverageFile::default();
         for (span, candidate) in &self.candidates {
             if candidate.kind == CoverageSiteKind::ConstantReference
@@ -242,6 +315,17 @@ impl CoverageRecorder {
                 && let Some(constant) = self.constant_names.get(span)
             {
                 file.unresolved_constants.push(constant.clone());
+            }
+            if candidate.level < CoverageLevel::Typed
+                && !candidate.explicit_unknown
+                && !candidate.mixed_kinds
+                && let Some(walks) = self.deferred_walks.remove(span)
+            {
+                file.deferred_sites.push(DeferredSpan {
+                    kind: candidate.kind,
+                    level: candidate.level,
+                    walks,
+                });
             }
             file.references.add(candidate.level);
             file.by_kind
@@ -287,6 +371,7 @@ impl CoverageRecorder {
                     existing.level = existing.level.max(level);
                     return;
                 }
+                existing.mixed_kinds = true;
                 if level < existing.level
                     || (level == existing.level
                         && site_kind_priority(kind) > site_kind_priority(existing.kind))
@@ -299,7 +384,34 @@ impl CoverageRecorder {
                 kind,
                 level,
                 explicit_unknown,
+                mixed_kinds: false,
             });
+    }
+}
+
+/// Deferred sites that share their kind, level, and walks resolve alike, so they are kept
+/// once with a count. Walks are stored once and referred to by index.
+#[derive(Default)]
+struct DeferredSites {
+    walks: FxHashMap<DeferredWalk, usize>,
+    spans: FxHashMap<(CoverageSiteKind, CoverageLevel, Box<[usize]>), usize>,
+}
+
+impl DeferredSites {
+    fn add(&mut self, span: DeferredSpan) {
+        let mut ids: Vec<usize> = span
+            .walks
+            .into_iter()
+            .map(|walk| {
+                let next = self.walks.len();
+                *self.walks.entry(walk).or_insert(next)
+            })
+            .collect();
+        ids.sort_unstable();
+        *self
+            .spans
+            .entry((span.kind, span.level, ids.into_boxed_slice()))
+            .or_default() += 1;
     }
 }
 
@@ -307,6 +419,7 @@ impl CoverageRecorder {
 pub struct CoverageAccumulator {
     analyzed_files: usize,
     unresolved_constants: Vec<ConstantName>,
+    deferred_sites: DeferredSites,
     declarations: CoverageCounts,
     references: CoverageCounts,
     by_kind: BTreeMap<CoverageSiteKind, CoverageCounts>,
@@ -330,21 +443,69 @@ impl CoverageAccumulator {
             self.by_kind.entry(kind).or_default().merge(&counts);
         }
         self.unresolved_constants.extend(file.unresolved_constants);
+        for span in file.deferred_sites {
+            self.deferred_sites.add(span);
+        }
     }
 
-    /// Re-check the constant reads no file could bind on its own against the merged
-    /// workspace, as the RBS output does.
-    pub fn resolve_constant_references(&mut self, registry: &TypeRegistry) {
+    /// Grade the sites a file could not settle on its own against the merged workspace, so
+    /// each counts the type hover shows there. A site only moves up.
+    pub fn resolve_references(
+        &mut self,
+        registry: &TypeRegistry,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        self.resolve_constant_references(registry);
+        self.resolve_deferred_references(registry, pool);
+    }
+
+    fn resolve_deferred_references(
+        &mut self,
+        registry: &TypeRegistry,
+        pool: Option<&rayon::ThreadPool>,
+    ) {
+        let DeferredSites { walks, spans } = std::mem::take(&mut self.deferred_sites);
+        let mut walks: Vec<(DeferredWalk, usize)> = walks.into_iter().collect();
+        walks.sort_unstable_by_key(|(_, id)| *id);
+        // The registry does not change here, so each worker keeps its memos across walks.
+        let grade = || -> Vec<CoverageLevel> {
+            walks
+                .par_iter()
+                .map_init(
+                    crate::registry::ResolutionMemoGuard::enter,
+                    |_memos, (walk, _)| walk.level(registry),
+                )
+                .collect()
+        };
+        let walk_levels = match pool {
+            Some(pool) => pool.install(grade),
+            None => grade(),
+        };
+        drop(walks);
+        for ((kind, level, ids), count) in spans {
+            let resolved = ids.iter().map(|id| walk_levels[*id]).max().unwrap_or(level);
+            if resolved <= level {
+                continue;
+            }
+            self.references.promote(level, resolved, count);
+            self.by_kind
+                .entry(kind)
+                .or_default()
+                .promote(level, resolved, count);
+        }
+    }
+
+    fn resolve_constant_references(&mut self, registry: &TypeRegistry) {
         for constant in std::mem::take(&mut self.unresolved_constants) {
             let level = workspace_constant_level(registry, &constant);
             if level == CoverageLevel::Unknown {
                 continue;
             }
-            self.references.promote(CoverageLevel::Unknown, level);
+            self.references.promote(CoverageLevel::Unknown, level, 1);
             self.by_kind
                 .entry(CoverageSiteKind::ConstantReference)
                 .or_default()
-                .promote(CoverageLevel::Unknown, level);
+                .promote(CoverageLevel::Unknown, level, 1);
         }
     }
 
@@ -369,22 +530,14 @@ impl CoverageAccumulator {
                     let level = signature
                         .as_ref()
                         .and_then(|signature| signature.params.get(index))
-                        .map(|param| {
-                            type_level(&param.param_type, &class_name, Some(method.name.as_ref()))
-                        })
+                        .map(|param| type_level(&param.param_type, &class_name, true))
                         .unwrap_or(CoverageLevel::Unknown);
                     self.add_site(CoverageSiteKind::MethodParameter, level);
                 }
 
                 let level = signature
                     .as_ref()
-                    .map(|signature| {
-                        type_level(
-                            &signature.return_type,
-                            &class_name,
-                            Some(method.name.as_ref()),
-                        )
-                    })
+                    .map(|signature| type_level(&signature.return_type, &class_name, true))
                     .unwrap_or(CoverageLevel::Unknown);
                 self.add_site(CoverageSiteKind::MethodReturn, level);
             }
@@ -392,7 +545,7 @@ impl CoverageAccumulator {
             for types in data.ivars.values() {
                 let level = types
                     .iter()
-                    .map(|ty| type_level(ty, &class_name, None))
+                    .map(|ty| type_level(ty, &class_name, false))
                     .reduce(merge_levels)
                     .unwrap_or(CoverageLevel::Untyped);
                 self.add_site(CoverageSiteKind::InstanceVariable, level);
@@ -458,7 +611,7 @@ fn workspace_constant_level(registry: &TypeRegistry, constant: &ConstantName) ->
         if let Some(ty) = registry.lookup_constant_through_ancestors(owner, last)
             && !matches!(ty, Type::Untyped | Type::Todo)
         {
-            return type_level(&ty, &constant.class_context, None);
+            return type_level(&ty, &constant.class_context, false);
         }
     }
     CoverageLevel::Unknown
@@ -468,15 +621,15 @@ fn method_call_level(
     receiver_type: &Type,
     result_type: &Type,
     class_context: &str,
-    method_context: Option<&str>,
+    in_method: bool,
 ) -> CoverageLevel {
-    match type_level(receiver_type, class_context, method_context) {
-        CoverageLevel::Typed => type_level(result_type, class_context, method_context),
+    match type_level(receiver_type, class_context, in_method) {
+        CoverageLevel::Typed => type_level(result_type, class_context, in_method),
         CoverageLevel::Unknown | CoverageLevel::Untyped => CoverageLevel::Unknown,
     }
 }
 
-fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> CoverageLevel {
+fn type_level(ty: &Type, class_context: &str, in_method: bool) -> CoverageLevel {
     match ty {
         Type::Untyped
         | Type::Todo
@@ -484,10 +637,11 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
         | Type::TruthyProjection(_)
         | Type::FalsyProjection(_)
         | Type::NonNilProjection(_)
+        | Type::OrWriteReader(_)
         | Type::DeferredSafeNavigation(..)
         | Type::SafeNavigationReceiver => CoverageLevel::Untyped,
         Type::ParamRef(_) | Type::KeywordParamRef(_) => {
-            if method_context.is_some() {
+            if in_method {
                 CoverageLevel::Untyped
             } else {
                 CoverageLevel::Unknown
@@ -507,9 +661,9 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
                 CoverageLevel::Untyped
             }
         }
-        Type::BlockCallRef(call, _) => type_level(call, class_context, method_context),
+        Type::BlockCallRef(call, _) => type_level(call, class_context, in_method),
         Type::ReceiverMethodRef(receiver, _) => {
-            match type_level(receiver, class_context, method_context) {
+            match type_level(receiver, class_context, in_method) {
                 CoverageLevel::Unknown => CoverageLevel::Unknown,
                 CoverageLevel::Untyped | CoverageLevel::Typed => CoverageLevel::Untyped,
             }
@@ -523,26 +677,26 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
         }
         Type::Intersection(parts) | Type::Union(parts) | Type::Tuple(parts) => parts
             .iter()
-            .map(|part| type_level(part, class_context, method_context))
+            .map(|part| type_level(part, class_context, in_method))
             .fold(CoverageLevel::Typed, merge_levels),
-        Type::Array(Some(inner)) => type_level(inner, class_context, method_context),
+        Type::Array(Some(inner)) => type_level(inner, class_context, in_method),
         Type::Array(None) => CoverageLevel::Typed,
         Type::Hash(key, value) => [key.as_deref(), value.as_deref()]
             .into_iter()
             .flatten()
-            .map(|part| type_level(part, class_context, method_context))
+            .map(|part| type_level(part, class_context, in_method))
             .fold(CoverageLevel::Typed, merge_levels),
         Type::Record(fields) => fields
             .iter()
-            .map(|field| type_level(&field.value, class_context, method_context))
+            .map(|field| type_level(&field.value, class_context, in_method))
             .fold(CoverageLevel::Typed, merge_levels),
-        Type::Proc(proc_type) => type_level(&proc_type.return_type, class_context, method_context),
+        Type::Proc(proc_type) => type_level(&proc_type.return_type, class_context, in_method),
         Type::Generic { base, args } => {
             if base.is_empty() || is_unknown_name(base.as_ref()) {
                 CoverageLevel::Unknown
             } else {
                 args.iter()
-                    .map(|arg| type_level(arg, class_context, method_context))
+                    .map(|arg| type_level(arg, class_context, in_method))
                     .fold(CoverageLevel::Typed, merge_levels)
             }
         }
@@ -551,7 +705,7 @@ fn type_level(ty: &Type, class_context: &str, method_context: Option<&str>) -> C
         | Type::PatternTrailingRef(subject, _)
         | Type::PatternKeyRef(subject, _)
         | Type::PatternKeyRestRef(subject, _)
-        | Type::SplatRef(subject) => match type_level(subject, class_context, method_context) {
+        | Type::SplatRef(subject) => match type_level(subject, class_context, in_method) {
             CoverageLevel::Unknown => CoverageLevel::Unknown,
             CoverageLevel::Untyped | CoverageLevel::Typed => CoverageLevel::Untyped,
         },
@@ -635,15 +789,15 @@ mod tests {
     #[test]
     fn type_level_classifies_nested_and_deferred_types() {
         assert_eq!(
-            type_level(&Type::String, "Object", None),
+            type_level(&Type::String, "Object", false),
             CoverageLevel::Typed
         );
         assert_eq!(
-            type_level(&Type::Untyped, "Object", None),
+            type_level(&Type::Untyped, "Object", false),
             CoverageLevel::Untyped
         );
         assert_eq!(
-            type_level(&Type::Array(Some(Box::new(Type::Untyped))), "Object", None,),
+            type_level(&Type::Array(Some(Box::new(Type::Untyped))), "Object", false),
             CoverageLevel::Untyped
         );
         assert_eq!(
@@ -653,12 +807,12 @@ mod tests {
                     args: vec![Type::Class("Unknown".into())].into(),
                 },
                 "Object",
-                None,
+                false,
             ),
             CoverageLevel::Unknown
         );
         assert_eq!(
-            type_level(&Type::ParamRef(0), "Object", Some("main")),
+            type_level(&Type::ParamRef(0), "Object", true),
             CoverageLevel::Untyped
         );
     }
@@ -760,5 +914,122 @@ mod tests {
         );
         assert_eq!(report.references.type_coverage_percent, 50.0);
         assert_eq!(report.references.tracking_coverage_percent, 75.0);
+    }
+
+    fn call(receiver_type: Type, result_type: Type) -> HoverTarget {
+        HoverTarget::MethodCall {
+            receiver_type,
+            result_type,
+            has_block: false,
+            safe_navigation: false,
+            singleton_dispatch: false,
+            respond_to_guards: Vec::new(),
+        }
+    }
+
+    fn worker_registry() -> TypeRegistry {
+        let mut registry = TypeRegistry::new();
+        registry.add_method_def(
+            "Worker",
+            crate::registry::MethodDef {
+                name: Sym::new("state"),
+                param_infos: Vec::new(),
+                raw_return_type: Type::String,
+                sorbet_modifier_comments: Vec::new(),
+                rbs_annotated: false,
+                origin: crate::types::MethodOrigin::RubySource,
+                attr_ivar: None,
+                is_singleton: false,
+                rbs_method_types: Default::default(),
+                extra_overloads: Vec::new(),
+                loc: None,
+            },
+        );
+        registry
+    }
+
+    fn resolved_references(
+        snapshots: impl IntoIterator<Item = HoverSnapshot>,
+        registry: &TypeRegistry,
+    ) -> CoverageReport {
+        let mut file = snapshot_file(snapshots);
+        let mut accumulator = CoverageAccumulator::new();
+        accumulator.add_file(&mut file);
+        accumulator.resolve_references(registry, None);
+        accumulator.report(1)
+    }
+
+    fn worker_state() -> Type {
+        Type::MethodReturnRef("Worker".into(), "state".into())
+    }
+
+    #[test]
+    fn deferred_calls_count_the_resolved_return() {
+        let worker = || Type::Class("Worker".into());
+        let report = resolved_references(
+            [
+                make_snapshot(0, 1, call(worker(), worker_state())),
+                make_snapshot(
+                    2,
+                    3,
+                    call(
+                        worker_state(),
+                        Type::ReceiverMethodRef(Box::new(worker_state()), "size".into()),
+                    ),
+                ),
+                make_snapshot(4, 5, HoverTarget::Value(worker_state())),
+            ],
+            &worker_registry(),
+        );
+        assert_eq!(report.references.counts.typed, 3);
+        assert_eq!(report.by_kind["method_call"].counts.typed, 2);
+        assert_eq!(report.by_kind["value"].counts.typed, 1);
+    }
+
+    #[test]
+    fn deferred_sites_that_stay_unresolved_keep_their_level() {
+        let missing = Type::MethodReturnRef("Worker".into(), "missing".into());
+        let report = resolved_references(
+            [
+                make_snapshot(0, 1, call(Type::Class("Worker".into()), missing.clone())),
+                make_snapshot(
+                    2,
+                    3,
+                    call(
+                        missing.clone(),
+                        Type::ReceiverMethodRef(Box::new(missing), "size".into()),
+                    ),
+                ),
+            ],
+            &worker_registry(),
+        );
+        assert_eq!(report.references.counts.typed, 0);
+        assert_eq!(report.references.counts.untyped, 1);
+        assert_eq!(report.references.counts.unknown, 1);
+    }
+
+    #[test]
+    fn only_sites_that_can_move_up_are_kept() {
+        let mut recorder = CoverageRecorder::default();
+        recorder.record_hover_snapshot(make_snapshot(
+            0,
+            1,
+            call(Type::Class("Worker".into()), Type::String),
+        ));
+        recorder.record_hover_snapshot(make_snapshot(
+            2,
+            3,
+            call(Type::Class("Worker".into()), worker_state()),
+        ));
+        recorder.record_hover_snapshot(make_snapshot(
+            2,
+            3,
+            call(Type::Class("Worker".into()), Type::String),
+        ));
+        recorder.record_hover_snapshot(make_snapshot(4, 5, call(Type::Untyped, worker_state())));
+        let file = recorder.finish();
+        assert!(file.deferred_sites.is_empty());
+        assert_eq!(file.references.typed, 2);
+        assert_eq!(file.references.unknown, 1);
     }
 }

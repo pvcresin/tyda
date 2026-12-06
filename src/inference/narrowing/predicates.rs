@@ -534,6 +534,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
             | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_)
             | Type::SplatRef(_) => true,
             _ => false,
         }

@@ -2062,3 +2062,45 @@ class Item < ActiveRecord::Base
   def self.enumerator: -> Enumerator[Item]
 end
 ```
+
+## Batch methods on a relation chain from another file return nil with a block
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/models/item.rb
+
+```ruby
+class Item < ActiveRecord::Base
+end
+```
+
+```ruby
+class Sweeper
+  def each_item
+    Item.where(open: true).order(:id).find_each do |item|
+      item
+    end
+  end
+
+  def each_batch = Item.where(open: true).order(:id).find_in_batches { |batch| batch }
+
+  def each_relation = Item.where(open: true).order(:id).in_batches { |relation| relation }
+
+  def enumerator = Item.where(open: true).order(:id).find_each
+end
+```
+
+### result
+
+```rbs
+class Sweeper
+  def each_item: -> nil
+  def each_batch: -> nil
+  def each_relation: -> nil
+  def enumerator: -> Enumerator[Item]
+end
+```

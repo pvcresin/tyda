@@ -539,6 +539,9 @@ impl<'a> InferenceEngine<'a> {
             .map(|receiver| self.infer_node_type(class_name, receiver, parse_result, scope))
             .unwrap_or_else(|| scope.current_self_type(class_name));
         let current_type = self.resolve_method_on_type(&receiver_type, read_name);
+        // `a.b ||= v` keeps a reader known only later; it adds nothing if it stays unknown.
+        let later_reader = (kind == "or" && matches!(current_type, Type::ReceiverMethodRef(..)))
+            .then(|| Type::OrWriteReader(Box::new(current_type.clone())));
         let current_type = if matches!(current_type, Type::ReceiverMethodRef(_, _) | Type::Untyped)
         {
             Type::Nil
@@ -546,8 +549,12 @@ impl<'a> InferenceEngine<'a> {
             current_type
         };
         let value_type = self.infer_node_type(class_name, value_node, parse_result, scope);
-        let result_type =
-            self.infer_conditional_write_result(&current_type, &value_type, kind, operator_name);
+        let result_type = match later_reader {
+            Some(reader) => Type::from_type_vec_preserve_untyped(vec![reader, value_type.clone()]),
+            None => {
+                self.infer_conditional_write_result(&current_type, &value_type, kind, operator_name)
+            }
+        };
         let written_type = if kind == "operator" {
             result_type.clone()
         } else {

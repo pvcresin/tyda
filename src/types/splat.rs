@@ -176,6 +176,7 @@ impl Type {
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
             | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_)
             | Type::SplatRef(_)
             | Type::SelfType
             | Type::InstanceType => return None,

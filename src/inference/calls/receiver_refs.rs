@@ -145,6 +145,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
             | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_)
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(_)
             | Type::PatternTrailingRef(..)
@@ -330,7 +331,8 @@ impl<'a> InferenceEngine<'a> {
             }
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
-            | Type::NonNilProjection(inner) => {
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => {
                 let resolved_inner =
                     self.resolve_receiver_method_refs_depth(inner, depth + 1, memo, visiting, true);
                 if Self::type_contains_receiver_resolution_ref(&resolved_inner) {
@@ -342,6 +344,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::NonNilProjection(_) => {
                             Type::NonNilProjection(Box::new(resolved_inner))
                         }
+                        Type::OrWriteReader(_) => Type::OrWriteReader(Box::new(resolved_inner)),
                         _ => unreachable!(),
                     }
                 } else {
@@ -349,6 +352,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::TruthyProjection(_) => Type::project_truthy(&resolved_inner),
                         Type::FalsyProjection(_) => Type::project_falsy(&resolved_inner),
                         Type::NonNilProjection(_) => Some(Type::project_non_nil(&resolved_inner)),
+                        Type::OrWriteReader(_) => Type::project_or_write_reader(&resolved_inner),
                         _ => unreachable!(),
                     };
                     projected.unwrap_or(Type::Bot)
@@ -361,6 +365,7 @@ impl<'a> InferenceEngine<'a> {
                         Type::TruthyProjection(_)
                             | Type::FalsyProjection(_)
                             | Type::NonNilProjection(_)
+                            | Type::OrWriteReader(_)
                     )
                 });
                 let preserve_short_circuit_array_shape =
@@ -853,6 +858,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
             | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_)
             | Type::SelfType
             | Type::InstanceType => false,
             Type::Union(parts) => parts.iter().all(Self::is_concrete),
@@ -973,9 +979,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => {
-                Self::type_contains_receiver_resolution_ref(subject)
-            }
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::type_contains_receiver_resolution_ref(subject),
             Type::SplatRef(_) => true,
             _ => false,
         }

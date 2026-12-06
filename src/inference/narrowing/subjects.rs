@@ -393,7 +393,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
-            | Type::NonNilProjection(_) => Type::project_falsy(ty),
+            | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_) => Type::project_falsy(ty),
             _ => None,
         }
     }
@@ -421,7 +422,8 @@ impl<'a> InferenceEngine<'a> {
             | Type::DeferredSafeNavigation(_, _)
             | Type::TruthyProjection(_)
             | Type::FalsyProjection(_)
-            | Type::NonNilProjection(_) => Type::project_truthy(ty),
+            | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_) => Type::project_truthy(ty),
             _ => Some(ty.clone()),
         }
     }

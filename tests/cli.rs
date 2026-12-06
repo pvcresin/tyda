@@ -1045,6 +1045,82 @@ fn coverage_by_kind(source: &str) -> serde_json::Value {
     report["by_kind"].clone()
 }
 
+fn coverage_by_kind_of_files(files: &[(&str, &str)]) -> serde_json::Value {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (name, source) in files {
+        fs::write(dir.path().join(name), source).expect("failed to write");
+    }
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    report["by_kind"].clone()
+}
+
+#[test]
+fn coverage_counts_calls_to_later_methods_with_their_resolved_return() {
+    // `state` and `build_state` are defined after their calls, and no walk of `run` sees their
+    // returns. Hover shows `String` for each call, so coverage counts them as typed.
+    let by_kind = coverage_by_kind(concat!(
+        "class Worker\n",
+        "  def run\n",
+        "    state.size\n",
+        "  end\n",
+        "\n",
+        "  def state\n",
+        "    @state ||= build_state\n",
+        "  end\n",
+        "\n",
+        "  def build_state\n",
+        "    \"ready\"\n",
+        "  end\n",
+        "end\n",
+    ));
+    for kind in ["value", "method_call"] {
+        assert_eq!(by_kind[kind]["typed"], by_kind[kind]["total"], "{by_kind}");
+    }
+    assert_eq!(by_kind["method_call"]["total"], 3);
+}
+
+#[test]
+fn coverage_counts_cross_file_calls_with_their_resolved_return() {
+    let by_kind = coverage_by_kind_of_files(&[
+        (
+            "a.rb",
+            "class Caller\n  def run\n    Helper.new.name\n  end\nend\n",
+        ),
+        (
+            "b.rb",
+            "class Helper\n  def name\n    \"helper\"\n  end\nend\n",
+        ),
+    ]);
+    assert_eq!(by_kind["method_call"]["total"], 2);
+    assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
+}
+
+#[test]
+fn coverage_keeps_calls_on_unknown_results_below_typed() {
+    // `@payload` is never written, so `payload` stays `untyped` and the call on it unknown.
+    let by_kind = coverage_by_kind(concat!(
+        "class Worker\n",
+        "  def run\n",
+        "    payload.size\n",
+        "  end\n",
+        "\n",
+        "  def payload\n",
+        "    @payload\n",
+        "  end\n",
+        "end\n",
+    ));
+    assert_eq!(by_kind["method_call"]["typed"], 0, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["untyped"], 1, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["unknown"], 1, "{by_kind}");
+}
+
 #[test]
 fn coverage_walks_blocks_chained_on_deferred_receivers() {
     let by_kind = coverage_by_kind(concat!(
@@ -2115,6 +2191,221 @@ fn a_def_replaces_typed_serialize_accessors_wherever_it_is_written() {
             stdout.contains("  def options: -> 1\n"),
             "`def options` lost to `serialize` in:\n{body}\n{stdout}"
         );
+    }
+}
+
+#[test]
+fn abstract_method_overrides_in_other_files_read_the_same_as_the_lsp_display() {
+    // `lsp::tests::display_reads_abstract_method_overrides_in_other_files_like_the_cli` checks
+    // the same files in the LSP display.
+    for (base, child, expected) in [
+        (
+            "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = \"project\"\nend\n",
+            "  def run: -> \"project\"\n",
+        ),
+        (
+            "module StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+            "  def run: -> untyped\n",
+        ),
+        (
+            "module StuckJob\n  def perform = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker\n  include StuckJob\n  def track = Metrics.add_event(:x)\nend\n",
+            "  def perform: -> void\n",
+        ),
+        (
+            "class StuckJob\n  def run = track\n  def track = raise(NotImplementedError)\nend\n",
+            "class ProjectWorker < StuckJob\n  def track = \"project\"\nend\n",
+            "  def run: -> \"project\"\n",
+        ),
+    ] {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        fs::write(dir.path().join("stuck_job.rb"), base).expect("failed to write file");
+        fs::write(dir.path().join("project_worker.rb"), child).expect("failed to write file");
+        let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(expected),
+            "missing `{}`: {stdout}",
+            expected.trim()
+        );
+        assert!(stdout.contains("  def track: -> bot\n"), "{stdout}");
+    }
+}
+
+#[test]
+fn a_call_on_one_includer_reads_only_its_override_of_an_abstract_tail_call() {
+    // `lsp::tests::display_reads_only_the_receivers_override_of_an_abstract_tail_call` checks
+    // the LSP display of `report.rb`.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("tracker.rb"),
+        concat!(
+            "module Tracker\n",
+            "  def run = track\n",
+            "  def track = raise(NotImplementedError)\n",
+            "end\n",
+            "class ProjectTracker\n",
+            "  include Tracker\n",
+            "  def track = \"project\"\n",
+            "end\n",
+            "class GroupTracker\n",
+            "  include Tracker\n",
+            "  def track = :group\n",
+            "end\n",
+            "class SameFileReport\n",
+            "  def group = GroupTracker.new.run\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write file");
+    fs::write(
+        dir.path().join("report.rb"),
+        "class Report\n  def group = GroupTracker.new.run\nend\n",
+    )
+    .expect("failed to write file");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for class in ["class Report\n", "class SameFileReport\n"] {
+        let body = stdout.split(class).nth(1).expect("class rendered");
+        assert!(body.starts_with("  def group: -> :group\n"), "{stdout}");
+    }
+}
+
+#[test]
+fn a_later_convention_definition_does_not_make_the_found_definition_void() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("foo_job.rb"),
+        concat!(
+            "class FooJob\n",
+            "  def perform(value) = value\n",
+            "end\n",
+            "class FooJob\n",
+            "  def perform = mystery_call.frobnicate\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write file");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def perform: (untyped value) -> untyped\n"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn void_by_convention_reads_the_same_as_the_lsp_display() {
+    // `lsp::tests::display_reads_void_convention_returns_from_other_files_like_the_cli`
+    // checks the same files in the LSP display.
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, content) in [
+        (
+            "total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        ),
+        (
+            "jobs.rb",
+            concat!(
+                "class TotalJob\n",
+                "  def perform = Total.compute\n",
+                "end\n",
+                "class MysteryJob\n",
+                "  def perform = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        ),
+        (
+            "report.rb",
+            concat!(
+                "class Report\n",
+                "  def total = TotalJob.new.perform\n",
+                "  def mystery = MysteryJob.new.perform\n",
+                "end\n",
+            ),
+        ),
+    ] {
+        fs::write(dir.path().join(path), content).expect("failed to write file");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in ["  def total: -> Integer\n", "  def mystery: -> void\n"] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn batch_methods_on_a_relation_from_another_file_return_nil_with_a_block() {
+    let stdout = render_rails_project(&[
+        (
+            "app/models/item.rb",
+            "class Item < ApplicationRecord\nend\n",
+        ),
+        (
+            "app/models/sweeper.rb",
+            concat!(
+                "class Sweeper\n",
+                "  def each_item = Item.where(open: true).order(:id).find_each { |item| item }\n",
+                "  def each_batch = Item.where(open: true).order(:id).find_in_batches { |batch| batch }\n",
+                "  def each_relation = Item.where(open: true).order(:id).in_batches { |relation| relation }\n",
+                "  def enumerator = Item.where(open: true).order(:id).find_each\n",
+                "  def sizes = Item.where(open: true).order(:id).map { |item| item.id }\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def each_item: -> nil\n",
+        "  def each_batch: -> nil\n",
+        "  def each_relation: -> nil\n",
+        "  def enumerator: -> Enumerator[Item]\n",
+        // Only calls whose block form differs keep the block until the receiver resolves; other
+        // block calls on a receiver from another file are unchanged.
+        "  def sizes: -> Array[Integer]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+#[test]
+fn void_by_convention_follows_the_resolved_return_across_files() {
+    let stdout = render_rails_project(&[
+        (
+            "app/models/total.rb",
+            "class Total\n  #: -> Integer\n  def self.compute = 1\nend\n",
+        ),
+        (
+            "app/models/member.rb",
+            concat!(
+                "class Member < ApplicationRecord\n",
+                "  def set_total = Total.compute\n",
+                "  def set_unknown = mystery_call.frobnicate\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/report.rb",
+            concat!(
+                "class Report\n",
+                "  def total = Member.new.set_total\n",
+                "  def unknown = Member.new.set_unknown\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def set_total: -> Integer\n",
+        "  def set_unknown: -> void\n",
+        "  def total: -> Integer\n",
+        "  def unknown: -> void\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
     }
 }
 

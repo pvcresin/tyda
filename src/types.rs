@@ -183,6 +183,9 @@ pub enum Type {
     TruthyProjection(Box<Type>),
     FalsyProjection(Box<Type>),
     NonNilProjection(Box<Type>),
+    // The current value `a.b ||= v` keeps, from a reader not known yet: the reader's truthy part
+    // once it resolves, and nothing when it stays unknown.
+    OrWriteReader(Box<Type>),
     // The element type of `[*a, *b, ...]` over the parts of the inner `Tuple`, waiting for a part known only later.
     SplatRef(Box<Type>),
     // `args` is stored as `Box<[Type]>` rather than `Vec` for a narrower slot.
@@ -311,6 +314,7 @@ impl Type {
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => SLOT + inner.deep_extra_bytes(),
             Type::Proc(proc_type) => {
                 std::mem::size_of::<ProcType>()
@@ -422,6 +426,23 @@ impl Type {
         }
     }
 
+    /// What an `OrWriteReader` adds once its reader resolved to `resolved`: the truthy part of a
+    /// known reader, the reader again while it still waits, and nothing for an unknown one.
+    pub(crate) fn project_or_write_reader(resolved: &Type) -> Option<Type> {
+        if Self::contains_deferred_receiver_ref(resolved) {
+            return Some(Type::OrWriteReader(Box::new(resolved.clone())));
+        }
+        Self::project_truthy(resolved)
+            .filter(|projected| !matches!(projected, Type::Untyped | Type::Todo | Type::Top))
+    }
+
+    /// `project_or_write_reader` where the reader no longer resolves further, as when rendering:
+    /// a reader still waiting is as unknown as an `untyped` one.
+    pub(crate) fn settle_or_write_reader(resolved: &Type) -> Option<Type> {
+        Self::project_or_write_reader(resolved)
+            .filter(|projected| !matches!(projected, Type::OrWriteReader(_)))
+    }
+
     pub(crate) fn contains_deferred_receiver_ref(ty: &Type) -> bool {
         match ty {
             Type::ParamRef(_)
@@ -440,7 +461,8 @@ impl Type {
             }
             Type::TruthyProjection(subject)
             | Type::FalsyProjection(subject)
-            | Type::NonNilProjection(subject) => Self::contains_deferred_receiver_ref(subject),
+            | Type::NonNilProjection(subject)
+            | Type::OrWriteReader(subject) => Self::contains_deferred_receiver_ref(subject),
             _ => false,
         }
     }
@@ -596,6 +618,7 @@ impl Type {
             | Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => f(inner),
             Type::Hash(key, value) => {
                 for inner in [key, value].into_iter().flatten() {
@@ -640,6 +663,7 @@ impl Type {
             Type::TruthyProjection(inner) => Type::TruthyProjection(boxed(inner)),
             Type::FalsyProjection(inner) => Type::FalsyProjection(boxed(inner)),
             Type::NonNilProjection(inner) => Type::NonNilProjection(boxed(inner)),
+            Type::OrWriteReader(inner) => Type::OrWriteReader(boxed(inner)),
             Type::SplatRef(inner) => Type::SplatRef(boxed(inner)),
             Type::Union(parts) => {
                 Type::from_type_vec_preserve_untyped(parts.iter().map(f).collect())
@@ -712,6 +736,7 @@ impl PartialEq for Type {
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
             | (Type::FalsyProjection(t1), Type::FalsyProjection(t2))
             | (Type::NonNilProjection(t1), Type::NonNilProjection(t2))
+            | (Type::OrWriteReader(t1), Type::OrWriteReader(t2))
             | (Type::SplatRef(t1), Type::SplatRef(t2)) => t1 == t2,
             (Type::Proc(a), Type::Proc(b)) => a == b,
             (Type::Generic { base: b1, args: a1 }, Type::Generic { base: b2, args: a2 }) => {
@@ -778,6 +803,7 @@ impl std::hash::Hash for Type {
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => inner.hash(state),
             Type::Proc(proc_type) => proc_type.hash(state),
             Type::Tuple(types) => types.hash(state),
@@ -848,6 +874,7 @@ impl Type {
             Type::TruthyProjection(_) => 40,
             Type::FalsyProjection(_) => 41,
             Type::NonNilProjection(_) => 43,
+            Type::OrWriteReader(_) => 47,
             Type::SplatRef(_) => 44,
             Type::SelfType => 31,
             Type::InstanceType => 38,
@@ -912,6 +939,7 @@ impl Type {
             (Type::TruthyProjection(t1), Type::TruthyProjection(t2))
             | (Type::FalsyProjection(t1), Type::FalsyProjection(t2))
             | (Type::NonNilProjection(t1), Type::NonNilProjection(t2))
+            | (Type::OrWriteReader(t1), Type::OrWriteReader(t2))
             | (Type::SplatRef(t1), Type::SplatRef(t2)) => t1.cmp(t2),
             (Type::Proc(a), Type::Proc(b)) => a.cmp(b),
             (Type::Tuple(a), Type::Tuple(b)) => a.cmp(b),
@@ -983,6 +1011,9 @@ impl Type {
             Type::NonNilProjection(inner) => {
                 Type::NonNilProjection(Box::new(inner.replace_self_type(self_type)))
             }
+            Type::OrWriteReader(inner) => {
+                Type::OrWriteReader(Box::new(inner.replace_self_type(self_type)))
+            }
             Type::SplatRef(inner) => Type::SplatRef(Box::new(inner.replace_self_type(self_type))),
             Type::DeferredSafeNavigation(receiver, result) => Type::DeferredSafeNavigation(
                 Box::new(receiver.replace_self_type(self_type)),
@@ -1025,6 +1056,7 @@ impl Type {
             Type::TruthyProjection(inner)
             | Type::FalsyProjection(inner)
             | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner)
             | Type::SplatRef(inner) => inner.contains_instance_type(),
             Type::DeferredSafeNavigation(receiver, result)
             | Type::BlockCallRef(receiver, result) => {
@@ -1076,6 +1108,7 @@ impl Type {
             Type::TruthyProjection(inner) => Type::TruthyProjection(boxed(inner)),
             Type::FalsyProjection(inner) => Type::FalsyProjection(boxed(inner)),
             Type::NonNilProjection(inner) => Type::NonNilProjection(boxed(inner)),
+            Type::OrWriteReader(inner) => Type::OrWriteReader(boxed(inner)),
             Type::SplatRef(inner) => Type::SplatRef(boxed(inner)),
             Type::DeferredSafeNavigation(receiver, result) => {
                 Type::DeferredSafeNavigation(boxed(receiver), boxed(result))
@@ -1134,6 +1167,9 @@ impl Type {
             }
             Type::NonNilProjection(inner) => {
                 Type::NonNilProjection(Box::new(inner.replace_instance_type(instance_type)))
+            }
+            Type::OrWriteReader(inner) => {
+                Type::OrWriteReader(Box::new(inner.replace_instance_type(instance_type)))
             }
             Type::SplatRef(inner) => {
                 Type::SplatRef(Box::new(inner.replace_instance_type(instance_type)))
@@ -1860,6 +1896,7 @@ impl Type {
                 | Type::TruthyProjection(_)
                 | Type::FalsyProjection(_)
                 | Type::NonNilProjection(_)
+                | Type::OrWriteReader(_)
                 | Type::SplatRef(_)
         )
     }
@@ -1981,9 +2018,10 @@ impl fmt::Display for Type {
             | Type::BlockCallRef(_, _)
             | Type::SafeNavigationReceiver => write!(f, "untyped"),
             Type::SplatRef(inner) => write!(f, "{}", Type::splat_fallback(inner)),
-            Type::TruthyProjection(_) | Type::FalsyProjection(_) | Type::NonNilProjection(_) => {
-                write!(f, "untyped")
-            }
+            Type::TruthyProjection(_)
+            | Type::FalsyProjection(_)
+            | Type::NonNilProjection(_)
+            | Type::OrWriteReader(_) => write!(f, "untyped"),
             Type::SelfType => write!(f, "self"),
             Type::InstanceType => write!(f, "instance"),
             // Parenthesized so the proc type stays one type inside a union, `?` or parameter list.
@@ -2371,6 +2409,28 @@ pub struct MethodAliasSig {
 #[cfg(test)]
 mod tests {
     use super::{MethodOrigin, RecordKey, Sym, Type};
+
+    #[test]
+    fn or_write_reader_compares_by_its_reader() {
+        let reader = |method: &str| {
+            Type::OrWriteReader(Box::new(Type::ReceiverMethodRef(
+                Box::new(Type::Class(Sym::new("Post"))),
+                Sym::new(method),
+            )))
+        };
+        assert_eq!(reader("visibility"), reader("visibility"));
+        assert_ne!(reader("visibility"), reader("state"));
+        assert_eq!(
+            reader("visibility").cmp(&reader("visibility")),
+            std::cmp::Ordering::Equal
+        );
+        assert_ne!(
+            reader("visibility").cmp(&reader("state")),
+            std::cmp::Ordering::Equal
+        );
+        let merged = Type::from_type_vec(vec![reader("visibility"), reader("visibility")]);
+        assert_eq!(merged, reader("visibility"));
+    }
 
     /// Each origin keeps the meaning of the flag set it replaced:
     /// (rbs inline, sorbet sig, rbs file source, synthetic DSL source).

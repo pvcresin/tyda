@@ -199,6 +199,9 @@ impl TypeRegistry {
             rbs_registry.has_source_numeric_case_equality_override;
         self.has_source_block_given_override |= rbs_registry.has_source_block_given_override;
         self.carry_source_namespaces(rbs_registry);
+        self.void_when_unknown_returns
+            .extend(rbs_registry.void_when_unknown_returns.iter().copied());
+        self.carry_abstract_method_facts(rbs_registry);
         // carry over unresolved method aliases; finalize once ancestors are complete.
         for pending in &rbs_registry.pending_method_aliases {
             self.push_pending_method_alias(pending.clone());
@@ -302,6 +305,7 @@ impl TypeRegistry {
             rbs_registry.has_source_numeric_case_equality_override;
         self.has_source_block_given_override |= rbs_registry.has_source_block_given_override;
         self.carry_source_namespaces(rbs_registry);
+        self.carry_abstract_method_facts(rbs_registry);
         for (alias_name, ty) in &rbs_registry.tail().type_aliases {
             self.tail_mut()
                 .type_aliases
@@ -322,10 +326,26 @@ impl TypeRegistry {
         self.includer_bound_dsl_applied = false;
     }
 
+    fn carry_abstract_method_facts(&mut self, rbs_registry: &TypeRegistry) {
+        self.abstract_methods
+            .extend(rbs_registry.abstract_methods.iter().copied());
+        self.tail_self_calls.extend(
+            rbs_registry
+                .tail_self_calls
+                .iter()
+                .map(|(key, called)| (*key, *called)),
+        );
+        self.settled_abstract_returns
+            .extend(rbs_registry.settled_abstract_returns.iter().copied());
+        self.tail_self_call_names
+            .extend(rbs_registry.tail_self_call_names.iter().copied());
+    }
+
     pub fn merge_rbs_class_from(&mut self, rbs_registry: &TypeRegistry, class_name: &str) -> bool {
         let Some((name, rbs_data)) = rbs_registry.class_data.get_key_value(class_name) else {
             return false;
         };
+        self.copy_abstract_method_facts_from(rbs_registry, class_name);
         // Merging a class this registry lacks builds the same class every time, so the
         // declaration keeps the result and each registry shares it.
         if !self.name_pool_enabled && !self.class_data.contains_key(class_name) {
