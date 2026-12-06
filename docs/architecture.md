@@ -258,11 +258,15 @@ workspace context を分ける。
    model 自身のファイルの読みで、そこと同じ型に行き着く名前だけを数える。`def` と `alias` は数えない
    （model のファイルでは多くの `def` が列の reader を置き換えず、遅延参照は引数や block 引数を保てない）。
    concern や別ファイルで定義したマクロも、model のファイルからは見えないので数えない。`alias_attribute`
-   は新しい名前だけ、`store_accessor` は store 以外の key だけを数え、`validates` や callback、`scope`
+   は新しい名前だけ、`store_accessor` は store 以外の key だけを数え、`delegate` は定義する名前
+   （`prefix: true` ならリテラルの `to:` を前に付けた名前、`prefix:` がリテラルならその名前を付けた名前、
+   それ以外の `prefix:` なら何も数えない。続く行の引数も読む）を数え、`validates` や callback、`scope`
    など属性を読むだけの呼び出し、writer、述語も数えない。ほかのファイルの解析は
    その model を読み込むときに、自分のファイルに class 本体がなければ該当する生成 accessor を外し、
    読み取りを別ファイルのメソッドと同じ遅延参照にする（`InferenceEngine::forget_column_accessors_replaced_elsewhere`）。
-   外すと祖先の同名メソッド（`Kernel#display`）が見えてしまう accessor は残す。
+   外すと祖先の同名メソッド（`Kernel#display`）が見えてしまう accessor は残す。instance メソッドの
+   receiver なし呼び出しは、instance にないメソッドを class object のメソッド（`Module#name`）で答えず、
+   遅延参照にする（`TypeRegistry::method_only_on_class_object`。module は class に extend されうるので除く）。
    merge 後は置き換えた側の戻り値を読み、それが `untyped` なら model 自身のファイルと同じく列の型を読む
    （`TypeRegistry::column_type_under_untyped_override`）。遅延した読みを返す self 呼び出しは、
    projection（`stat&.prefs || {}`）や委譲先の association（`delegate :level, to: :feature`）を通しても

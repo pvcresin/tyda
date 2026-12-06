@@ -8410,6 +8410,22 @@ impl TypeRegistry {
             .collect()
     }
 
+    /// Instances of the class have no such method, and only the class object answers it
+    /// through an instance method of `Class` or `Module` (`Module#name`). A module is never
+    /// such a class: its instance methods may run on a class object that extends it.
+    pub(crate) fn method_only_on_class_object(&self, class_name: &str, method_name: &str) -> bool {
+        self.class_data
+            .get(class_name)
+            .is_some_and(|data| !data.is_module)
+            && self
+                .resolve_method_call_owner_ref(class_name, method_name, false)
+                .is_none()
+            && matches!(
+                self.resolve_method_call_owner_ref(class_name, method_name, true),
+                Some(("Class" | "Module", false))
+            )
+    }
+
     pub(crate) fn method_call_has_user_source_definition(
         &self,
         class_name: &str,

@@ -1559,9 +1559,9 @@ fn coverage_types_a_call_on_a_class_the_statement_loads() {
     let report: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
     // Walking `!File.exist?(name)` loads `Task` from the other file only after `name` was
-    // inferred, so the value pass must see the loaded class: `name`, `exist?` and `!` are typed,
-    // `@name.to_s` is not.
-    assert_eq!(report["by_kind"]["method_call"]["typed"], 3, "{report}");
+    // inferred, so the value pass must see the loaded class: `exist?` and `!` are typed.
+    // `name` reads `Task#name`, which is as untyped as `@name.to_s`, not `Module#name`.
+    assert_eq!(report["by_kind"]["method_call"]["typed"], 2, "{report}");
     assert_eq!(report["by_kind"]["method_call"]["total"], 4, "{report}");
 }
 
@@ -8678,6 +8678,64 @@ fn known_issue_read_in_another_file_of_a_column_named_like_a_kernel_method_takes
 
 // A delegated reader waits for a column the target model replaces, so a self call to it
 // takes the merged type.
+// A column that a candidate macro names but does not replace, read by a self call in a
+// subclass's file, takes the column. The class object's `Module#name` does not answer an
+// instance call, even once a call on a class constant loaded `Module`. The `delegate` with
+// `prefix:` defines `owner_name` only.
+#[test]
+fn subclass_read_of_a_column_a_macro_does_not_replace_takes_the_column() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"namespaces\" do |t|\n",
+                "    t.string \"name\", null: false\n",
+                "    t.bigint \"owner_id\"\n",
+                "  end\n",
+                "  create_table \"users\" do |t|\n",
+                "    t.string \"name\"\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/user.rb",
+            "class User < ApplicationRecord\nend\n",
+        ),
+        (
+            "app/models/namespace.rb",
+            concat!(
+                "class Namespace < ApplicationRecord\n",
+                "  belongs_to :owner, class_name: \"User\"\n",
+                "  delegate :name, to: :owner, allow_nil: true, prefix: true\n",
+                "  def self.markdown_field(name)\n",
+                "    define_method(\"#{name}_html\") { name.to_s }\n",
+                "  end\n",
+                "  markdown_field :name\n",
+                "  def own_name = name\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/group.rb",
+            concat!(
+                "class Group < Namespace\n",
+                "  def probe = ::Missing::Thing.available\n",
+                "  def label = name\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def owner_name: -> String?\n",
+        "  def own_name: -> String\n",
+        "  def label: -> String\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
 #[test]
 fn self_call_to_a_delegated_reader_waits_for_the_target_column() {
     let stdout = render_rails_project(&[

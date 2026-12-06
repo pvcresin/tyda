@@ -944,7 +944,14 @@ impl<'a> InferenceEngine<'a> {
 
             // Before giving up and deferring via MethodReturnRef, try the universal-method dispatch on the implicit self type.
             // Methods like to_s / ! / class / hash / object_id return a known shape regardless of which subclass `self` points to, so we can resolve them eagerly.
-            if call_node.block().is_none() {
+            // On an instance, a method only the class object has (`Module#name`) is not the answer:
+            // a later definition or an ancestor from another file answers it, so defer.
+            let class_object_only = matches!(
+                implicit_self_type,
+                Type::Class(self_class)
+                    if self.registry.method_only_on_class_object(self_class, method_name)
+            );
+            if call_node.block().is_none() && !class_object_only {
                 let direct =
                     self.resolve_method_on_call(implicit_self_type, method_name, &call_node);
                 // An `untyped` arm may only mean the callee waits on a later definition; defer so it resolves at the end.
