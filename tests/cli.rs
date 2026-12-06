@@ -1131,6 +1131,59 @@ fn coverage_counts_cross_file_calls_with_their_resolved_return() {
     assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
 }
 
+/// A class method's self call reaches the inherited scope `active`, not the instance reader of
+/// the `active` column, even when the scope is in another file.
+#[test]
+fn class_method_self_call_reaches_scope_named_like_a_column() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let files = [
+        (
+            "config/application.rb",
+            "module Dummy; class Application; end; end\n",
+        ),
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"enumerations\", force: :cascade do |t|\n",
+                "    t.boolean \"active\", default: true, null: false\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/enumeration.rb",
+            "class Enumeration < ActiveRecord::Base\n  scope :active, -> { where(active: true) }\nend\n",
+        ),
+        (
+            "app/models/issue_priority.rb",
+            concat!(
+                "class IssuePriority < Enumeration\n",
+                "  def self.active_count\n",
+                "    priorities = active\n",
+                "    priorities.size\n",
+                "  end\n",
+                "\n",
+                "  def inactive? = !active\n",
+                "end\n",
+            ),
+        ),
+    ];
+    for (path, content) in files {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
+        fs::write(path, content).expect("failed to write");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("def self.active_count: -> Integer\n"),
+        "got: {stdout}"
+    );
+    assert!(stdout.contains("def inactive?: -> bool\n"), "got: {stdout}");
+}
+
 /// The schema gives `Issue` its column methods in every file, but its body, where `open` is a
 /// scope, is in another file. `Issue.open` and `Issue.select` must not stop at the private
 /// `Kernel#open` and `Kernel#select`.

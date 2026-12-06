@@ -402,13 +402,40 @@ impl<'a> InferenceEngine<'a> {
             ) {
                 break 'no_recv result;
             }
-            let call = Type::MethodReturnRef(class_name.into(), method_name.clone().into());
+            let call = if scope.singleton_dispatch
+                && !self_overridden
+                && self.instance_method_shadows_class_call(class_name, &method_name)
+            {
+                // A deferred self call is resolved without knowing it ran on the class object,
+                // so keep that in the receiver.
+                Type::ReceiverMethodRef(
+                    Box::new(Type::Singleton(Sym::new(class_name))),
+                    Sym::new(&method_name),
+                )
+            } else {
+                Type::MethodReturnRef(class_name.into(), method_name.clone().into())
+            };
             match own_block_return {
                 Some(block) => Type::BlockCallRef(Box::new(call), Box::new(block)),
                 None => call,
             }
         };
         self.finish_self_call(&self_call, &method_name, result, &block_break_type)
+    }
+
+    /// Whether the class's instances answer `method_name` from the class's own ancestry (a
+    /// column reader, say), which a self call on the class object does not reach.
+    fn instance_method_shadows_class_call(&self, class_name: &str, method_name: &str) -> bool {
+        self.registry
+            .resolve_method_call_owners(class_name, method_name, false)
+            .first()
+            .is_some_and(|(owner, is_singleton)| {
+                !*is_singleton
+                    && !matches!(
+                        owner.as_str(),
+                        "Class" | "Module" | "Object" | "Kernel" | "BasicObject"
+                    )
+            })
     }
 
     /// Calls on implicit `self` with their own rules: macro templates, `define_method`, `proc` /
