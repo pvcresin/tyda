@@ -909,41 +909,83 @@ impl<'a> InferenceEngine<'a> {
         method_name: &str,
         is_singleton: bool,
     ) -> bool {
-        let Some(raw_return) = self
-            .registry
-            .lookup_method_def_for_dispatch(class_name, method_name, is_singleton)
-            .filter(|method| !method.origin.is_rbs_file_source())
-            .map(|method| method.raw_return_type.clone())
+        let Some(raw_return) = self.source_method_raw_return(class_name, method_name, is_singleton)
         else {
             return false;
         };
-        self.waits_on_later_definition(&raw_return)
+        self.waits_on_later_definition(&raw_return, &mut Vec::new())
+    }
+
+    fn source_method_raw_return(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+    ) -> Option<Type> {
+        self.registry
+            .lookup_method_def_for_dispatch(class_name, method_name, is_singleton)
+            .filter(|method| !method.origin.is_rbs_file_source())
+            .map(|method| method.raw_return_type.clone())
     }
 
     /// A deferred call whose receiver class or target method is not defined yet.
-    fn waits_on_later_definition(&mut self, ty: &Type) -> bool {
+    fn waits_on_later_definition(&mut self, ty: &Type, seen: &mut Vec<(Sym, Sym)>) -> bool {
         match ty {
             Type::Union(parts) => parts
                 .iter()
-                .any(|part| self.waits_on_later_definition(part)),
-            Type::ReceiverMethodRef(receiver, method_name) => match receiver.as_ref() {
-                Type::Singleton(name) | Type::Class(name) => {
-                    self.ensure_class_available(name.as_str());
-                    self.registry
-                        .resolve_method_call_owners(
-                            name.as_str(),
-                            method_name.as_str(),
-                            matches!(receiver.as_ref(), Type::Singleton(_)),
-                        )
-                        .is_empty()
-                }
-                other => self.waits_on_later_definition(other),
-            },
+                .any(|part| self.waits_on_later_definition(part, seen)),
+            Type::ReceiverMethodRef(receiver, method_name) => {
+                self.receiver_lacks_method_yet(receiver, method_name.as_str(), seen)
+            }
             Type::MethodReturnRef(class_name, method_name) => !self
                 .registry
                 .has_any_method_variant(class_name.as_str(), method_name.as_str()),
-            Type::BlockCallRef(call, _) => self.waits_on_later_definition(call),
+            Type::BlockCallRef(call, _) => self.waits_on_later_definition(call, seen),
+            Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner)
+            | Type::OrWriteReader(inner) => self.waits_on_later_definition(inner, seen),
             _ => false,
+        }
+    }
+
+    fn receiver_lacks_method_yet(
+        &mut self,
+        receiver: &Type,
+        method_name: &str,
+        seen: &mut Vec<(Sym, Sym)>,
+    ) -> bool {
+        match receiver {
+            Type::Singleton(name) | Type::Class(name) => {
+                self.ensure_class_available(name.as_str());
+                self.registry
+                    .resolve_method_call_owners(
+                        name.as_str(),
+                        method_name,
+                        matches!(receiver, Type::Singleton(_)),
+                    )
+                    .is_empty()
+            }
+            Type::Union(parts) => parts
+                .iter()
+                .any(|part| self.receiver_lacks_method_yet(part, method_name, seen)),
+            // A source method's return is the receiver (`delegate ..., to: :assoc`).
+            Type::MethodReturnRef(class_name, receiver_method)
+                if self
+                    .registry
+                    .has_any_method_variant(class_name.as_str(), receiver_method.as_str()) =>
+            {
+                let key = (*class_name, *receiver_method);
+                if seen.contains(&key) {
+                    return false;
+                }
+                seen.push(key);
+                self.source_method_raw_return(class_name.as_str(), receiver_method.as_str(), false)
+                    .is_some_and(|raw_return| {
+                        self.receiver_lacks_method_yet(&raw_return, method_name, seen)
+                    })
+            }
+            other => self.waits_on_later_definition(other, seen),
         }
     }
 
