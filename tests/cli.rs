@@ -2171,6 +2171,13 @@ fn column_accessor_overrides_keep_their_own_parameter_types() {
 
 /// Writes a Rails project from `files` (path, content) and returns the rendered RBS.
 fn render_rails_project(files: &[(&str, &str)]) -> String {
+    let dir = rails_project_dir(files);
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn rails_project_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     let mut all = vec![
         ("Gemfile", "gem \"rails\"\n"),
@@ -2185,9 +2192,19 @@ fn render_rails_project(files: &[(&str, &str)]) -> String {
         fs::create_dir_all(path.parent().unwrap()).expect("failed to create dir");
         fs::write(path, content).expect("failed to write file");
     }
-    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    dir
+}
+
+fn project_coverage_by_kind(dir: &std::path::Path) -> serde_json::Value {
+    let output = tyda_bin()
+        .arg("--coverage")
+        .arg(dir)
+        .output()
+        .expect("failed to run");
     assert!(output.status.success());
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("coverage output should be JSON");
+    report["by_kind"].clone()
 }
 
 #[test]
@@ -8524,6 +8541,272 @@ fn self_receiver_call_into_another_file_types_the_argument() {
     assert!(
         stdout.contains("  def measure: (String value) -> Integer\n"),
         "{stdout}"
+    );
+}
+
+const COMMITS_SCHEMA: (&str, &str) = (
+    "db/schema.rb",
+    concat!(
+        "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+        "  create_table \"commits\" do |t|\n",
+        "    t.string \"sha\"\n",
+        "    t.string \"note\"\n",
+        "  end\n",
+        "end\n",
+    ),
+);
+
+// A macro of the model's file that defines other methods leaves the column reader in place,
+// and the model's file does not see a concern's macro. A read from another file takes the
+// column, as a read in the model's file does.
+#[test]
+fn read_in_another_file_keeps_columns_a_macro_does_not_replace() {
+    let model = (
+        "app/models/commit.rb",
+        concat!(
+            "class MarkdownRecord < ApplicationRecord\n",
+            "  self.abstract_class = true\n",
+            "  def self.markdown_field(name)\n",
+            "    define_method(\"#{name}_html\") { name.to_s }\n",
+            "  end\n",
+            "end\n",
+            "\n",
+            "class Commit < MarkdownRecord\n",
+            "  include ShaAttribute\n",
+            "  sha_attribute :sha\n",
+            "  markdown_field :note\n",
+            "  def own_sha = sha\n",
+            "  def own_note = note\n",
+            "end\n",
+        ),
+    );
+    let concern = (
+        "app/models/concerns/sha_attribute.rb",
+        concat!(
+            "module ShaAttribute\n",
+            "  extend ActiveSupport::Concern\n",
+            "  class_methods do\n",
+            "    def sha_attribute(name)\n",
+            "      attribute(name, Object.new)\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    );
+    let reader = (
+        "app/services/reader.rb",
+        "class Reader\n  def sha = Commit.new.sha\n  def note = Commit.new.note\nend\n",
+    );
+    let stdout = render_rails_project(&[COMMITS_SCHEMA, concern, model, reader]);
+    for line in [
+        "  def own_sha: -> String?\n",
+        "  def own_note: -> String?\n",
+        "  def sha: -> String?\n",
+        "  def note: -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+
+    let with_reader = rails_project_dir(&[COMMITS_SCHEMA, concern, model, reader]);
+    let without_reader = rails_project_dir(&[COMMITS_SCHEMA, concern, model]);
+    let (with, without) = (
+        project_coverage_by_kind(with_reader.path()),
+        project_coverage_by_kind(without_reader.path()),
+    );
+    let added = |field: &str| {
+        with["method_call"][field].as_u64().unwrap()
+            - without["method_call"][field].as_u64().unwrap()
+    };
+    assert_eq!(added("typed"), added("total"), "{with}\n{without}");
+}
+
+// `Stat.new.prefs || {}` reads a column that the model serializes. A self call to that method
+// waits for the read to resolve instead of taking `untyped`.
+#[test]
+fn self_call_on_a_read_of_another_files_serialized_column_waits_for_it() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"stats\" do |t|\n    t.text \"prefs\"\n  end\nend\n",
+        ),
+        (
+            "app/models/stat.rb",
+            "class Stat < ApplicationRecord\n  serialize :prefs, type: Hash\nend\n",
+        ),
+        (
+            "app/services/reader.rb",
+            "class Reader\n  def with_default = Stat.new.prefs || {}\n  def through_self = with_default\nend\n",
+        ),
+    ]);
+    for line in [
+        "  def with_default: -> Hash[untyped, untyped]\n",
+        "  def through_self: -> Hash[untyped, untyped]\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+// Known issue: a column named like a method every object has (`Kernel#display`) keeps its
+// generated reader in another file, so a read there takes the schema type and misses the
+// model's `serialize`. `Reader#display` should return `Hash[untyped, untyped]`, as a read in
+// the model's file does.
+#[test]
+fn known_issue_read_in_another_file_of_a_column_named_like_a_kernel_method_takes_the_schema_type() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"stats\" do |t|\n    t.text \"display\"\n  end\nend\n",
+        ),
+        (
+            "app/models/stat.rb",
+            "class Stat < ApplicationRecord\n  serialize :display, type: Hash\n  def own_display = display\nend\n",
+        ),
+        (
+            "app/services/reader.rb",
+            "class Reader\n  def display = Stat.new.display\nend\n",
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def own_display: -> Hash[untyped, untyped]\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def display: -> String?\n"),
+        "known issue fixed; expect `def display: -> Hash[untyped, untyped]`: {stdout}"
+    );
+}
+
+// A delegated reader waits for a column the target model replaces, so a self call to it
+// takes the merged type.
+#[test]
+fn self_call_to_a_delegated_reader_waits_for_the_target_column() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            concat!(
+                "ActiveRecord::Schema[7.1].define(version: 1) do\n",
+                "  create_table \"features\" do |t|\n",
+                "    t.integer \"level\"\n",
+                "    t.bigint \"project_id\"\n",
+                "  end\n",
+                "  create_table \"projects\" do |t|\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "app/models/feature.rb",
+            "class Feature < ApplicationRecord\n  attribute :level, default: 10\nend\n",
+        ),
+        (
+            "app/models/project.rb",
+            concat!(
+                "class Project < ApplicationRecord\n",
+                "  has_one :feature\n",
+                "  delegate :level, to: :feature, allow_nil: true\n",
+                "  def own_level = level\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def own_level: -> Integer?\n"),
+        "{stdout}"
+    );
+}
+
+// A call on a model class in an argument takes the model's own class for `instance`. A query
+// whose return depends on its arguments (`first` or `first(3)`) stays unknown instead of
+// taking the base class that defines it.
+#[test]
+fn model_class_call_in_another_files_argument_binds_the_model() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"orgs\" do |t|\n    t.string \"name\"\n  end\nend\n",
+        ),
+        (
+            "app/models/orgs/org.rb",
+            "module Orgs\n  class Org < ApplicationRecord\n  end\nend\n",
+        ),
+        (
+            "app/workers/ping_worker.rb",
+            concat!(
+                "class PingWorker\n",
+                "  def perform\n",
+                "    report(Orgs::Org.first)\n",
+                "    record(Orgs::Org.create(name: \"x\"))\n",
+                "  end\n",
+                "\n",
+                "  def report(org) = org.name\n",
+                "  def record(org) = org.name\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    for line in [
+        "  def report: (untyped org) -> String?\n",
+        "  def record: (Orgs::Org org) -> String?\n",
+    ] {
+        assert!(stdout.contains(line), "missing `{}`: {stdout}", line.trim());
+    }
+}
+
+// Known issue: a query that a base model defines for every model, read from another file,
+// takes the base class. `Reader#latest` should return `Orgs::Org?`.
+#[test]
+fn known_issue_inherited_query_read_from_another_file_returns_the_base_class() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"orgs\" do |t|\n    t.string \"name\"\n  end\nend\n",
+        ),
+        (
+            "app/models/orgs/org.rb",
+            "module Orgs\n  class Org < ApplicationRecord\n  end\nend\n",
+        ),
+        (
+            "app/services/reader.rb",
+            "class Reader\n  def latest = Orgs::Org.first\nend\n",
+        ),
+    ]);
+    assert!(
+        stdout.contains("  def latest: -> ApplicationRecord?\n"),
+        "known issue fixed; expect `def latest: -> Orgs::Org?`: {stdout}"
+    );
+}
+
+// Known issue: a block in an argument of a call whose receiver waits for another file is not
+// walked, so its calls are not reference sites. The argument form should add only the `keep`
+// call to what the statement form counts.
+#[test]
+fn known_issue_coverage_skips_a_block_in_an_argument_on_a_waiting_receiver() {
+    let catalog = concat!(
+        "class Catalog\n",
+        "  def items = load_items.map(&:to_s)\n",
+        "  def load_items = [1, 2]\n",
+        "end\n",
+    );
+    let viewer = |body: &str| {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        fs::write(dir.path().join("a_catalog.rb"), catalog).expect("failed to write source");
+        fs::write(
+            dir.path().join("b_viewer.rb"),
+            format!("class Viewer\n  def keep(list) = list\n  def show\n    {body}\n  end\nend\n"),
+        )
+        .expect("failed to write source");
+        dir
+    };
+    let in_argument = viewer("keep(Catalog.new.items.reject { |item| item.empty? })");
+    let as_statement = viewer("Catalog.new.items.reject { |item| item.empty? }");
+    let (argument, statement) = (
+        project_coverage_by_kind(in_argument.path()),
+        project_coverage_by_kind(as_statement.path()),
+    );
+    assert!(
+        argument["method_call"]["total"].as_u64().unwrap()
+            < statement["method_call"]["total"].as_u64().unwrap() + 1,
+        "known issue fixed; expect the statement's count plus one: {argument}\n{statement}"
     );
 }
 
