@@ -251,7 +251,16 @@ workspace context を分ける。
 4. RBS 出力ではソースもファイルごとに読み、merge 後に破棄する。preload の並列読み込みは
    DSL 検出と、名前空間の下に宣言された class / module 名（`module Core; class Ctx` の `Core::Ctx`）の
    収集だけを行い本文を残さない。ファイル単位の解析は、他のファイルの宣言を読まずにこの名前で
-   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
+   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。
+   同じ走査で、class 本体が列の reader を置き換えうる名前（`def name`、`serialize :settings`、
+   `mount_uploader :avatar`、`alias`、メソッドを定義する呼び出しを本体に持つソースのマクロ）も集め、
+   schema の列名に絞って `SourceDeclarations` に記録する（`analysis::AccessorOverrides`）。`validates`
+   や callback、`scope` など属性を読むだけの呼び出し、writer、述語は数えない。ほかのファイルの解析は
+   その model を読み込むときに、自分のファイルに class 本体がなければ該当する生成 accessor を外し、
+   読み取りを別ファイルのメソッドと同じ遅延参照にする（`InferenceEngine::forget_column_accessors_replaced_elsewhere`）。
+   merge 後は置き換えた側の戻り値を読み、それが `untyped` なら model 自身のファイルと同じく列の型を読む
+   （`TypeRegistry::column_type_under_untyped_override`）。concern が置き換える列は model の名前に
+   結び付かないため、まだ対象外。特異メソッドが
    このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
    その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
    tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。同じファイルで後から
