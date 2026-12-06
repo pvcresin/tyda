@@ -3158,6 +3158,8 @@ pub(crate) struct SourceDeclarationIndex {
     literal_hash_methods: FxHashMap<Box<str>, Box<[Box<str>]>>,
     /// Class -> instance methods its body may define over a column accessor.
     accessor_overrides: FxHashMap<Sym, FxHashSet<Sym>>,
+    /// Every method name in `accessor_overrides`, to rule a name out without a class lookup.
+    accessor_override_names: FxHashSet<Box<str>>,
 }
 
 impl SourceDeclarationIndex {
@@ -3179,6 +3181,8 @@ impl SourceDeclarationIndex {
                 .or_default()
                 .extend(names.iter().copied());
         }
+        self.accessor_override_names
+            .extend(other.accessor_override_names.iter().cloned());
     }
 }
 
@@ -3480,18 +3484,21 @@ impl TypeRegistry {
             .collect();
         let index = Arc::make_mut(&mut self.source_declarations);
         for (class, names) in declarations.accessor_overrides.names {
-            let mut names = names
+            let names: Vec<&String> = names
                 .iter()
                 .filter(|name| columns.contains(name.as_str()))
-                .map(Sym::new)
-                .peekable();
-            if names.peek().is_some() {
-                index
-                    .accessor_overrides
-                    .entry(Sym::new(&class))
-                    .or_default()
-                    .extend(names);
+                .collect();
+            if names.is_empty() {
+                continue;
             }
+            index
+                .accessor_override_names
+                .extend(names.iter().map(|name| name.as_str().into()));
+            index
+                .accessor_overrides
+                .entry(Sym::new(&class))
+                .or_default()
+                .extend(names.into_iter().map(Sym::new));
         }
     }
 
@@ -7114,7 +7121,11 @@ impl TypeRegistry {
         method_name: &str,
         resolved: Type,
     ) -> Type {
-        if !self.has_source_accessor_overrides() {
+        if !self
+            .source_declarations
+            .accessor_override_names
+            .contains(method_name)
+        {
             return resolved;
         }
         let untyped = match &resolved {
