@@ -91,6 +91,26 @@ fn batch_resolution_keeps_untyped_right_side_of_short_circuit() {
     );
 }
 
+/// After `x << v if reader&.check`, the branches join the guard's non-nil fact with the
+/// reader itself, which is just the reader.
+#[test]
+fn safe_navigation_after_a_guard_on_a_mixin_reader_keeps_the_call_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tagging.rb");
+    fs::write(
+        &file,
+        "module Tagging\n  def blue?\n    :red if track&.include?(\"Red\")\n    \
+         track&.include?(\"Blue\")\n  end\nend\n\
+         class Talk\n  include Tagging\n\n  def track = source.to_s\n  \
+         def source = Talk.new\nend\n",
+    )
+    .unwrap();
+    let output = tyda_bin().arg(&file).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("def blue?: -> bool\n"), "got: {stdout}");
+}
+
 #[test]
 fn returned_argument_stays_untyped_for_a_caller_passing_an_unknown_value() {
     let dir = tempfile::tempdir().unwrap();
