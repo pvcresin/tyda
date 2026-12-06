@@ -13538,7 +13538,8 @@ impl TypeRegistry {
         }
     }
 
-    /// The caller-context walk resolves parameter and source-method return refs. Every other
+    /// The caller-context walk resolves parameter refs, source-method return refs, and calls
+    /// on a receiver (`self.name` in a file without `name`). Every other
     /// node is rebuilt from its children, which reproduces the input exactly — except
     /// `Type::Union`, which goes back through `from_type_vec_preserve_untyped` and can
     /// come out re-normalized. A subtree with neither is handed straight back.
@@ -13576,10 +13577,10 @@ impl TypeRegistry {
             | Type::PatternTrailingRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
-            | Type::ReceiverMethodRef(subject, _)
             | Type::SplatRef(subject) => {
                 Self::call_site_walk_is_identity(subject, resolve_method_return_refs)
             }
+            Type::ReceiverMethodRef(..) => false,
             Type::Proc(proc_type) => {
                 Self::call_site_walk_is_identity(&proc_type.return_type, resolve_method_return_refs)
             }

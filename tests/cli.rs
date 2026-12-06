@@ -8393,6 +8393,35 @@ fn known_issue_read_in_another_file_ignores_serialize_and_reader_override() {
     }
 }
 
+#[test]
+fn self_receiver_call_into_another_file_types_the_argument() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("a_base.rb"),
+        "class Base\n  def label = rand > 0.5 ? \"a\" : nil\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("b_child.rb"),
+        concat!(
+            "class Child < Base\n",
+            "  def guarded\n",
+            "    measure(self.label) if self.label\n",
+            "  end\n",
+            "  def measure(value) = value.size\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def measure: (String value) -> Integer\n"),
+        "{stdout}"
+    );
+}
+
 // Known issue: a class method's self call to a method defined in another file resolves at the
 // end without knowing it ran on the class object, so an instance method of the same name wins.
 // `Child.baz` should return `"s"`, the return of `Base.foo`.
