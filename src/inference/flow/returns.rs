@@ -451,8 +451,8 @@ impl<'a> InferenceEngine<'a> {
             .unwrap_or(result)
     }
 
-    /// A return that waits on calls, alone or with only `nil` beside them (`if c then x.y end`,
-    /// `self.x ||= y`).
+    /// A return that waits on a call, alone or as a union member (`if c then x.y end`,
+    /// `self.x ||= y`, `c ? false : x.y`). A union renders as `untyped` once one member does.
     pub(in crate::inference) fn return_waits_on_call(return_type: &Type) -> bool {
         fn is_call(ty: &Type) -> bool {
             match ty {
@@ -466,10 +466,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         match return_type {
-            Type::Union(parts) => {
-                parts.iter().any(is_call)
-                    && parts.iter().all(|part| is_call(part) || *part == Type::Nil)
-            }
+            Type::Union(parts) => parts.iter().any(is_call),
             ty => is_call(ty),
         }
     }

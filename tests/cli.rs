@@ -8736,6 +8736,43 @@ fn subclass_read_of_a_column_a_macro_does_not_replace_takes_the_column() {
     }
 }
 
+// A `set_*` callback whose return waits on a self call beside a literal arm, and then
+// renders `untyped`, is `void` as one whose return is `untyped` at once.
+#[test]
+fn set_callback_returning_a_waiting_call_beside_a_literal_is_void() {
+    let stdout = render_rails_project(&[
+        (
+            "db/schema.rb",
+            "ActiveRecord::Schema[7.1].define(version: 1) do\n  create_table \"users\" do |t|\n    t.boolean \"approved\"\n  end\nend\n",
+        ),
+        (
+            "app/models/setting.rb",
+            "class Setting\n  def self.mode = store.fetch(:mode)\nend\n",
+        ),
+        (
+            "app/models/user.rb",
+            concat!(
+                "class User < ApplicationRecord\n",
+                "  def set_approved\n",
+                "    self.approved = begin\n",
+                "      if requires_approval?\n",
+                "        false\n",
+                "      else\n",
+                "        open_registrations? || external?\n",
+                "      end\n",
+                "    end\n",
+                "  end\n",
+                "\n",
+                "  def requires_approval? = Setting.mode == \"approval\"\n",
+                "  def open_registrations? = Setting.mode == \"open\"\n",
+                "  def external? = Setting.mode\n",
+                "end\n",
+            ),
+        ),
+    ]);
+    assert!(stdout.contains("  def set_approved: -> void\n"), "{stdout}");
+}
+
 #[test]
 fn self_call_to_a_delegated_reader_waits_for_the_target_column() {
     let stdout = render_rails_project(&[
