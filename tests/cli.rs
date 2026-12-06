@@ -1184,6 +1184,28 @@ fn class_method_self_call_reaches_scope_named_like_a_column() {
     assert!(stdout.contains("def inactive?: -> bool\n"), "got: {stdout}");
 }
 
+#[test]
+fn coverage_resolves_self_calls_in_class_method_blocks_on_the_instance() {
+    // A callback block runs on the record, so `limiter` is the instance method.
+    let by_kind = coverage_by_kind(concat!(
+        "module Limitable\n",
+        "  extend ActiveSupport::Concern\n",
+        "\n",
+        "  def limiter = 1\n",
+        "\n",
+        "  class_methods do\n",
+        "    def limit\n",
+        "      after_create do\n",
+        "        limiter.succ\n",
+        "      end\n",
+        "    end\n",
+        "  end\n",
+        "end\n",
+    ));
+    assert_eq!(by_kind["method_call"]["total"], 3, "{by_kind}");
+    assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
+}
+
 /// The schema gives `Issue` its column methods in every file, but its body, where `open` is a
 /// scope, is in another file. `Issue.open` and `Issue.select` must not stop at the private
 /// `Kernel#open` and `Kernel#select`.

@@ -404,10 +404,12 @@ impl<'a> InferenceEngine<'a> {
             }
             let call = if scope.singleton_dispatch
                 && !self_overridden
+                && !scope.in_block
                 && self.instance_method_shadows_class_call(class_name, &method_name)
             {
                 // A deferred self call is resolved without knowing it ran on the class object,
-                // so keep that in the receiver.
+                // so keep that in the receiver. A block may run on an instance instead
+                // (`after_create do ... end`), so it keeps the usual lookup.
                 Type::ReceiverMethodRef(
                     Box::new(Type::Singleton(Sym::new(class_name))),
                     Sym::new(&method_name),
