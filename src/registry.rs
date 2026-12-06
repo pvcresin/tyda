@@ -3479,7 +3479,7 @@ impl TypeRegistry {
             .flat_map(|pattern| pattern.columns.iter().map(|(column, _)| column.as_str()))
             .collect();
         let index = Arc::make_mut(&mut self.source_declarations);
-        for (class, names) in declarations.accessor_overrides.resolve() {
+        for (class, names) in declarations.accessor_overrides.names {
             let mut names = names
                 .iter()
                 .filter(|name| columns.contains(name.as_str()))

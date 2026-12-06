@@ -2393,67 +2393,73 @@ fn def_has_end_line(def: &str) -> bool {
     !(rest == "=" || rest.starts_with("= "))
 }
 
-/// Reader names each class body may define over a column accessor, by `def` or by a
-/// class-body call with literal names that may define an accessor (`serialize :settings`,
-/// `mount_uploader :avatar`). Calls known to only read the attributes they name
-/// (`validates :name`, callbacks, `scope`) do not count, and a macro Tyda does not know counts
-/// only when a source method of its name calls one that defines methods. A name here that
-/// defines nothing only makes another file wait for the merged definition. Writers and
-/// predicates are left out: an assignment's value is its right-hand side whatever the writer
-/// does, and a read of a column predicate takes the generated one in the model's file too.
+/// Reader names each class body may define over a column accessor by a class-body call with
+/// literal names (`serialize :settings`, `mount_uploader :avatar`). Only what the model's own
+/// file also applies counts, so that a read from another file ends as a read there does:
+/// - A `def` or `alias` does not count; a read in the model's file keeps the column for most
+///   of them, and a waiting read loses the call's arguments and block parameters.
+/// - Calls known to only read the attributes they name (`validates :name`, callbacks, `scope`)
+///   do not count.
+/// - A macro Tyda does not know counts only when a method of its name in the same file calls
+///   one that defines methods; the model's file does not see a macro from another file.
+///
+/// A name here that defines nothing only makes another file wait for the merged definition.
+/// Writers and predicates are left out: an assignment's value is its right-hand side whatever
+/// the writer does, and a read of a column predicate takes the generated one in the model's
+/// file too.
 #[derive(Debug, Default)]
 pub struct AccessorOverrides {
     /// Names by class.
     pub names: Vec<(String, Vec<String>)>,
-    /// Names passed to a macro Tyda does not know, as (macro, class, names).
-    pub macro_names: Vec<(String, String, Vec<String>)>,
-    /// Methods whose body calls one that defines methods (`define_method`, `attr_reader`).
-    pub defining_methods: Vec<String>,
 }
 
 impl AccessorOverrides {
     pub fn of(source: &str) -> Self {
         let mut scan = AccessorOverrideScan::default();
         scan_declaration_lines(source, |line| scan.read(&line));
-        scan.overrides
+        scan.finish()
     }
 
     fn extend(&mut self, other: Self) {
         self.names.extend(other.names);
-        self.macro_names.extend(other.macro_names);
-        self.defining_methods.extend(other.defining_methods);
-    }
-
-    /// The names by class, with those of macros that may define methods.
-    pub fn resolve(self) -> impl Iterator<Item = (String, Vec<String>)> {
-        let defining: rustc_hash::FxHashSet<String> = self.defining_methods.into_iter().collect();
-        self.names.into_iter().chain(
-            self.macro_names
-                .into_iter()
-                .filter(move |(callee, _, _)| defining.contains(callee))
-                .map(|(_, class, names)| (class, names)),
-        )
     }
 }
 
 #[derive(Default)]
 struct AccessorOverrideScan {
-    overrides: AccessorOverrides,
+    names: Vec<(String, Vec<String>)>,
+    /// Names passed to a macro Tyda does not know, as (macro, class, names).
+    macro_names: Vec<(String, String, Vec<String>)>,
+    /// Methods whose body calls one that defines methods (`define_method`, `attr_reader`).
+    defining_methods: Vec<String>,
     /// The call whose literal names continue on the next line (`attr_accessor :a,\n :b`),
     /// with the macro Tyda does not know it calls.
     continued: Option<Option<String>>,
 }
 
 impl AccessorOverrideScan {
+    /// The names by class, with those of macros this file defines with a method definer.
+    fn finish(self) -> AccessorOverrides {
+        let defining = self.defining_methods;
+        let mut names = self.names;
+        names.extend(
+            self.macro_names
+                .into_iter()
+                .filter(|(callee, _, _)| defining.contains(callee))
+                .map(|(_, class, names)| (class, names)),
+        );
+        AccessorOverrides { names }
+    }
+
     fn read(&mut self, line: &DeclarationLine<'_>) {
         let (owner, line) = match *line {
             DeclarationLine::Body(Some(owner), line) => (owner, line),
             DeclarationLine::MethodBody(method, line) => {
                 self.continued = None;
-                if self.overrides.defining_methods.last().map(String::as_str) != Some(method)
+                if self.defining_methods.last().map(String::as_str) != Some(method)
                     && calls_method_definer(line)
                 {
-                    self.overrides.defining_methods.push(method.to_string());
+                    self.defining_methods.push(method.to_string());
                 }
                 return;
             }
@@ -2475,14 +2481,12 @@ impl AccessorOverrideScan {
         names.retain(|name| !name.ends_with(['=', '?']));
         if !names.is_empty() {
             match &unknown {
-                Some(callee) => {
-                    self.overrides
-                        .macro_names
-                        .push((callee.clone(), owner.to_string(), names))
-                }
-                None => match self.overrides.names.last_mut() {
+                Some(callee) => self
+                    .macro_names
+                    .push((callee.clone(), owner.to_string(), names)),
+                None => match self.names.last_mut() {
                     Some((class, class_names)) if class == owner => class_names.extend(names),
-                    _ => self.overrides.names.push((owner.to_string(), names)),
+                    _ => self.names.push((owner.to_string(), names)),
                 },
             }
         }
@@ -2507,15 +2511,6 @@ fn accessor_names_of_body_line<'l>(
     names: &mut Vec<String>,
 ) -> Option<(bool, Option<&'l str>)> {
     let line = strip_visibility_prefix(line);
-    if let Some(def) = line.strip_prefix("def ") {
-        let def = def.trim_start();
-        if !def.starts_with("self.")
-            && let Some(name) = method_name_prefix(def, true)
-        {
-            names.push(name.to_string());
-        }
-        return Some((false, None));
-    }
     let callee = identifier_prefix(line)?;
     let args = &line[callee.len()..];
     let args = match args.strip_prefix('(') {
@@ -2523,13 +2518,7 @@ fn accessor_names_of_body_line<'l>(
         None if args.starts_with(' ') => args,
         None => return None,
     };
-    if callee == "alias" {
-        let new_name = args.trim_start();
-        let new_name = new_name.strip_prefix(':').unwrap_or(new_name);
-        names.extend(method_name_prefix(new_name, true).map(str::to_string));
-        return Some((false, None));
-    }
-    if RUBY_KEYWORDS.contains(&callee) {
+    if matches!(callee, "def" | "alias" | "alias_method") || RUBY_KEYWORDS.contains(&callee) {
         return None;
     }
     let unknown = match crate::inference::class_body_accessor_call(callee) {
@@ -2547,7 +2536,17 @@ fn accessor_names_of_body_line<'l>(
         }
         return Some((false, unknown));
     }
-    Some((literal_name_args(args, names), unknown))
+    let continues = literal_name_args(args, names);
+    match callee {
+        // `alias_attribute :new, :old` defines only the new name.
+        "alias_attribute" => names.truncate(1),
+        // `store_accessor :store, :key` defines the keys and keeps the store's accessor.
+        "store_accessor" if !names.is_empty() => {
+            names.remove(0);
+        }
+        _ => {}
+    }
+    Some((continues, unknown))
 }
 
 /// Collects the leading literal Symbol and String arguments (`:a, "b"`). Returns whether the
@@ -2654,7 +2653,7 @@ impl SourceDeclarations {
         Self {
             namespaces,
             literal_hash_methods: source_literal_hash_methods(source),
-            accessor_overrides: accessor_overrides.overrides,
+            accessor_overrides: accessor_overrides.finish(),
         }
     }
 
@@ -4944,13 +4943,14 @@ end
             overrides.extend(super::AccessorOverrides::of(source));
         }
         overrides
-            .resolve()
+            .names
+            .into_iter()
             .flat_map(|(class, names)| names.into_iter().map(move |name| format!("{class}#{name}")))
             .collect()
     }
 
     #[test]
-    fn accessor_overrides_reads_defs_and_defining_calls() {
+    fn accessor_overrides_reads_defining_calls_but_not_defs() {
         let source = r#"
 class User < ApplicationRecord
   validates :email, presence: true
@@ -4978,12 +4978,15 @@ class User < ApplicationRecord
   scope :hanging, lambda { |name|
                     where(name: name)
                   }
-  def after_hanging = 1
+  serialize :after_hanging
   safe_attributes(
     'name',
     'title')
-  def after_arguments = 1
+  serialize :after_arguments
   alias enabled after_arguments
+  alias_method :disabled, :after_arguments
+  alias_attribute :login, :email
+  store_accessor :preferences, :theme
   def enabled? = true
 end
 "#;
@@ -4995,41 +4998,40 @@ end
                 "User#token",
                 "User#remember",
                 "User#posts",
-                "User#nickname",
-                "User#secret",
                 "User#after_hanging",
                 "User#after_arguments",
-                "User#enabled",
+                "User#login",
+                "User#theme",
             ]
         );
     }
 
     #[test]
-    fn accessor_overrides_counts_an_unknown_macro_only_when_it_defines_methods() {
+    fn accessor_overrides_counts_an_unknown_macro_only_when_its_file_defines_methods_with_it() {
+        let macros = r#"
+class TranslatedRecord < ApplicationRecord
+  def self.translates(*names)
+    names.each { |name| define_method(name) { read_translation(name) } }
+  end
+
+  def self.safe_attributes(*names)
+    @safe_attributes ||= []
+    @safe_attributes << names
+  end
+end
+"#;
         let model = r#"
-class Article < ApplicationRecord
+class Article < TranslatedRecord
   safe_attributes "title", "body"
   translates :title,
              :summary
 end
 "#;
-        let macros = r#"
-module Translatable
-  class_methods do
-    def translates(*names)
-      names.each { |name| define_method(name) { read_translation(name) } }
-    end
-
-    def safe_attributes(*names)
-      @safe_attributes ||= []
-      @safe_attributes << names
-    end
-  end
-end
-"#;
         assert!(resolved_accessor_overrides(&[model]).is_empty());
+        assert!(resolved_accessor_overrides(&[model, macros]).is_empty());
+        let one_file = format!("{macros}{model}");
         assert_eq!(
-            resolved_accessor_overrides(&[model, macros]),
+            resolved_accessor_overrides(&[&one_file]),
             ["Article#title", "Article#summary"]
         );
     }
