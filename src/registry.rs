@@ -9289,6 +9289,23 @@ impl TypeRegistry {
         (replaced != *returns).then_some(replaced)
     }
 
+    /// Whether a return found on an ancestor names that ancestor's class, as the ancestor's
+    /// `instance` bound there (`Base.first` read for `Model.first`). The receiver class is the
+    /// real answer only for some argument forms, which a reference does not keep.
+    fn return_names_ancestor_owner(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+        ret: &Type,
+    ) -> bool {
+        self.first_method_call_owner_cached(class_name, method_name, is_singleton)
+            .is_some_and(|(owner, _)| {
+                owner.as_ref() != class_name
+                    && Self::replace_model_class(ret, &owner, class_name) != *ret
+            })
+    }
+
     fn replace_model_class(ty: &Type, from: &str, to: &str) -> Type {
         match ty {
             Type::Class(name) if name.as_str() == from => Type::Class(Sym::new(to)),
@@ -13983,11 +14000,25 @@ impl TypeRegistry {
                             if !visiting.insert(key.clone()) {
                                 return None;
                             }
-                            // `self` in the return is the receiver (`dup`, `to_sym`).
+                            // `self` and `instance` in the return are the receiver (`dup`,
+                            // `Model.create`).
+                            let prefer_singleton = matches!(resolved_receiver, Type::Singleton(_));
                             let resolved = self
-                                .lookup_argless_receiver_return(&receiver_class, method_name, false)
+                                .lookup_argless_receiver_return(
+                                    &receiver_class,
+                                    method_name,
+                                    prefer_singleton,
+                                )
+                                .filter(|return_type| {
+                                    !self.return_names_ancestor_owner(
+                                        &receiver_class,
+                                        method_name.as_str(),
+                                        prefer_singleton,
+                                        return_type,
+                                    )
+                                })
                                 .map(|return_type| {
-                                    let return_type = Self::substitute_self_type(
+                                    let return_type = Self::deferred_self_return(
                                         &return_type,
                                         &resolved_receiver,
                                     );
