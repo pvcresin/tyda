@@ -299,3 +299,96 @@ class Pairs
   def pairs: (untyped left, untyped right) -> Array[[untyped, untyped]]?
 end
 ```
+
+## A module method reads the including class through self.class
+
+### update
+
+```ruby
+module Scoped
+  def klass = self.class
+  def scope_name = scope_base.to_s
+end
+
+module Named
+  private
+
+  def scope_base = :item
+end
+
+class Item
+  include Scoped
+  include Named
+
+  def k = klass
+  def n = scope_name
+end
+```
+
+### result
+
+```rbs
+class Item
+  include Scoped
+  include Named
+
+  def k: -> singleton(Item)
+  def n: -> String
+end
+
+module Named
+  private def scope_base: -> :item
+end
+
+module Scoped
+  def klass: -> singleton(Scoped)
+  def scope_name: -> String
+end
+```
+
+## A call in a module reaches a method that uses self.class in another module
+
+### update
+
+```ruby
+module Scoped
+  def scope_all = scope_base
+end
+
+module Ordered
+  private
+
+  def scope_base = self.class.order(:lft)
+end
+
+class Row
+  include Scoped
+  include Ordered
+
+  def self.order(key) = [key]
+
+  def a = scope_all
+  def b = scope_base
+end
+```
+
+### result
+
+```rbs
+module Ordered
+  private def scope_base: -> untyped
+end
+
+class Row
+  include Scoped
+  include Ordered
+
+  def self.order: [K] (K key) -> [K]
+  def a: -> Array[Symbol]
+  def b: -> Array[Symbol]
+end
+
+module Scoped
+  def scope_all: -> untyped
+end
+```
