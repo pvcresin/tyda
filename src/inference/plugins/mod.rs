@@ -134,11 +134,20 @@ pub(in crate::inference) trait Plugin: Sync {
         false
     }
 
+    /// Class-body calls the plugin collects.
     fn class_body_method_names(&self) -> &'static [&'static str] {
         &[]
     }
 
+    /// Prefixes of class-body calls the plugin knows but does not collect. Like
+    /// `EXTRA_CLASS_BODY_DSL_METHODS`, they define no accessor for the names they take.
     fn class_body_method_prefixes(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Class-body calls the plugin collects that name attributes without replacing their
+    /// readers (`validates :name`).
+    fn class_body_methods_keeping_accessors(&self) -> &'static [&'static str] {
         &[]
     }
 
@@ -249,6 +258,8 @@ pub(in crate::inference) fn plugin_claims_call_return(method_name: &str) -> bool
 // Shortlist of just the overrides for the hot path (scanning all of PLUGINS is ~30 no-op virtual calls).
 static OVERRIDE_PLUGINS: &[&dyn Plugin] = &[&oj::Oj, &active_record::ActiveRecord];
 
+/// Known class-body calls no plugin collects (callbacks, validations, Grape endpoints). They
+/// may name a column, but define no accessor for the names they take.
 const EXTRA_CLASS_BODY_DSL_METHODS: &[&str] = &[
     // Sorbet markers only apply when sorbet-runtime is enabled (gated via `is_sorbet_class_body_marker_call`).
     "accepts_nested_attributes_for",
@@ -306,7 +317,6 @@ const EXTRA_CLASS_BODY_DSL_METHODS: &[&str] = &[
     "resources",
     "route_param",
     "route_setting",
-    "serialize",
     "sidekiq_options",
     "sidekiq_retries_exhausted",
     "sidekiq_retry_in",
@@ -325,6 +335,76 @@ pub(in crate::inference) fn known_class_body_dsl_method(method_name: &str) -> bo
                 .iter()
                 .any(|prefix| method_name.starts_with(prefix))
     }) || EXTRA_CLASS_BODY_DSL_METHODS.contains(&method_name)
+}
+
+/// A known library call that takes names without defining accessors for them
+/// (`validates_each`, `before_save`), unless a plugin collects it.
+pub(in crate::inference) fn class_body_dsl_defines_no_accessor(method_name: &str) -> bool {
+    !PLUGINS
+        .iter()
+        .any(|plugin| plugin.class_body_method_names().contains(&method_name))
+        && (EXTRA_CLASS_BODY_DSL_METHODS.contains(&method_name)
+            || PLUGINS.iter().any(|plugin| {
+                plugin
+                    .class_body_method_prefixes()
+                    .iter()
+                    .any(|prefix| method_name.starts_with(prefix))
+            }))
+}
+
+/// What a class-body call does to the accessors of the names it takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AccessorCall {
+    /// A known library call that defines none (`before_save`), one a plugin collects as
+    /// reading attributes (`validates`), or a Ruby visibility call.
+    Keeps,
+    /// A Ruby call that defines methods (`attr_accessor`), or a library macro a plugin
+    /// collects or knows to replace accessors (`serialize`, `mount_uploader`).
+    Defines,
+    /// A macro Tyda does not know. Defined in source, it may define methods.
+    Unknown,
+}
+
+pub(crate) fn class_body_accessor_call(method_name: &str) -> AccessorCall {
+    if defines_methods(method_name) {
+        AccessorCall::Defines
+    } else if keeps_accessors(method_name) {
+        AccessorCall::Keeps
+    } else {
+        AccessorCall::Unknown
+    }
+}
+
+/// Whether a call of this name defines methods: `AccessorCall::Defines`.
+pub(crate) fn defines_methods(method_name: &str) -> bool {
+    static DEFINING: std::sync::LazyLock<rustc_hash::FxHashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            PLUGINS
+                .iter()
+                .flat_map(|plugin| plugin.class_body_method_names().iter().copied())
+                .chain(ACCESSOR_REPLACING_MACROS.iter().copied())
+                .chain(super::method_surface::METHOD_DEFINING_CALLS.iter().copied())
+                .filter(|name| !keeps_accessors(name))
+                .collect()
+        });
+    DEFINING.contains(method_name)
+}
+
+fn keeps_accessors(method_name: &str) -> bool {
+    matches!(
+        method_name,
+        "private" | "protected" | "public" | "module_function" | "private_constant"
+    ) || class_body_dsl_defines_no_accessor(method_name)
+        || PLUGINS.iter().any(|plugin| {
+            plugin
+                .class_body_methods_keeping_accessors()
+                .contains(&method_name)
+        })
+}
+
+/// A gem macro that replaces the accessor of the column it names.
+pub(in crate::inference) fn macro_replaces_accessor(method_name: &str) -> bool {
+    ACCESSOR_REPLACING_MACROS.contains(&method_name)
 }
 
 pub(in crate::inference) struct PluginCx<'e, 'src> {
@@ -1365,6 +1445,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
         self.mark_names_from_class_macro(class_name, method_name, call_node, parse_result);
+        self.collect_source_class_macro_surface(class_name, method_name, call_node);
         false
     }
 
@@ -1374,7 +1455,8 @@ impl<'a> InferenceEngine<'a> {
     /// class (`mount_file_store_uploader Uploader` with `file_field: :file`), whose names come
     /// from its literal arguments and symbol parameter defaults. On a model, where such a call
     /// stays silent, those names stay unknown. A column loses its schema type only for a known
-    /// accessor-replacing macro or a source-defined macro passing the name on to another macro.
+    /// accessor-replacing macro or a source-defined macro passing the name on to a call that
+    /// may define an accessor.
     fn mark_names_from_class_macro(
         &mut self,
         class_name: &str,
@@ -1393,7 +1475,7 @@ impl<'a> InferenceEngine<'a> {
             None => {
                 // The definition may come from a concern loaded later.
                 if self.is_active_record_dsl_target(class_name) {
-                    let args = names.iter().map(crate::types::Sym::new).collect();
+                    let args = super::macro_forwarding::positioned_symbol_args(call_node);
                     self.registry
                         .push_pending_class_macro(class_name, method_name, args);
                 }
@@ -1418,9 +1500,10 @@ impl<'a> InferenceEngine<'a> {
                 let replaced = self
                     .registry
                     .names_replaced_by_source_macro(
+                        class_name,
                         &owner,
                         method,
-                        names.iter().map(String::as_str),
+                        &super::macro_forwarding::positioned_symbol_args(call_node),
                     )
                     .iter()
                     .map(|name| name.as_str().to_string())

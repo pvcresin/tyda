@@ -21,7 +21,7 @@ pub(super) struct ExclusiveReceiverFact {
 
 pub(super) type ExclusiveReceiverFacts = HashMap<String, ExclusiveReceiverFact>;
 
-fn generated_attr_ivar<'a>(
+pub(super) fn generated_attr_ivar<'a>(
     registry: &'a TypeRegistry,
     class_name: &str,
     method_name: &str,
@@ -70,7 +70,7 @@ fn local_name(node: &Node<'_>) -> Option<String> {
 }
 
 /// `None` when the value's shape can change in place, so no exact fact holds.
-fn stable_attribute_type(ty: &Type) -> Option<Type> {
+pub(super) fn stable_attribute_type(ty: &Type) -> Option<Type> {
     match ty {
         Type::Array(_) | Type::Hash(_, _) | Type::Tuple(_) | Type::Record(_) => None,
         Type::LiteralString(_) => Some(Type::String),

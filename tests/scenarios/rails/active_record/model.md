@@ -1130,9 +1130,259 @@ end
 
 class Role < ApplicationRecord
   def perms: -> untyped
-  def perms=: ([ ] perms) -> untyped
+  def perms=: (untyped perms) -> untyped
   def reset: -> [ ]
   def has?: (untyped perm) -> untyped
+end
+```
+
+## A serialized attribute without a type does not read as the raw schema column
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "imports", force: :cascade do |t|
+    t.text "settings"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Import < ApplicationRecord
+  serialize :settings
+
+  def a = settings
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Import < ApplicationRecord
+  def settings: -> untyped
+  def settings=: (untyped settings) -> untyped
+  def a: -> untyped
+end
+```
+
+## An untyped serialized attribute keeps its accessors beside known columns
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "queries", force: :cascade do |t|
+    t.text "filters"
+    t.text "column_names"
+    t.string "name"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Query < ApplicationRecord
+  serialize :filters
+  serialize :column_names
+  serialize :options, Hash
+
+  def use = [filters, column_names, name, self[:filters]]
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Query < ApplicationRecord
+  def filters: -> untyped
+  def filters=: (untyped filters) -> untyped
+  def column_names: -> untyped
+  def column_names=: (untyped column_names) -> untyped
+  def options: -> untyped
+  def options=: (untyped options) -> untyped
+  def use: -> [untyped, untyped, String?, untyped]
+end
+```
+
+## A def after an untyped serialize replaces the accessor and super reaches serialize
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "queries", force: :cascade do |t|
+    t.text "filters"
+    t.text "column_names"
+    t.text "sort"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Query < ApplicationRecord
+  serialize :filters
+  serialize :column_names
+  serialize :sort
+
+  def column_names=(names)
+    super(names)
+  end
+
+  def filters = 1
+  def sort = super
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Query < ApplicationRecord
+  def filters: -> 1
+  def filters=: (untyped filters) -> untyped
+  def column_names: -> untyped
+  def column_names=: (untyped names) -> untyped
+  def sort: -> untyped
+  def sort=: (untyped sort) -> untyped
+end
+```
+
+## A typed serialized attribute replaces the schema column accessors
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "webhooks", force: :cascade do |t|
+    t.string "url", null: false
+    t.text "events"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class Webhook < ApplicationRecord
+  serialize :events, coder: YAML, type: Array
+
+  def a = events
+  def b = url
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class Webhook < ApplicationRecord
+  def events: -> Array[untyped]
+  def events=: (Array[untyped] events) -> Array[untyped]
+  def a: -> Array[untyped]
+  def b: -> String
+end
+```
+
+## A def after serialize replaces the accessor and reaches its type with super
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "hook_logs", force: :cascade do |t|
+    t.text "request_headers"
+    t.text "response_headers"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class HookLog < ApplicationRecord
+  serialize :request_headers, type: Hash
+  serialize :response_headers, type: Hash
+
+  def request_headers = super.merge("X-Token" => "[REDACTED]")
+  def response_headers = 1
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class HookLog < ApplicationRecord
+  def request_headers: -> Hash[untyped, untyped]
+  def request_headers=: (Hash[untyped, untyped] request_headers) -> Hash[untyped, untyped]
+  def response_headers: -> 1
+  def response_headers=: (Hash[untyped, untyped] response_headers) -> Hash[untyped, untyped]
+end
+```
+
+## A def after serialize leaves the stored value its serialized type
+
+### update
+
+`db/schema.rb`
+
+```ruby
+ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+  create_table "hook_logs", force: :cascade do |t|
+    t.text "request_headers"
+  end
+end
+```
+
+```ruby
+class ApplicationRecord < ActiveRecord::Base; end
+
+class HookLog < ApplicationRecord
+  serialize :request_headers, type: Hash
+
+  def request_headers = self[:request_headers].merge("X-Token" => "[REDACTED]")
+  def stored = self[:request_headers]
+end
+```
+
+### result
+
+```rbs
+class ApplicationRecord < ActiveRecord::Base
+end
+
+class HookLog < ApplicationRecord
+  def request_headers: -> Hash[untyped, untyped]
+  def request_headers=: (Hash[untyped, untyped] request_headers) -> Hash[untyped, untyped]
+  def stored: -> Hash[untyped, untyped]
 end
 ```
 
@@ -1190,8 +1440,8 @@ class RbsSerializedAttributeRecord < ApplicationRecord
 end
 
 class SourceSerializedAttribute < ApplicationRecord
-  def payload=: (Array[untyped] payload) -> Array[untyped]
   def payload: -> :source_payload
+  def payload=: (Array[untyped] payload) -> Array[untyped]
 end
 ```
 
