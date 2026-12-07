@@ -8,6 +8,19 @@ fn has_local_reader_fact(name: &[u8], fact_keys: &HashMap<String, Type>) -> bool
     fact_keys.keys().any(|key| key.starts_with(&prefix))
 }
 
+/// The only statement of `(expr)`.
+fn single_parenthesized<'pr>(node: &Node<'pr>) -> Option<Node<'pr>> {
+    let body = node.as_parentheses_node()?.body()?;
+    let Some(statements) = body.as_statements_node() else {
+        return Some(body);
+    };
+    let mut statements = statements.body().iter();
+    match (statements.next(), statements.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// Any other call on a constant that holds index facts may change what its index reads return.
 fn is_const_index_fact_receiver(receiver: &Node<'_>, fact_keys: &HashMap<String, Type>) -> bool {
     if !matches!(
@@ -59,7 +72,7 @@ impl<'pr> ruby_prism::Visit<'pr> for SelfFactReadScan<'_> {
     }
 
     fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
-        if node.receiver().is_none() {
+        if node.receiver().is_none() || is_self_reader_call(node) {
             self.found |= self
                 .fact_keys
                 .contains_key(String::from_utf8_lossy(node.name().as_slice()).as_ref());
@@ -272,8 +285,7 @@ impl<'a> InferenceEngine<'a> {
     ) -> SelfFactEffect {
         let name = String::from_utf8_lossy(call.name().as_slice());
         let mut effect = match call.receiver() {
-            None if call.arguments().is_none()
-                && call.block().is_none()
+            _ if is_self_reader_call(call)
                 && (fact_keys.contains_key(name.as_ref())
                     || self.is_pure_ivar_reader(class_name, singleton_dispatch, &name)) =>
             {
@@ -342,6 +354,9 @@ impl<'a> InferenceEngine<'a> {
             Node::ArrayNode { .. } => node
                 .as_array_node()
                 .is_some_and(|array| array.elements().iter().all(ordered)),
+            Node::ParenthesesNode { .. } if let Some(inner) = single_parenthesized(node) => {
+                ordered(inner)
+            }
             _ => !self.statement_invalidates_self_facts(
                 class_name,
                 scope.singleton_dispatch,
@@ -390,6 +405,7 @@ impl<'a> InferenceEngine<'a> {
                 .into_iter()
                 .flat_map(|array| array.elements().iter().collect::<Vec<_>>())
                 .collect(),
+            Node::ParenthesesNode { .. } => single_parenthesized(node).into_iter().collect(),
             _ => return false,
         };
         operands.iter().enumerate().any(|(index, operand)| {
@@ -472,21 +488,106 @@ impl<'a> InferenceEngine<'a> {
                 .is_none_or(|method| method.param_infos.is_empty())
     }
 
+    /// A fact narrowed from the reader's deferred return (`TruthyProjection(reader)`) narrows
+    /// what this call infers instead, which can be more precise than the method's return.
     pub(in crate::inference) fn override_result_with_self_fact(
         scope: &Scope,
+        class_name: &str,
         call_node: &ruby_prism::CallNode<'_>,
         method_name: &str,
         result: Type,
     ) -> Type {
-        if !scope.self_facts.is_empty()
-            && call_node.receiver().is_none()
-            && call_node.arguments().is_none()
-            && call_node.block().is_none()
-            && let Some(fact) = scope.self_facts.get(method_name)
-        {
-            fact.clone()
-        } else {
-            result
+        if scope.self_facts.is_empty() || !is_self_reader_call(call_node) {
+            return result;
         }
+        let Some(fact) = scope.self_facts.get(method_name) else {
+            return result;
+        };
+        if Self::type_contains_untyped(&result) {
+            return fact.clone();
+        }
+        let reader = Type::MethodReturnRef(Sym::new(class_name), Sym::new(method_name));
+        if result == reader {
+            return fact.clone();
+        }
+        Self::narrow_reader_result(fact, &reader, &result).unwrap_or_else(|| fact.clone())
+    }
+
+    /// `fact` with `reader` replaced by `result` and its projections applied; `None` when the
+    /// fact does not narrow `reader` or leaves nothing.
+    fn narrow_reader_result(fact: &Type, reader: &Type, result: &Type) -> Option<Type> {
+        match fact {
+            _ if fact == reader => Some(result.clone()),
+            Type::TruthyProjection(inner) => {
+                Type::project_truthy(&Self::narrow_reader_result(inner, reader, result)?)
+            }
+            Type::FalsyProjection(inner) => {
+                Type::project_falsy(&Self::narrow_reader_result(inner, reader, result)?)
+            }
+            Type::NonNilProjection(inner) => Some(Type::project_non_nil(
+                &Self::narrow_reader_result(inner, reader, result)?,
+            ))
+            .filter(|ty| *ty != Type::Bot),
+            Type::Union(parts) if parts.iter().any(|part| Self::narrows_reader(part, reader)) => {
+                let narrowed: Vec<Type> = parts
+                    .iter()
+                    .filter_map(|part| {
+                        if Self::narrows_reader(part, reader) {
+                            Self::narrow_reader_result(part, reader, result)
+                        } else {
+                            Some(part.clone())
+                        }
+                    })
+                    .collect();
+                (!narrowed.is_empty()).then(|| Type::from_type_vec_preserve_untyped(narrowed))
+            }
+            _ => None,
+        }
+    }
+
+    fn narrows_reader(ty: &Type, reader: &Type) -> bool {
+        match ty {
+            Type::TruthyProjection(inner)
+            | Type::FalsyProjection(inner)
+            | Type::NonNilProjection(inner) => Self::narrows_reader(inner, reader),
+            _ => ty == reader,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader() -> Type {
+        Type::MethodReturnRef(Sym::new("Helper"), Sym::new("current"))
+    }
+
+    #[test]
+    fn a_non_nil_guard_on_a_deferred_reader_keeps_the_proof() {
+        assert_eq!(
+            InferenceEngine::non_nil_subject_type(&reader()),
+            Some(Type::NonNilProjection(Box::new(reader())))
+        );
+        assert_eq!(InferenceEngine::non_nil_subject_type(&Type::Nil), None);
+    }
+
+    #[test]
+    fn a_reapplied_non_nil_fact_never_brings_nil_back() {
+        let fact = InferenceEngine::non_nil_subject_type(&reader()).expect("non-nil fact");
+        let record = Type::Class(Sym::new("Appearance"));
+        let narrow =
+            |result: &Type| InferenceEngine::narrow_reader_result(&fact, &reader(), result);
+        assert_eq!(
+            narrow(&Type::Union(vec![record.clone(), Type::Nil])),
+            Some(record)
+        );
+        // Nothing is left, so the caller keeps the fact.
+        assert_eq!(narrow(&Type::Nil), None);
+        let other = Type::MethodReturnRef(Sym::new("Helper"), Sym::new("other"));
+        assert_eq!(
+            narrow(&Type::Union(vec![Type::Nil, other.clone()])),
+            Some(Type::NonNilProjection(Box::new(other)))
+        );
     }
 }

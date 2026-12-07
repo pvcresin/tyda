@@ -868,6 +868,7 @@ impl<'a> InferenceEngine<'a> {
             method_name: base.method_name.clone(),
             singleton_dispatch: base.singleton_dispatch,
             class_body_self: base.class_body_self,
+            in_block: base.in_block,
             method_context_singleton_dispatch: base.method_context_singleton_dispatch,
             yield_param_types: base.yield_param_types.clone(),
             current_block_param_name: base.current_block_param_name.clone(),

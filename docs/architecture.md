@@ -45,7 +45,7 @@ receiver 候補が ivar 参照だけなら再推論を起動しない。receiver
 | `dep_graph.rs` | superclass / mixin / method call など種別付き依存と差分伝播 |
 | `rbs/` | inline RBS、`.rbs`、stdlib の import / lazy load / render |
 | `sorbet/` | `sig`、`.rbi`、Sorbet comment の実験的な import |
-| `rails/` | project 検出、schema / routes / inflector、relation API 表（`relation_api.rs`）、Rails 共通情報 |
+| `rails/` | project 検出、schema / migration 再生 / routes / inflector、relation API 表（`relation_api.rs`）、Rails 共通情報 |
 | `diagnostics.rs` | missing method、unresolved constant、argument / return type mismatch などの判定 |
 | `lsp.rs` | LSP protocol、document / file cache、CodeLens、Hover、refresh |
 | `mcp.rs` | stdio MCP transport、位置指定推論、明示query時の型由来説明 |
@@ -251,7 +251,27 @@ workspace context を分ける。
 4. RBS 出力ではソースもファイルごとに読み、merge 後に破棄する。preload の並列読み込みは
    DSL 検出と、名前空間の下に宣言された class / module 名（`module Core; class Ctx` の `Core::Ctx`）の
    収集だけを行い本文を残さない。ファイル単位の解析は、他のファイルの宣言を読まずにこの名前で
-   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。特異メソッドが
+   `Ctx` を lexical scope から `Core::Ctx` と解決する。中身は従来どおり遅延参照のまま merge 後に解決する。
+   同じ走査で、class 本体の呼び出しが列の reader を置き換えうる名前（`serialize :settings`、
+   `mount_uploader :avatar`、同じファイルでメソッドを定義する呼び出しを本体に持つソースのマクロ）も集め、
+   schema の列名に絞って `SourceDeclarations` に記録する（`analysis::AccessorOverrides`）。基準は
+   model 自身のファイルの読みで、そこと同じ型に行き着く名前だけを数える。`def` と `alias` は数えない
+   （model のファイルでは多くの `def` が列の reader を置き換えず、遅延参照は引数や block 引数を保てない）。
+   concern や別ファイルで定義したマクロも、model のファイルからは見えないので数えない。`alias_attribute`
+   は新しい名前だけ、`store_accessor` は store 以外の key だけを数え、`delegate` は定義する名前
+   （`prefix: true` ならリテラルの `to:` を前に付けた名前、`prefix:` がリテラルならその名前を付けた名前、
+   それ以外の `prefix:` なら何も数えない。続く行の引数も読む）を数え、`validates` や callback、`scope`
+   など属性を読むだけの呼び出し、writer、述語も数えない。ほかのファイルの解析は
+   その model を読み込むときに、自分のファイルに class 本体がなければ該当する生成 accessor を外し、
+   読み取りを別ファイルのメソッドと同じ遅延参照にする（`InferenceEngine::forget_column_accessors_replaced_elsewhere`）。
+   外すと祖先の同名メソッド（`Kernel#display`）が見えてしまう accessor は残す。instance メソッドの
+   receiver なし呼び出しは、instance にないメソッドを class object のメソッド（`Module#name`）で答えず、
+   遅延参照にする（`TypeRegistry::method_only_on_class_object`。module は class に extend されうるので除く）。
+   merge 後は置き換えた側の戻り値を読み、それが `untyped` なら model 自身のファイルと同じく列の型を読む
+   （`TypeRegistry::column_type_under_untyped_override`）。遅延した読みを返す self 呼び出しは、
+   projection（`stat&.prefs || {}`）や委譲先の association（`delegate :level, to: :feature`）を通しても
+   遅延参照のまま merge を待つ（`InferenceEngine::source_method_return_waits_on_later_definition`）。
+   特異メソッドが
    このファイルで値の分からない class instance variable を `<<` などで書き換えた場合は、配列とは限らないので
    その変更を class に保留し（`pending_singleton_ivar_appends`）、merge 後の解決の最初に、ivar が配列か
    tuple を持つときだけ任意長の配列へ広げる（`TypeRegistry::apply_pending_ivar_appends`）。同じファイルで後から
@@ -336,7 +356,21 @@ snapshot は `first_walk_call_snapshots` に残し、`missing_method` 診断は�
 文の走査がその呼び出しを文と同じように 1 回走査する。受け手が後で決まると呼び出し元の型で再走査するが、
 coverage は hover と同じく型の付いた走査の結果を数えるので、重なっても悪いほうにならない。
 引数なしの self 呼び出しへの nil ガードは、後続の文が self facts を無効化するまで同じ呼び出しに効く。定義が後方にある
-メソッドも遅延参照のまま絞り込む。
+メソッドも遅延参照のまま絞り込む。`x` と `self.x` は同じ subject で、片方のガードはもう片方の読み出しにも効き、
+どちらへの書き込みも両方の fact を消す。括弧で囲んだ条件（`(a && b) ? ... : ...`）も括弧なしと同じく絞る。
+`def` で上書きしていない Active Record の column reader は self に書かない pure reader として扱う。
+`self.x = v` を生成 writer（`attr_writer` / `attr_accessor`、`def` で上書きしていない column writer）で書くと、
+対になる生成 reader の `x` / `self.x` は、self facts が消えるまで代入した値の型を読む（ガードの fact と同じ扱い）。
+column では、値のうち列の型に合わない部分（`Date` 列への `String` など、Active Record が cast する値）は列の型
+（値が nil でなければ nil なし）として読む。`untyped` の値は `untyped`、nil になりうる値は nil を残す。
+`def` で書いた writer / reader、型を宣言した `attribute`、DSL が置き換えた列、列の accessor を上書きする mixin
+（Active Record の生成 accessor は後から include した module に上書きされる）は対象外。module の本体では、
+include しているすべての class が生成の対を持つときだけ fact を作る。mixin の定義はその時点で見える registry から読む。
+多重代入（`self.a, self.b = 1, 2`）と `self.x ||= v` / `self.x += 1` はまだ fact を作らない。
+メソッドの戻り値から決めた fact（戻り値が `untyped` なら遅延参照の projection）は、読み出しのたびにその呼び出し自身が
+推論した型へ同じ絞り込みをかけ直す。ガードがあっても、ガードなしの同じ呼び出しより弱い型にはならない。
+`x&.m` の真側は、遅延参照の subject でも非 nil の projection で絞るので、呼び出し自身の型が nil を含んでも nil は戻らない
+（引数参照は ivar への代入で projection の呼び出し元型が届かないため、そのまま残す）。
 
 self facts（ivar と引数なし self 呼び出しの絞り込み）は、ivar に書く可能性のある文で終わる
 （`inference/self_effects.rs`）。文の ivar 代入と、self 呼び出しの呼び先が書く ivar を見る。呼び先は

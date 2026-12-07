@@ -13,3 +13,5 @@ mod statement_writes;
 mod statements;
 mod static_conditions;
 mod yields;
+
+pub(in crate::inference) use returns::ValueUsedSelfCalls;

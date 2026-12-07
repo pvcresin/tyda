@@ -587,6 +587,7 @@ impl<'a> InferenceEngine<'a> {
             let _trace_site = self.enter_trace_site(class_name, node, parse_result, incoming_scope);
             let method_name = String::from_utf8_lossy(call_node.name().as_slice());
             let scope = incoming_scope.clone();
+            self.collect_block_surface(class_name, &call_node, parse_result);
 
             let direct_mixin_kind = match method_name.as_ref() {
                 "include" => Some(MixinKind::Include),
