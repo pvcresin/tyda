@@ -178,6 +178,11 @@ class object として、`Class` 自体が宣言する method（`self.class.name
 引数に渡した `self.class` は、call site の引数型を解決するときに mixin する class の union として読む。既定値が
 `self.class` の parameter は、既定値で本体を読み直す replay でもその参照のまま束縛する。
 
+module の self call を include する class から解決するのは、その class だけが本体を実行すると言える場合に限る。
+Rails は view helper module（`rails/view_helpers.rs`）をプログラムに現れない view に mixin するので、view 自身が
+答える method（`render`）は include する class から解決しない。registry はこの規則を Rails mode の flag で持ち、
+engine が動かない遅延解決でも同じ答えにする。
+
 呼び出し引数と source parameter の束縛は `registry/argument_binding.rs` に集約する。method
 （`super` / local singleton method / refinement）と Proc / lambda リテラルの呼び出しは同じ規則で
 required → optional → rest → post の順に位置引数を割り当て、未指定の optional / keyword は既定値、

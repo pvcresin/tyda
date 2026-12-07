@@ -3278,6 +3278,8 @@ pub struct TypeRegistry {
     rails_version: Option<crate::project::RailsVersion>,
     /// ActiveSupport's String inflections answer on the deferred path, where no engine runs.
     rails_string_inflections: bool,
+    /// Rails mixes view helper modules into the view, so their methods run there too.
+    rails_view_helpers: bool,
 }
 
 /// Registry state a per-file snapshot never populates, kept behind one box.
@@ -3397,6 +3399,7 @@ impl Clone for TypeRegistry {
             inferring_method_bodies: Vec::new(),
             rails_version: self.rails_version,
             rails_string_inflections: self.rails_string_inflections,
+            rails_view_helpers: self.rails_view_helpers,
         }
     }
 }
@@ -7296,7 +7299,7 @@ impl TypeRegistry {
             return None;
         }
         let includers = self.includers_of(class_name);
-        if includers.is_empty() {
+        if includers.is_empty() || self.outside_receiver_answers(class_name, method_name) {
             return None;
         }
         let mut resolved: Vec<(Sym, bool)> = Vec::new();
@@ -7471,7 +7474,7 @@ impl TypeRegistry {
             return None;
         }
         let includers = self.includers_of(module_name);
-        if includers.is_empty() {
+        if includers.is_empty() || self.outside_receiver_answers(module_name, method_name) {
             return None;
         }
         let mut types: Vec<Type> = Vec::new();
@@ -13499,6 +13502,19 @@ impl TypeRegistry {
 
     pub fn set_rails_string_inflections(&mut self, enabled: bool) {
         self.rails_string_inflections = enabled;
+    }
+
+    pub fn set_rails_view_helpers(&mut self, enabled: bool) {
+        self.rails_view_helpers = enabled;
+    }
+
+    /// Whether an object the program does not show runs `module_name`'s methods too and
+    /// answers `method_name` itself, so the classes that include the module do not decide a
+    /// self call to it alone.
+    fn outside_receiver_answers(&self, module_name: &str, method_name: &str) -> bool {
+        self.rails_view_helpers
+            && crate::rails::view_helpers::view_answers(method_name)
+            && crate::rails::view_helpers::is_view_helper(module_name)
     }
 
     pub fn set_rails_version(&mut self, version: Option<crate::project::RailsVersion>) {

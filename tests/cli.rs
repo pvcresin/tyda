@@ -2174,6 +2174,59 @@ fn known_issue_method_reading_a_column_a_concern_macro_replaced_keeps_the_schema
 }
 
 #[test]
+fn known_issue_method_defined_after_helper_method_loses_its_return() {
+    let stdout = render_rails_project(&[(
+        "app/controllers/users_controller.rb",
+        concat!(
+            "class UsersController < ActionController::Base\n",
+            "  helper_method :current_count\n",
+            "\n",
+            "  def current_count = 1\n",
+            "end\n",
+        ),
+    )]);
+    // Known issue: the method `helper_method` declares stands in for the definition that
+    // follows it. The scenario runner gives `def current_count: -> 1`.
+    assert!(
+        stdout.contains("  def current_count: -> untyped\n"),
+        "known issue fixed: drop this check and assert `def current_count: -> 1`: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_string_inflection_without_a_rails_gemfile_is_untyped() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, content) in [
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    rails (7.1.0)\n\nDEPENDENCIES\n  rails\n",
+        ),
+        ("label.rb", "class Label\n  def text = \"x\"\nend\n"),
+        (
+            "badge.rb",
+            concat!(
+                "class Badge\n",
+                "  def name = Label.new.text\n",
+                "  def key = name.underscore\n",
+                "end\n",
+            ),
+        ),
+    ] {
+        fs::write(dir.path().join(path), content).expect("failed to write");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: only `Gemfile.lock` names Rails (a gem that depends on it through its
+    // gemspec), so the registry that resolves the call after the merge does not know the
+    // project runs Rails. With `gem "rails"` in the Gemfile this is `def key: -> String`.
+    assert!(
+        stdout.contains("  def key: -> untyped\n"),
+        "known issue fixed: drop this check and assert `def key: -> String`: {stdout}"
+    );
+}
+
+#[test]
 fn column_accessor_overrides_keep_their_own_parameter_types() {
     let stdout = render_import_model(concat!(
         "  def note=(v)\n",

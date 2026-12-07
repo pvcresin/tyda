@@ -308,6 +308,8 @@ impl<'a> InferenceEngine<'a> {
         }
         self.registry
             .set_rails_string_inflections(self.rails_feature_enabled());
+        self.registry
+            .set_rails_view_helpers(self.rails_feature_enabled());
     }
 
     pub(in crate::inference) fn is_collecting_concern_included(&self) -> bool {
@@ -526,6 +528,8 @@ impl<'a> InferenceEngine<'a> {
         self.ancestor_walk_memo.clear();
         self.registry
             .set_rails_string_inflections(self.rails_feature_enabled());
+        self.registry
+            .set_rails_view_helpers(self.rails_feature_enabled());
     }
 
     pub fn set_ruby_version(&mut self, version: Option<RubyVersion>) {
