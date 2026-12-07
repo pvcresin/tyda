@@ -112,31 +112,3 @@ class Widget
   extend Factory
 end
 ```
-
-## Sorbet runtime modules are not emitted
-
-### update
-
-`sorbet/config`
-
-```ruby
-.
-```
-
-```ruby
-class A
-  extend T::Sig
-  extend T::Helpers
-
-  sig { returns(Integer) }
-  def one = 1
-end
-```
-
-### result
-
-```rbs
-class A
-  def one: -> Integer
-end
-```
