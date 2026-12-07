@@ -976,7 +976,21 @@ struct LocalSingletonMethod {
 struct BodyScanSummary {
     yields: bool,
     block_param_written: bool,
+    /// The body passes its own block on to a call that gives it values.
+    forwards_block: bool,
     yield_param_types: Vec<Vec<Type>>,
+}
+
+impl BodyScanSummary {
+    fn add_yielded_types(&mut self, arg_types: Vec<Type>) {
+        if self.yield_param_types.len() < arg_types.len() {
+            self.yield_param_types
+                .resize_with(arg_types.len(), Vec::new);
+        }
+        for (idx, ty) in arg_types.into_iter().enumerate() {
+            Type::merge_into_vec(&mut self.yield_param_types[idx], ty);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -358,6 +358,11 @@ yield の内容が不明な block は 2 通りに分ける。受け手がまだ�
 証拠を残さない。受け手のない呼び出しで定義も見つからない block では、分からない値が 1 つ渡されたと見て block の規則で分解する
 （`bind_block_params_to_unknown_value`）。複数の引数はその値の各位置への参照になり、渡した先の引数は他の呼び出しの型に
 狭まらず `untyped` のまま残る。`*rest` は値の数も分からないので `Array[untyped]` とする。
+`&block` で受けた block を receiver 付きの呼び出しへそのまま渡すメソッド（`File.open(path, &block)`）は、渡した先が block に
+与える値を yield したものとして扱う（本体の事前走査の `forwarded_block_yield_types`）。渡した先の block の型は、literal の
+block と同じ規則（RBS の block シグネチャ、組み込みの反復規則、ソースのメソッドの yield）で求める。渡すだけでは block は
+必須にならない。名前しか分からない class（宣言のない gem の定数）はそのメソッドを自分で定義しているかもしれないので、
+block の型を決めない。receiver のない呼び出しへ渡す場合は、従来どおり渡した先のメソッドを名前で記録して後で解決する。
 受け手が `untyped` や遅延参照（`Marshal.load(s)` のように後で解決する呼び出し）の block 付き呼び出しは、
 値の推論で block に入らない。それが文になっている呼び出しの連鎖の途中（`x.then { }.tap { |a| a.y }.tap { }`）や
 引数の中（`update(names: x.reject { |a| a.y })`）にある場合は、文の走査がその呼び出しを文と同じように 1 回走査する。

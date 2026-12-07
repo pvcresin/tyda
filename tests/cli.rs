@@ -9151,6 +9151,38 @@ fn known_issue_optional_parameter_drops_an_unknown_argument() {
     );
 }
 
+// Known issue: a block given to a method that another file defines gets `untyped` parameters,
+// also when that method only yields. `User#use` should return `Integer`, as it does when both
+// classes are in one file.
+#[test]
+fn known_issue_block_of_a_method_from_another_file_gets_untyped_parameters() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        "class Helper\n  def self.run\n    yield 1.5\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        "class User\n  def use = Helper.run { |value| value.round }\nend\n",
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def self.run: [R] { (Float) -> R } -> R\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def use: -> untyped\n"),
+        "known issue fixed; drop this check and assert `def use: -> Integer`: {stdout}"
+    );
+}
+
 // Known issue: in the model's own file, a read of a column whose reader the model replaces with
 // a typed def keeps the schema type. `User#own_nickname` should return `String`, the return of
 // `User#nickname`, as a read from another file does.

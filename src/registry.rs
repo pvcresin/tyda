@@ -6875,7 +6875,7 @@ impl TypeRegistry {
     }
 
     /// A call on a constant not seen yet leaves a `class_data` entry that holds only the call.
-    pub(super) fn has_class_declaration(&self, name: &str) -> bool {
+    pub(crate) fn has_class_declaration(&self, name: &str) -> bool {
         self.class_data.get(name).is_some_and(|data| {
             data.user_defined
                 || data.loc.is_some()

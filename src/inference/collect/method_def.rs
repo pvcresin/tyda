@@ -1033,6 +1033,12 @@ impl<'a> InferenceEngine<'a> {
                     is_singleton,
                 )
             })
+        } else if body_scan_summary
+            .as_ref()
+            .is_some_and(|summary| summary.forwards_block)
+        {
+            // Passing no block on is valid, so only the callee can require one.
+            Some(false)
         } else {
             None
         };

@@ -361,6 +361,124 @@ impl<'a> InferenceEngine<'a> {
         writes.0
     }
 
+    /// The receiver type of a call and what the call gives its block, as far as this pre-scan
+    /// can tell. `param_count` is the number of parameters of a literal block, or 0 for a block
+    /// whose parameters are not known: then the result is what the callee always yields.
+    fn scan_receiver_and_block_param_types(
+        &mut self,
+        class_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        receiver: &Node<'_>,
+        param_count: usize,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Type, Option<Vec<Type>>) {
+        // This pre-scan does not apply the narrowing of enclosing branches, so its view of the
+        // receiver must not reach hover or coverage.
+        let observations = self.suspend_source_observations();
+        let receiver_type = self.infer_node_type(class_name, receiver, parse_result, scope);
+        let method_name = String::from_utf8_lossy(call_node.name().as_slice());
+        let rbs_block_seed = self.rbs_block_seed_for_side_effects(
+            class_name,
+            &receiver_type,
+            method_name.as_ref(),
+            call_node,
+            param_count,
+            parse_result,
+            scope,
+        );
+        let param_types = self
+            .receiver_call_block_param_types(
+                class_name,
+                call_node,
+                receiver,
+                &receiver_type,
+                method_name.as_ref(),
+                param_count,
+                rbs_block_seed.as_ref(),
+                parse_result,
+                scope,
+            )
+            .filter(|types| types.iter().any(|ty| *ty != Type::Untyped))
+            .or_else(|| {
+                Self::deferred_receiver_element_block_param_types(
+                    &receiver_type,
+                    method_name.as_ref(),
+                    param_count,
+                )
+            });
+        self.resume_source_observations(observations);
+        (receiver_type, param_types)
+    }
+
+    /// What a call that takes this method's own block (`&block`) gives that block. The callee
+    /// runs the block, so these are values the method yields.
+    fn forwarded_block_yield_types(
+        &mut self,
+        class_name: &str,
+        call_node: &ruby_prism::CallNode<'_>,
+        receiver: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> Option<Vec<Type>> {
+        // This scan skips earlier statements, so a local assigned before the call is unknown
+        // here rather than nil.
+        let unknown_locals: Vec<String> = Self::locals_read_in_call(call_node)
+            .into_iter()
+            .filter(|name| scope.get(name).is_none())
+            .collect();
+        let mut call_scope;
+        let scope = if unknown_locals.is_empty() {
+            scope
+        } else {
+            call_scope = scope.clone();
+            for name in &unknown_locals {
+                call_scope.set(name, Type::Untyped);
+            }
+            &call_scope
+        };
+        // The block's own parameters are not known here: take what the callee always yields.
+        let (receiver_type, param_types) = self.scan_receiver_and_block_param_types(
+            class_name,
+            call_node,
+            receiver,
+            0,
+            parse_result,
+            scope,
+        );
+        // A class known only by name may define the method itself.
+        if self
+            .type_to_class_name(&receiver_type)
+            .is_some_and(|name| !self.registry.has_class_declaration(&name))
+        {
+            return None;
+        }
+        param_types
+    }
+
+    fn locals_read_in_call(call_node: &ruby_prism::CallNode<'_>) -> HashSet<String> {
+        struct Reads(HashSet<String>);
+        impl<'pr> ruby_prism::Visit<'pr> for Reads {
+            fn visit_local_variable_read_node(
+                &mut self,
+                node: &ruby_prism::LocalVariableReadNode<'pr>,
+            ) {
+                self.0
+                    .insert(String::from_utf8_lossy(node.name().as_slice()).to_string());
+            }
+            fn visit_block_node(&mut self, _node: &ruby_prism::BlockNode<'pr>) {}
+            fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+        }
+        let mut reads = Reads(HashSet::new());
+        if let Some(receiver) = call_node.receiver() {
+            ruby_prism::Visit::visit(&mut reads, &receiver);
+        }
+        if let Some(arguments) = call_node.arguments() {
+            ruby_prism::Visit::visit_arguments_node(&mut reads, &arguments);
+        }
+        reads.0
+    }
+
     fn scan_method_body_summary_node(
         &mut self,
         class_name: &str,
@@ -393,14 +511,7 @@ impl<'a> InferenceEngine<'a> {
                             .collect()
                     })
                     .unwrap_or_default();
-                if summary.yield_param_types.len() < arg_types.len() {
-                    summary
-                        .yield_param_types
-                        .resize_with(arg_types.len(), Vec::new);
-                }
-                for (idx, ty) in arg_types.into_iter().enumerate() {
-                    Type::merge_into_vec(&mut summary.yield_param_types[idx], ty);
-                }
+                summary.add_yielded_types(arg_types);
             }
             Node::CallNode { .. } => {
                 let call_node = body.as_call_node().expect("must be CallNode");
@@ -422,14 +533,22 @@ impl<'a> InferenceEngine<'a> {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if summary.yield_param_types.len() < arg_types.len() {
-                        summary
-                            .yield_param_types
-                            .resize_with(arg_types.len(), Vec::new);
-                    }
-                    for (idx, ty) in arg_types.into_iter().enumerate() {
-                        Type::merge_into_vec(&mut summary.yield_param_types[idx], ty);
-                    }
+                    summary.add_yielded_types(arg_types);
+                }
+                // A call that takes this method's own block (`&block`) runs it, so what the
+                // callee gives a block is what this method yields.
+                if let Some(receiver) = call_node.receiver()
+                    && Self::forwards_current_block_param(&call_node, scope)
+                    && let Some(arg_types) = self.forwarded_block_yield_types(
+                        class_name,
+                        &call_node,
+                        &receiver,
+                        parse_result,
+                        scope,
+                    )
+                {
+                    summary.forwards_block = true;
+                    summary.add_yielded_types(arg_types);
                 }
 
                 if let Some(receiver) = call_node.receiver() {
@@ -487,43 +606,15 @@ impl<'a> InferenceEngine<'a> {
                             )
                             .0
                         {
-                            // This pre-scan does not apply the narrowing of enclosing branches, so
-                            // its view of the receiver must not reach hover or coverage.
-                            let observations = self.suspend_source_observations();
-                            let receiver_type =
-                                self.infer_node_type(class_name, &receiver, parse_result, scope);
-                            let method_name = String::from_utf8_lossy(call_node.name().as_slice());
-                            let param_count = Self::block_positional_param_count(&block);
-                            let rbs_block_seed = self.rbs_block_seed_for_side_effects(
+                            let (_, param_types) = self.scan_receiver_and_block_param_types(
                                 class_name,
-                                &receiver_type,
-                                method_name.as_ref(),
                                 &call_node,
-                                param_count,
+                                &receiver,
+                                Self::block_positional_param_count(&block),
                                 parse_result,
                                 scope,
                             );
-                            if let Some(param_types) = self
-                                .receiver_call_block_param_types(
-                                    class_name,
-                                    &call_node,
-                                    &receiver,
-                                    &receiver_type,
-                                    method_name.as_ref(),
-                                    param_count,
-                                    rbs_block_seed.as_ref(),
-                                    parse_result,
-                                    scope,
-                                )
-                                .filter(|types| types.iter().any(|ty| *ty != Type::Untyped))
-                                .or_else(|| {
-                                    Self::deferred_receiver_element_block_param_types(
-                                        &receiver_type,
-                                        method_name.as_ref(),
-                                        param_count,
-                                    )
-                                })
-                            {
+                            if let Some(param_types) = param_types {
                                 self.bind_call_block_param_types(
                                     class_name,
                                     &params,
@@ -532,7 +623,6 @@ impl<'a> InferenceEngine<'a> {
                                     &mut block_scope,
                                 );
                             }
-                            self.resume_source_observations(observations);
                         }
                     }
                     self.scan_method_body_summary_node(

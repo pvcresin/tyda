@@ -36,3 +36,48 @@ class Child < Base
   def pair: -> [1, "a"]
 end
 ```
+
+## A block passed on to a call known only later takes its block parameters
+
+### update
+
+```ruby
+class Bag
+  def initialize
+    @items = [1, 2]
+  end
+
+  def each(&block)
+    @items.each(&block)
+  end
+
+  def run_later(&block)
+    Later.new.run(&block)
+  end
+
+  def open(path, &)
+    File.open(path, &)
+  end
+end
+
+class Later
+  def run
+    yield :done
+  end
+end
+```
+
+### result
+
+```rbs
+class Bag
+  def initialize: -> void
+  def each: ?{ (Integer) -> untyped } -> [1, 2]
+  def run_later: [R] ?{ (Symbol) -> R } -> R
+  def open: [R] (untyped path) ?{ (File) -> R } -> R
+end
+
+class Later
+  def run: [R] { (Symbol) -> R } -> R
+end
+```
