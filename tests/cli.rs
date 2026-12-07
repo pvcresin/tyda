@@ -9055,10 +9055,9 @@ fn known_issue_coverage_skips_a_block_on_a_waiting_receiver_in_an_assignment() {
     );
 }
 
-// Known issue: coverage takes a local whose name starts with `_` (`_1`, `_item`) for a constant,
-// so an untyped one counts as an unknown `constant_reference`. It should be a `value` site.
+// A numbered parameter is a local, not a constant: only `Viewer` is a constant reference.
 #[test]
-fn known_issue_coverage_counts_an_underscore_local_as_a_constant_reference() {
+fn coverage_counts_a_numbered_parameter_as_a_value() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("viewer.rb"),
@@ -9067,10 +9066,11 @@ fn known_issue_coverage_counts_an_underscore_local_as_a_constant_reference() {
     .expect("failed to write source");
     let report = project_coverage_by_kind(dir.path());
     assert_eq!(
-        report["constant_reference"]["unknown"].as_u64(),
+        report["constant_reference"]["total"].as_u64(),
         Some(1),
-        "known issue fixed; expect no constant reference: {report}"
+        "{report}"
     );
+    assert_eq!(report["value"]["untyped"].as_u64(), Some(2), "{report}");
 }
 
 // Known issue: `extensions` is `untyped`, because one arm of the argument is unknown, and the
@@ -9110,6 +9110,44 @@ fn known_issue_ivar_from_a_partly_unknown_argument_drops_the_unknown_part() {
     assert!(
         stdout.contains("  def extensions: -> [ ]\n"),
         "known issue fixed; drop this check and assert `def extensions: -> untyped`: {stdout}"
+    );
+}
+
+// Known issue: a required parameter that also receives an unknown value is `untyped`, but an
+// optional one keeps the known part (`?bool flag`). It should be `?untyped flag`.
+#[test]
+fn known_issue_optional_parameter_drops_an_unknown_argument() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("flags.rb"),
+        concat!(
+            "class Flags\n",
+            "  def required(flag) = nil\n",
+            "  def optional(flag = false) = nil\n",
+            "  def run(list)\n",
+            "    list.each do |item|\n",
+            "      required(item.ready?)\n",
+            "      optional(item.ready?)\n",
+            "    end\n",
+            "    required(false)\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def required: (untyped flag) -> nil\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def optional: (?bool flag) -> nil\n"),
+        "known issue fixed; drop this check and assert `?untyped flag`: {stdout}"
     );
 }
 

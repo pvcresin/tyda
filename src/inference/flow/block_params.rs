@@ -309,10 +309,9 @@ impl<'a> InferenceEngine<'a> {
         );
     }
 
-    /// Binds the parameters of a block whose yielded values are unknown: each one is `untyped`,
-    /// like a plain name, and a `*rest` is an array of any length. One `untyped` value would
-    /// make a lone `*rest` a one-element tuple, and its elements would count as argument
-    /// evidence where a plain name adds none.
+    /// Binds the parameters of a block whose receiver is not known yet: each one is `untyped`,
+    /// like a plain name, and a `*rest` is an array of any length. A later walk with the known
+    /// receiver binds the real types, so this walk must leave no argument evidence behind.
     pub(in crate::inference) fn bind_unknown_block_params(
         &mut self,
         class_name: &str,
@@ -348,6 +347,50 @@ impl<'a> InferenceEngine<'a> {
             parse_result,
             scope,
         );
+    }
+
+    /// Binds the parameters of a block given to a method that no receiver and no definition
+    /// tells about. The walk takes one unknown value and destructures it by the block rules,
+    /// so a position beside others is a reference into that value: a parameter that receives
+    /// it stays unknown instead of taking the type of its other arguments. A `*rest` is an
+    /// array of any length, because the number of yielded values is unknown too.
+    pub(in crate::inference) fn bind_block_params_to_unknown_value(
+        &mut self,
+        class_name: &str,
+        params_node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &mut Scope,
+    ) {
+        if let Some(numbered) = params_node.as_numbered_parameters_node() {
+            let count = numbered.maximum() as usize;
+            for index in 0..count {
+                let ty = if count == 1 {
+                    Type::Untyped
+                } else {
+                    Type::PatternIndexRef(Box::new(Type::Untyped), index)
+                };
+                scope.set(&format!("_{}", index + 1), ty);
+            }
+            return;
+        }
+        self.bind_call_block_params(
+            class_name,
+            params_node,
+            &[Type::Untyped],
+            Some(&RbsBlockKeywordParamTypes {
+                named: HashMap::new(),
+                rest: Some(Type::Untyped),
+            }),
+            parse_result,
+            scope,
+        );
+        if let Some(rest) = params_node
+            .as_block_parameters_node()
+            .and_then(|block_params| block_params.parameters()?.rest())
+            && !matches!(rest, Node::ImplicitRestNode { .. })
+        {
+            Self::assign_block_param_target(&rest, Type::Array(None), scope);
+        }
     }
 
     fn bind_unknown_block_param_target(target: &Node<'_>, scope: &mut Scope) {

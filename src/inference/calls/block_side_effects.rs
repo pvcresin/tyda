@@ -482,7 +482,7 @@ impl<'a> InferenceEngine<'a> {
                 )
             };
             if let Some(params_node) = block.parameters() {
-                self.bind_unknown_block_params(
+                self.bind_block_params_to_unknown_value(
                     class_name,
                     &params_node,
                     parse_result,

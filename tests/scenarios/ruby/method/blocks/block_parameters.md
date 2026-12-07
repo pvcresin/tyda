@@ -130,6 +130,56 @@ class Pairs
 end
 ```
 
+## A block parameter of an unknown method keeps the parameter it is passed to `untyped`
+
+### update
+
+```ruby
+class Target
+  attr_reader :path
+
+  def initialize(path)
+    @path = path
+  end
+end
+
+class Label
+  def initialize(text)
+    @text = text
+  end
+end
+
+class Options
+  def setup
+    add_option("--target") { |value, _name| Target.new(value) }
+    Target.new(nil)
+  end
+
+  def labels
+    add_option("--label") { Label.new(_2) }
+    Label.new("none")
+  end
+end
+```
+
+### result
+
+```rbs
+class Label
+  def initialize: (untyped text) -> void
+end
+
+class Options
+  def setup: -> Target
+  def labels: -> Label
+end
+
+class Target
+  def path: -> untyped
+  def initialize: (untyped path) -> void
+end
+```
+
 ## Block parameters beside a keyword or block parameter take the yielded values
 
 ### update

@@ -756,7 +756,7 @@ fn looks_like_constant_reference(name: &str) -> bool {
     name.rsplit("::")
         .next()
         .and_then(|segment| segment.chars().next())
-        .is_some_and(|ch| ch == '_' || ch.is_ascii_uppercase())
+        .is_some_and(char::is_uppercase)
 }
 
 #[cfg(test)]
