@@ -683,6 +683,8 @@ pub struct InferenceEngine<'a> {
     /// The classes and modules whose bodies this source has, when another source may replace a
     /// column accessor (see `forget_column_accessors_replaced_elsewhere`).
     source_class_bodies: Option<FxHashSet<String>>,
+    /// Read when a method may be `void` by convention.
+    value_used_self_calls: std::cell::RefCell<Option<flow::ValueUsedSelfCalls>>,
     /// How many class declarations were merged in from stdlib or external RBS on demand. An
     /// inference that saw this change may resolve more when it runs again.
     class_loads: usize,
