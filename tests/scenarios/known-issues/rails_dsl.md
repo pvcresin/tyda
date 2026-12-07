@@ -206,3 +206,35 @@ class Member < ApplicationRecord
   def read_late: -> void
 end
 ```
+
+## A set_ method whose value another file uses is not void
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/models/member.rb
+
+```ruby
+class Member < ApplicationRecord
+  include Stamped
+
+  def attributes_for = { stamp: set_stamp }
+end
+```
+
+```ruby
+module Stamped
+  def set_stamp = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+module Stamped
+  def set_stamp: -> untyped
+end
+```

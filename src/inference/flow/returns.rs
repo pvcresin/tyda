@@ -414,6 +414,7 @@ impl<'a> InferenceEngine<'a> {
         method_name: &str,
         return_type: &Type,
         body: Option<&Node<'_>>,
+        parse_result: &ParseResult<'_>,
     ) -> bool {
         if self.rails_feature_enabled() && self.is_action_controller_class(class_name) {
             const CONTROLLER_ACTIONS: &[&str] = &[
@@ -429,38 +430,65 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        *return_type == Type::Untyped && self.is_void_when_unknown(class_name, method_name, body)
+        *return_type == Type::Untyped
+            && self.is_void_when_unknown(class_name, method_name, body, parse_result)
     }
 
     /// Whether `class_name#method_name` is `void` once its return stays unknown: a method run
-    /// for its effect whose body does not itself give a value to return.
+    /// for its effect. Nothing may show that it returns a value: neither its body nor a call
+    /// in its source that uses the value.
     pub(in crate::inference) fn is_void_when_unknown(
         &self,
         class_name: &str,
         method_name: &str,
         body: Option<&Node<'_>>,
+        parse_result: &ParseResult<'_>,
     ) -> bool {
         self.is_void_when_unknown_by_name(class_name, method_name)
-            && !body.is_some_and(Self::body_returns_a_literal)
+            && !body.is_some_and(Self::body_returns_a_plain_value)
+            && !self.source_uses_value_of_self_call(parse_result, method_name)
     }
 
-    /// A body with a literal other than `nil` where its value is returned: after `return`, or
-    /// as the last expression of the body or of one of its branches. An assignment there is
-    /// written for its effect, so the assigned value does not count.
-    fn body_returns_a_literal(body: &Node<'_>) -> bool {
-        if Self::tail_is_literal(body) {
+    /// A body with a literal other than `nil` or a variable read where its value is returned:
+    /// after `return`, or as the last expression of the body or of one of its branches. An
+    /// assignment there is written for its effect, so the assigned value does not count.
+    fn body_returns_a_plain_value(body: &Node<'_>) -> bool {
+        if Self::tail_is_plain_value(body) {
             return true;
         }
-        let mut returns = LiteralReturnFinder { found: false };
+        let mut returns = PlainValueReturnFinder { found: false };
         ruby_prism::Visit::visit(&mut returns, body);
         returns.found
     }
 
-    fn tail_is_literal(node: &Node<'_>) -> bool {
+    /// Whether a call to `method_name` without a receiver is used as a value somewhere in the
+    /// source (an argument, the right side of an assignment, a condition).
+    fn source_uses_value_of_self_call(
+        &self,
+        parse_result: &ParseResult<'_>,
+        method_name: &str,
+    ) -> bool {
+        let source = parse_result.source().as_ptr() as usize;
+        let mut cached = self.value_used_self_calls.borrow_mut();
+        let calls = match &mut *cached {
+            Some(calls) if calls.source == source => calls,
+            stale => {
+                let mut calls = ValueUsedSelfCalls {
+                    source,
+                    names: FxHashSet::default(),
+                };
+                ruby_prism::Visit::visit(&mut calls, &parse_result.node());
+                stale.insert(calls)
+            }
+        };
+        calls.names.contains(method_name.as_bytes())
+    }
+
+    fn tail_is_plain_value(node: &Node<'_>) -> bool {
         let statements_tail = |statements: Option<ruby_prism::StatementsNode<'_>>| {
             statements
                 .and_then(|statements| statements.body().iter().last())
-                .is_some_and(|last| Self::tail_is_literal(&last))
+                .is_some_and(|last| Self::tail_is_plain_value(&last))
         };
         let else_tail = |clause: Option<ruby_prism::ElseNode<'_>>| {
             clause.is_some_and(|clause| statements_tail(clause.statements()))
@@ -470,13 +498,13 @@ impl<'a> InferenceEngine<'a> {
             Node::ParenthesesNode { .. } => node
                 .as_parentheses_node()
                 .and_then(|parens| parens.body())
-                .is_some_and(|body| Self::tail_is_literal(&body)),
+                .is_some_and(|body| Self::tail_is_plain_value(&body)),
             Node::IfNode { .. } => {
                 let branch = node.as_if_node().expect("must be IfNode");
                 statements_tail(branch.statements())
                     || branch
                         .subsequent()
-                        .is_some_and(|next| Self::tail_is_literal(&next))
+                        .is_some_and(|next| Self::tail_is_plain_value(&next))
             }
             Node::UnlessNode { .. } => {
                 let branch = node.as_unless_node().expect("must be UnlessNode");
@@ -516,10 +544,13 @@ impl<'a> InferenceEngine<'a> {
                 let rescue = node
                     .as_rescue_modifier_node()
                     .expect("must be RescueModifierNode");
-                Self::tail_is_literal(&rescue.expression())
-                    || Self::tail_is_literal(&rescue.rescue_expression())
+                Self::tail_is_plain_value(&rescue.expression())
+                    || Self::tail_is_plain_value(&rescue.rescue_expression())
             }
-            Node::ArrayNode { .. } | Node::HashNode { .. } => true,
+            Node::ArrayNode { .. }
+            | Node::HashNode { .. }
+            | Node::LocalVariableReadNode { .. }
+            | Node::InstanceVariableReadNode { .. } => true,
             _ => Self::widened_static_literal_node_type(node).is_some_and(|ty| ty != Type::Nil),
         }
     }
@@ -568,6 +599,10 @@ impl<'a> InferenceEngine<'a> {
     fn is_void_when_unknown_by_name(&self, class_name: &str, method_name: &str) -> bool {
         const MIGRATION_ACTIONS: &[&str] = &["up", "down", "change"];
 
+        // A predicate is called for its answer.
+        if method_name.ends_with('?') {
+            return false;
+        }
         if self.rails_feature_enabled() {
             if method_name.starts_with("set_") || method_name.starts_with("assign_") {
                 return true;
@@ -692,19 +727,19 @@ impl<'a> InferenceEngine<'a> {
     }
 }
 
-/// Finds a `return` of the method that gives a literal other than `nil`.
-struct LiteralReturnFinder {
+/// Finds a `return` of the method that gives a literal other than `nil` or a variable.
+struct PlainValueReturnFinder {
     found: bool,
 }
 
-impl<'pr> ruby_prism::Visit<'pr> for LiteralReturnFinder {
+impl<'pr> ruby_prism::Visit<'pr> for PlainValueReturnFinder {
     fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
         let mut values = node
             .arguments()
             .into_iter()
             .flat_map(|arguments| arguments.arguments().iter());
         self.found |= match (values.next(), values.next()) {
-            (Some(value), None) => InferenceEngine::tail_is_literal(&value),
+            (Some(value), None) => InferenceEngine::tail_is_plain_value(&value),
             // `return a, b` gives an array.
             (Some(_), Some(_)) => true,
             (None, _) => false,
@@ -715,4 +750,53 @@ impl<'pr> ruby_prism::Visit<'pr> for LiteralReturnFinder {
     fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
 
     fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
+}
+
+/// The names of the calls without a receiver whose value a source uses.
+pub(in crate::inference) struct ValueUsedSelfCalls {
+    /// Address of the source text, to tell one source from the next.
+    source: usize,
+    names: FxHashSet<Box<[u8]>>,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for ValueUsedSelfCalls {
+    fn visit_statements_node(&mut self, node: &ruby_prism::StatementsNode<'pr>) {
+        for statement in node.body().iter() {
+            match statement.as_call_node() {
+                // A call that is a statement of its own does not show a use of its value.
+                Some(call) => ruby_prism::visit_call_node(self, &call),
+                None => self.visit(&statement),
+            }
+        }
+    }
+
+    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+        let values = node
+            .arguments()
+            .into_iter()
+            .flat_map(|arguments| arguments.arguments().iter());
+        for value in values {
+            match value.as_call_node() {
+                // The value is passed on, as that of a last statement is.
+                Some(call) => ruby_prism::visit_call_node(self, &call),
+                None => self.visit(&value),
+            }
+        }
+    }
+
+    fn visit_embedded_statements_node(&mut self, node: &ruby_prism::EmbeddedStatementsNode<'pr>) {
+        for statement in node.statements().iter().flat_map(|s| s.body().iter()) {
+            self.visit(&statement);
+        }
+    }
+
+    fn visit_call_node(&mut self, node: &ruby_prism::CallNode<'pr>) {
+        if node
+            .receiver()
+            .is_none_or(|receiver| receiver.as_self_node().is_some())
+        {
+            self.names.insert(node.name().as_slice().into());
+        }
+        ruby_prism::visit_call_node(self, node);
+    }
 }

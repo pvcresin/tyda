@@ -755,15 +755,25 @@ impl<'a> InferenceEngine<'a> {
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
         if !is_singleton && !return_is_replay_placeholder {
-            if self.is_void_by_convention_ex(class_name, &method_name, &return_type, body.as_ref())
-            {
+            if self.is_void_by_convention_ex(
+                class_name,
+                &method_name,
+                &return_type,
+                body.as_ref(),
+                parse_result,
+            ) {
                 return_type = Type::Void;
             } else {
                 // A deferred return may still resolve to a type, so the rule waits for it. A
                 // union with an `untyped` member renders as `untyped` and is decided there too.
                 convention_facts.void_when_unknown = (Self::return_waits_on_call(&return_type)
                     || return_type.has_untyped_member())
-                    && self.is_void_when_unknown(class_name, &method_name, body.as_ref());
+                    && self.is_void_when_unknown(
+                        class_name,
+                        &method_name,
+                        body.as_ref(),
+                        parse_result,
+                    );
             }
         }
 
