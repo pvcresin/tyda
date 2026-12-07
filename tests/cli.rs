@@ -1131,6 +1131,34 @@ fn coverage_counts_cross_file_calls_with_their_resolved_return() {
     assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
 }
 
+/// A module method that calls `super` is read again with its defaults. A default of
+/// `self.class` is the class of whichever class includes the module, here in another file.
+#[test]
+fn coverage_counts_a_module_default_of_self_class_with_the_including_class() {
+    let by_kind = coverage_by_kind_of_files(&[
+        (
+            "linear.rb",
+            concat!(
+                "module Linear\n",
+                "  def ancestors(skope: self.class)\n",
+                "    return super if frozen?\n",
+                "\n",
+                "    skope.none\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "namespace.rb",
+            "class Namespace\n  include Linear\n\n  def self.none = [:none]\nend\n",
+        ),
+    ]);
+    assert_eq!(by_kind["method_call"]["total"], 3);
+    assert_eq!(by_kind["method_call"]["typed"], 3, "{by_kind}");
+    // The parameter's own name in the signature stays untyped.
+    assert_eq!(by_kind["value"]["typed"], 2, "{by_kind}");
+}
+
 /// A class method's self call reaches the inherited scope `active`, not the instance reader of
 /// the `active` column, even when the scope is in another file.
 #[test]

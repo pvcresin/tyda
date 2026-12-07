@@ -362,6 +362,7 @@ mod includer_dsl;
 mod keyword_args;
 pub mod knowledge_precedence;
 mod method_surface;
+mod module_self_class;
 mod output;
 mod stdlib_returns;
 
@@ -8552,6 +8553,14 @@ impl TypeRegistry {
         tail.module_includer_index = Some(includer_index);
     }
 
+    /// Rebuilds the subclass and includer indexes when a class loaded since the last build
+    /// dropped them.
+    pub fn ensure_subclass_index(&mut self) {
+        if self.tail().module_includer_index.is_none() {
+            self.build_subclass_index();
+        }
+    }
+
     fn subclasses_of(&self, class_name: &str) -> &[SharedName] {
         self.tail()
             .subclass_index
@@ -9679,6 +9688,11 @@ impl TypeRegistry {
             for part in parts {
                 self.collect_receiver_owner_classes(part, method_name, classes);
             }
+            return;
+        }
+        if let Some(module) = receiver.module_self_class_owner() {
+            let self_class = self.module_self_class_of_mixers(module.as_str());
+            self.collect_receiver_owner_classes(&self_class, method_name, classes);
             return;
         }
         // A deferred receiver (`later_defined_method.read`) names its class through the
@@ -11624,17 +11638,33 @@ impl TypeRegistry {
                             resolved,
                         );
                         if Self::is_concrete_for_global_resolve(&resolved) {
-                            self.bind_instance_outside_ref_class(
+                            return self.bind_instance_outside_ref_class(
                                 context_class,
                                 class_name,
                                 resolved,
-                            )
-                        } else {
-                            ty.clone()
+                            );
                         }
-                    } else {
-                        ty.clone()
                     }
+                    // A module's self call that the module cannot answer alone is answered
+                    // by the class running the method.
+                    if let Some((_, receiver_class)) =
+                        self.module_body_receiver(class_name.as_str(), false, context_class)
+                        && self.has_instance_ancestor(context_class, class_name.as_str())
+                    {
+                        let on_receiver = Type::MethodReturnRef(receiver_class, *method_name);
+                        let resolved = self.resolve_global_refs(
+                            context_class,
+                            &on_receiver,
+                            visiting,
+                            memo,
+                            depth + 1,
+                            budget,
+                        );
+                        if Self::is_concrete_for_global_resolve(&resolved) {
+                            return resolved;
+                        }
+                    }
+                    ty.clone()
                 }
             }
             // The callee's block return reads this call's own block, which the round-based
@@ -11681,6 +11711,14 @@ impl TypeRegistry {
                 }
             }
             Type::ReceiverMethodRef(receiver_type, method_name) => {
+                if let Some(module) = ty.module_self_class_owner() {
+                    // A module's own return keeps the call, so each class that mixes the
+                    // module in reads its own class from it.
+                    return match self.module_self_class_in(module, context_class) {
+                        module_self_class::ModuleSelfClass::Receiver(class) => class,
+                        module_self_class::ModuleSelfClass::MixedIn { .. } => ty.clone(),
+                    };
+                }
                 budget.nesting += 1;
                 let resolved_receiver = self.resolve_global_refs(
                     context_class,
@@ -12669,6 +12707,13 @@ impl TypeRegistry {
                 let raw_return = unknown_arguments
                     .as_ref()
                     .map_or(&method.raw_return_type, |(raw, _)| *raw);
+                let on_receiver = self
+                    .module_body_receiver(owner.as_ref(), is_singleton, ref_class.as_str())
+                    .filter(|(module, _)| Self::body_reads_module_self(raw_return, *module))
+                    .map(|(module, receiver)| {
+                        self.module_body_on_receiver(raw_return, module, receiver)
+                    });
+                let raw_return = on_receiver.as_ref().unwrap_or(raw_return);
                 // The call's own block is read once the callee's own references resolve, so the
                 // callee's parameters do not bind it.
                 let raw_with_block = match own_block {
@@ -12853,6 +12898,14 @@ impl TypeRegistry {
                 )
             }
             Type::ReceiverMethodRef(receiver_type, method_name) => {
+                if let Some(module) = ty.module_self_class_owner() {
+                    return match self.module_self_class_in(module, class_name) {
+                        module_self_class::ModuleSelfClass::Receiver(class) => class,
+                        module_self_class::ModuleSelfClass::MixedIn { module } => {
+                            self.module_self_class_of_mixers(module.as_str())
+                        }
+                    };
+                }
                 let resolved_receiver = self.resolve_deferred_refs_depth(
                     class_name,
                     singleton_context,
@@ -13269,6 +13322,7 @@ impl TypeRegistry {
             let ret = self
                 .lookup_argless_receiver_return(&cls, method_name, prefer_singleton)
                 .unwrap_or(Type::Untyped);
+            let ret = self.module_return_on_receiver(ret, &cls, method_name, prefer_singleton);
             let ret = Self::deferred_self_return(&ret, resolved_receiver);
             visiting.entering_call = Some(Type::ReceiverMethodRef(
                 Box::new(resolved_receiver.clone()),
@@ -13350,6 +13404,8 @@ impl TypeRegistry {
                     let ret = self
                         .lookup_argless_receiver_return(&cls, method_name, prefer_singleton)
                         .unwrap_or(Type::Untyped);
+                    let ret =
+                        self.module_return_on_receiver(ret, &cls, method_name, prefer_singleton);
                     let ret = Self::substitute_self_type(&ret, part);
                     visiting.entering_call = Some(Type::ReceiverMethodRef(
                         Box::new(part.clone()),
@@ -13862,6 +13918,13 @@ impl TypeRegistry {
         ty: &Type,
         visiting: &mut FxHashSet<(String, String, bool)>,
     ) -> Type {
+        // A caller in a module runs on any class that mixes the module in.
+        if let Some(module) = ty.module_self_class_owner() {
+            return match self.module_self_class_of_mixers(module.as_str()) {
+                Type::Untyped => ty.clone(),
+                classes => classes,
+            };
+        }
         match ty {
             Type::BlockCallRef(call, _) if !self.call_reads_own_block(call) => {
                 self.resolve_call_site_type_from_caller_context(call_site, call, visiting)

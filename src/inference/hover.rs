@@ -3962,6 +3962,9 @@ impl<'a> InferenceEngine<'a> {
                 singleton_dispatch,
                 ty,
             ),
+            Type::ReceiverMethodRef(..) if ty.module_self_class_owner().is_some() => self
+                .registry
+                .resolve_deferred_refs_for_context(class_context, false, ty),
             Type::ReceiverMethodRef(receiver_type, method_name) => {
                 let resolved_receiver = self.resolve_type_for_hover_with_context(
                     receiver_type,
