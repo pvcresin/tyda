@@ -413,7 +413,7 @@ impl<'a> InferenceEngine<'a> {
         class_name: &str,
         method_name: &str,
         return_type: &Type,
-        last_is_ivar_assign: bool,
+        body: Option<&Node<'_>>,
     ) -> bool {
         if self.rails_feature_enabled() && self.is_action_controller_class(class_name) {
             const CONTROLLER_ACTIONS: &[&str] = &[
@@ -423,13 +423,105 @@ impl<'a> InferenceEngine<'a> {
                 if self.return_type_is_controller_void(class_name, return_type) {
                     return true;
                 }
-                if last_is_ivar_assign {
+                if body.is_some_and(Self::last_statement_is_ivar_assign) {
                     return true;
                 }
             }
         }
 
-        *return_type == Type::Untyped && self.is_void_when_unknown_by_name(class_name, method_name)
+        *return_type == Type::Untyped && self.is_void_when_unknown(class_name, method_name, body)
+    }
+
+    /// Whether `class_name#method_name` is `void` once its return stays unknown: a method run
+    /// for its effect whose body does not itself give a value to return.
+    pub(in crate::inference) fn is_void_when_unknown(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        body: Option<&Node<'_>>,
+    ) -> bool {
+        self.is_void_when_unknown_by_name(class_name, method_name)
+            && !body.is_some_and(Self::body_returns_a_literal)
+    }
+
+    /// A body with a literal other than `nil` where its value is returned: after `return`, or
+    /// as the last expression of the body or of one of its branches. An assignment there is
+    /// written for its effect, so the assigned value does not count.
+    fn body_returns_a_literal(body: &Node<'_>) -> bool {
+        if Self::tail_is_literal(body) {
+            return true;
+        }
+        let mut returns = LiteralReturnFinder { found: false };
+        ruby_prism::Visit::visit(&mut returns, body);
+        returns.found
+    }
+
+    fn tail_is_literal(node: &Node<'_>) -> bool {
+        let statements_tail = |statements: Option<ruby_prism::StatementsNode<'_>>| {
+            statements
+                .and_then(|statements| statements.body().iter().last())
+                .is_some_and(|last| Self::tail_is_literal(&last))
+        };
+        let else_tail = |clause: Option<ruby_prism::ElseNode<'_>>| {
+            clause.is_some_and(|clause| statements_tail(clause.statements()))
+        };
+        match node {
+            Node::StatementsNode { .. } => statements_tail(node.as_statements_node()),
+            Node::ParenthesesNode { .. } => node
+                .as_parentheses_node()
+                .and_then(|parens| parens.body())
+                .is_some_and(|body| Self::tail_is_literal(&body)),
+            Node::IfNode { .. } => {
+                let branch = node.as_if_node().expect("must be IfNode");
+                statements_tail(branch.statements())
+                    || branch
+                        .subsequent()
+                        .is_some_and(|next| Self::tail_is_literal(&next))
+            }
+            Node::UnlessNode { .. } => {
+                let branch = node.as_unless_node().expect("must be UnlessNode");
+                statements_tail(branch.statements()) || else_tail(branch.else_clause())
+            }
+            Node::ElseNode { .. } => else_tail(node.as_else_node()),
+            Node::CaseNode { .. } => {
+                let case = node.as_case_node().expect("must be CaseNode");
+                case.conditions().iter().any(|arm| {
+                    arm.as_when_node()
+                        .is_some_and(|arm| statements_tail(arm.statements()))
+                }) || else_tail(case.else_clause())
+            }
+            Node::CaseMatchNode { .. } => {
+                let case = node.as_case_match_node().expect("must be CaseMatchNode");
+                case.conditions().iter().any(|arm| {
+                    arm.as_in_node()
+                        .is_some_and(|arm| statements_tail(arm.statements()))
+                }) || else_tail(case.else_clause())
+            }
+            Node::BeginNode { .. } => {
+                let begin = node.as_begin_node().expect("must be BeginNode");
+                let mut rescue = begin.rescue_clause();
+                while let Some(clause) = rescue {
+                    if statements_tail(clause.statements()) {
+                        return true;
+                    }
+                    rescue = clause.subsequent();
+                }
+                // The value of a body that does not raise is that of its `else` when it has one.
+                match begin.else_clause() {
+                    Some(clause) => statements_tail(clause.statements()),
+                    None => statements_tail(begin.statements()),
+                }
+            }
+            Node::RescueModifierNode { .. } => {
+                let rescue = node
+                    .as_rescue_modifier_node()
+                    .expect("must be RescueModifierNode");
+                Self::tail_is_literal(&rescue.expression())
+                    || Self::tail_is_literal(&rescue.rescue_expression())
+            }
+            Node::ArrayNode { .. } | Node::HashNode { .. } => true,
+            _ => Self::widened_static_literal_node_type(node).is_some_and(|ty| ty != Type::Nil),
+        }
     }
 
     /// A call that never returns only because the module method it lands on ends in an abstract
@@ -472,12 +564,8 @@ impl<'a> InferenceEngine<'a> {
     }
 
     /// Rails callbacks (`set_*`, `assign_*`), migration actions, and job `perform` methods run
-    /// for their effect, so one whose return is unknown is `void`.
-    pub(in crate::inference) fn is_void_when_unknown_by_name(
-        &self,
-        class_name: &str,
-        method_name: &str,
-    ) -> bool {
+    /// for their effect.
+    fn is_void_when_unknown_by_name(&self, class_name: &str, method_name: &str) -> bool {
         const MIGRATION_ACTIONS: &[&str] = &["up", "down", "change"];
 
         if self.rails_feature_enabled() {
@@ -553,7 +641,7 @@ impl<'a> InferenceEngine<'a> {
         name.as_slice() == b"NotImplementedError"
     }
 
-    pub(in crate::inference) fn last_statement_is_ivar_assign(body: &Node<'_>) -> bool {
+    fn last_statement_is_ivar_assign(body: &Node<'_>) -> bool {
         match body {
             Node::StatementsNode { .. } => {
                 let statements = body.as_statements_node().expect("must be StatementsNode");
@@ -602,4 +690,29 @@ impl<'a> InferenceEngine<'a> {
         }
         false
     }
+}
+
+/// Finds a `return` of the method that gives a literal other than `nil`.
+struct LiteralReturnFinder {
+    found: bool,
+}
+
+impl<'pr> ruby_prism::Visit<'pr> for LiteralReturnFinder {
+    fn visit_return_node(&mut self, node: &ruby_prism::ReturnNode<'pr>) {
+        let mut values = node
+            .arguments()
+            .into_iter()
+            .flat_map(|arguments| arguments.arguments().iter());
+        self.found |= match (values.next(), values.next()) {
+            (Some(value), None) => InferenceEngine::tail_is_literal(&value),
+            // `return a, b` gives an array.
+            (Some(_), Some(_)) => true,
+            (None, _) => false,
+        };
+    }
+
+    // A `return` in these leaves them, not the method.
+    fn visit_def_node(&mut self, _node: &ruby_prism::DefNode<'pr>) {}
+
+    fn visit_lambda_node(&mut self, _node: &ruby_prism::LambdaNode<'pr>) {}
 }

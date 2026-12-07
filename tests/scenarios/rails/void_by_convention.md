@@ -91,6 +91,100 @@ class Member < ApplicationRecord
 end
 ```
 
+## A method that returns a literal beside an unknown call stays untyped
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def assign_to(group)
+    return false if group.nil?
+
+    begin
+      mystery_call.frobnicate(group)
+    rescue ArgumentError
+      false
+    end
+  end
+
+  def set_checked(flag)
+    if flag
+      mystery_call.frobnicate
+    else
+      :skipped
+    end
+  end
+
+  def set_listed
+    mystery_call.each { |item| return [item] if item }
+    mystery_call.frobnicate
+  end
+end
+
+class MysteryJob < ApplicationJob
+  def perform
+    mystery_call.frobnicate
+  rescue ArgumentError
+    true
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def assign_to: (untyped group) -> untyped
+  def set_checked: (untyped flag) -> untyped
+  def set_listed: -> untyped
+end
+
+class MysteryJob < ApplicationJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> untyped
+  def perform: -> untyped
+end
+```
+
+## A method that only assigns or returns nil beside an unknown call is void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_flag(flag)
+    self.flag = flag ? false : mystery_call.frobnicate
+  end
+
+  def flag=(value)
+    @flag = value
+  end
+
+  def set_early(flag)
+    return if flag
+    return nil unless mystery_call
+
+    mystery_call.frobnicate
+  end
+
+  def set_nested
+    helper = -> { return true }
+    mystery_call.frobnicate(helper)
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_flag: (untyped flag) -> void
+  def flag=: (untyped value) -> untyped
+  def set_early: (untyped flag) -> void
+  def set_nested: -> void
+end
+```
+
 ## A set_ method is void wherever the unknown method it calls is defined
 
 ### update

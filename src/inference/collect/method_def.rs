@@ -732,10 +732,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        let mut last_is_ivar_assign = false;
-        if let Some(body) = def_node.body() {
-            last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
-        }
+        let body = def_node.body();
         let mut convention_facts = crate::registry::ConventionFacts {
             is_abstract: !is_singleton
                 && def_node
@@ -758,19 +755,15 @@ impl<'a> InferenceEngine<'a> {
         // A replayed body's placeholder `untyped` is not its result: a void here would stop
         // the replay from typing the body.
         if !is_singleton && !return_is_replay_placeholder {
-            if self.is_void_by_convention_ex(
-                class_name,
-                &method_name,
-                &return_type,
-                last_is_ivar_assign,
-            ) {
+            if self.is_void_by_convention_ex(class_name, &method_name, &return_type, body.as_ref())
+            {
                 return_type = Type::Void;
             } else {
                 // A deferred return may still resolve to a type, so the rule waits for it. A
                 // union with an `untyped` member renders as `untyped` and is decided there too.
                 convention_facts.void_when_unknown = (Self::return_waits_on_call(&return_type)
                     || return_type.has_untyped_member())
-                    && self.is_void_when_unknown_by_name(class_name, &method_name);
+                    && self.is_void_when_unknown(class_name, &method_name, body.as_ref());
             }
         }
 
