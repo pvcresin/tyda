@@ -194,8 +194,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
-
   sig { void }
   def initialize
     @x = T.let(42, Integer)
@@ -209,8 +207,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def initialize: -> void
   def gx: -> Integer
 end

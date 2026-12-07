@@ -683,6 +683,185 @@ fn known_issue_append_to_an_initialize_array_ivar_from_another_file_is_lost() {
 }
 
 #[test]
+fn known_issue_push_to_an_annotated_array_ivar_drops_its_element_type() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("foo.rb"),
+        r#"class Foo
+  def initialize
+    @list = [] #: Array[Integer]
+  end
+
+  def add(thing) = @list << thing
+  def get = @list
+end
+
+Foo.new.add("s")
+"#,
+    )
+    .expect("failed to write");
+    let sorbet = tempfile::tempdir().expect("failed to create tempdir");
+    fs::create_dir_all(sorbet.path().join("sorbet")).expect("failed to create sorbet dir");
+    fs::write(sorbet.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        sorbet.path().join("bag.rb"),
+        r#"class Bag
+  def initialize
+    @list = T.let([], T::Array[Integer])
+  end
+
+  def add(thing) = @list << thing
+  def get = @list
+end
+
+Bag.new.add("s")
+"#,
+    )
+    .expect("failed to write");
+
+    for (dir, class_name) in [(&dir, "Foo"), (&sorbet, "Bag")] {
+        let output = tyda_bin()
+            .arg(dir.path().to_str().unwrap())
+            .output()
+            .expect("failed to run");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Known issue: the declared `Array[Integer]` should stay as it is after `<<`. The CLI
+        // drops the element type to `untyped`; the scenario runner widens it to
+        // `Array[Integer | String]` (`known-issues/declared_type_widening.md`).
+        assert!(
+            stdout.contains("  def add: (String thing) -> Array[untyped]\n")
+                && stdout.contains("  def get: -> Array[untyped]\n"),
+            "known issue fixed ({class_name}); drop this check and expect Array[Integer]: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn known_issue_generic_method_called_from_another_file_returns_the_type_parameter() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("box.rb"),
+        r#"#: [E]
+class Box
+  #: (E) -> void
+  def initialize(v)
+    @v = v
+  end
+
+  #: -> E
+  def get = @v
+end
+"#,
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("use.rb"),
+        "class Use\n  def a = Box.new(1).get\nend\n",
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `Box.new(1)` is a `Box[Integer]`, so `get` returns `Integer`. When `Box` is
+    // in another file the CLI leaves the class type parameter `E`, which is not defined in
+    // `Use`. The scenario runner and a single file give `Integer`.
+    assert!(
+        stdout.contains("  def a: -> E\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_generic_method_on_a_parameter_returns_the_type_parameter() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::create_dir_all(dir.path().join("sorbet")).expect("failed to create sorbet dir");
+    fs::write(dir.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        dir.path().join("box.rb"),
+        r#"class Box
+  extend T::Generic
+  Elem = type_member
+
+  sig { params(v: Elem).void }
+  def initialize(v)
+    @v = v
+  end
+
+  sig { returns(Elem) }
+  def get = @v
+end
+
+class Use
+  def a(b) = b.get
+end
+
+Use.new.a(Box.new(1))
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `b` is a `Box[Integer]` from the caller, so `b.get` returns `Integer`. The
+    // CLI leaves the class type parameter `Elem`, which is not defined in `Use`. The scenario
+    // runner gives `Integer`. `#: [E]` with `#: -> E` behaves the same.
+    assert!(
+        stdout.contains("  def a: (Box[Integer] b) -> Elem\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_rbi_sig_does_not_type_a_source_method() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let rbi_dir = dir.path().join("sorbet").join("rbi");
+    fs::create_dir_all(&rbi_dir).expect("failed to create rbi dir");
+    fs::write(dir.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        rbi_dir.join("a.rbi"),
+        r#"class A
+  sig { returns(Integer) }
+  def count; end
+
+  class << self
+    sig { returns(Integer) }
+    def make; end
+  end
+end
+"#,
+    )
+    .expect("failed to write rbi");
+    fs::write(
+        dir.path().join("a.rb"),
+        "class A\n  def initialize = @count = 0\n  attr_reader :count\n  def self.make = new\nend\n",
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the RBI `sig` declares both methods as `Integer`. Callers read it, but the CLI
+    // prints the source inference for the methods themselves. The scenario runner gives
+    // `Integer` for both.
+    assert!(
+        stdout.contains("  def count: -> 0\n") && stdout.contains("  def self.make: -> A\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
 fn reopened_core_class_header_ignores_a_stdlib_declaration_extending_it() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(

@@ -191,7 +191,6 @@ class Suit < T::Enum
   end
 end
 class A
-  extend T::Sig
   sig { params(s: T.any(Suit::Hearts, Suit::Spades)).returns(Suit::Hearts) }
   def a(s) = Suit::Hearts
 end
@@ -201,8 +200,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def a: (Suit s) -> Suit
 end
 

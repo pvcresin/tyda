@@ -2257,3 +2257,338 @@ fn guarded_attribute_reader_on_a_local_is_not_nil() {
         );
     }
 }
+
+fn codes_in(source: &str, compact: bool) -> Vec<(u32, &'static str)> {
+    diagnostics(source, compact)
+        .into_iter()
+        .map(|diagnostic| (diagnostic.line, diagnostic.code))
+        .collect()
+}
+
+#[test]
+fn known_issue_push_to_a_declared_array_is_not_checked() {
+    let source = concat!(
+        "list = [] #: Array[Integer]\n",
+        "list << \"s\"\n",
+        "class Foo\n",
+        "  def initialize\n",
+        "    @list = [] #: Array[Integer]\n",
+        "  end\n",
+        "  def add(thing) = @list << thing\n",
+        "end\n",
+        "Foo.new.add(\"hi\")\n",
+        "#: (Array[Integer]) -> void\n",
+        "def fill(xs)\n",
+        "  xs << \"s\"\n",
+        "end\n",
+    );
+    // Known issue: `Array[Integer]#<<` takes an `Integer`, so each push of a String should be an
+    // `argument_type_mismatch` (lines 2, 7 and 12). Tyda does not check arguments against the
+    // receiver's type arguments.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect the three reports"
+        );
+    }
+}
+
+#[test]
+fn known_issue_type_assertion_with_an_unrelated_value_is_not_reported() {
+    let source = concat!("x = \"s\" #: Integer\n", "y = T.let(\"s\", Integer)\n",);
+    // Known issue: a String can never be an Integer, so both declarations should be reported as
+    // a mismatch. Tyda trusts the declared type and reports nothing.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect reports on lines 1 and 2"
+        );
+    }
+}
+
+#[test]
+fn known_issue_write_to_a_declared_variable_is_not_checked() {
+    let source = concat!(
+        "class A\n",
+        "  def initialize\n",
+        "    @x = 1 #: Integer\n",
+        "    @y = T.let(1, Integer)\n",
+        "  end\n",
+        "  def set_x = @x = \"s\"\n",
+        "  def set_y = @y = \"s\"\n",
+        "  def local\n",
+        "    z = 1 #: Integer\n",
+        "    z = \"s\"\n",
+        "    z\n",
+        "  end\n",
+        "end\n",
+        "class B\n",
+        "  # @rbs @w: Integer\n",
+        "  def set_w = @w = \"s\"\n",
+        "end\n",
+    );
+    // Known issue: each write puts a String into a variable declared as Integer, so lines 6, 7,
+    // 10 and 16 should be reported. Tyda does not check writes against the declared type.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect the four reports"
+        );
+    }
+}
+
+#[test]
+fn known_issue_setter_call_arguments_are_not_checked() {
+    let source = concat!(
+        "class Person\n",
+        "  attr_writer :age #: Integer\n",
+        "  #: (Integer) -> Integer\n",
+        "  def score=(v) = v\n",
+        "end\n",
+        "Person.new.age = \"s\"\n",
+        "Person.new.score = \"s\"\n",
+    );
+    // Known issue: both setters take an Integer, so lines 6 and 7 should be
+    // `argument_type_mismatch`. The same call written as `set_score("s")` is reported; the
+    // `x.name = value` form is not checked.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect two argument_type_mismatch"
+        );
+    }
+}
+
+#[test]
+fn known_issue_new_arguments_are_not_checked_against_initialize() {
+    let source = concat!(
+        "class Point\n",
+        "  #: (name: String) -> void\n",
+        "  def initialize(name:) = @name = name\n",
+        "end\n",
+        "Point.new(name: 1)\n",
+        "class User < T::Struct\n",
+        "  const :name, String\n",
+        "end\n",
+        "User.new(name: 1)\n",
+    );
+    // Known issue: `initialize` declares `name` as a String, so lines 5 and 9 should be
+    // `argument_type_mismatch`. `new` is compared with `initialize` only for a class with a
+    // bounded type parameter.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect two argument_type_mismatch"
+        );
+    }
+}
+
+#[test]
+fn known_issue_inline_type_assertion_applies_to_the_innermost_expression() {
+    let source = concat!(
+        "class Let\n",
+        "end\n",
+        "l = Let.new #: Let?\n",
+        "x = ARGV.first #: String\n",
+        "#: (String) -> Integer\n",
+        "def len(s)\n",
+        "  t = s.length #: Integer\n",
+        "  t\n",
+        "end\n",
+        "#: (Integer) -> Integer\n",
+        "def num(v) = v\n",
+        "#: (untyped) -> void\n",
+        "def cast(y)\n",
+        "  r = num y #: as Symbol\n",
+        "end\n",
+        "m = <<~MSG.strip.strip #: String?\n",
+        "  hi\n",
+        "MSG\n",
+    );
+    // Known issue: the trailing `#:` types the whole expression (`ARGV.first`, `num y`), but
+    // diagnostics apply it to the innermost receiver or argument (`ARGV`, `y`). The inferred
+    // RBS is right; drop this check and assert no diagnostics.
+    for compact in [false, true] {
+        let mut found = codes_in(source, compact);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (3, "missing_method"),
+                (3, "missing_method"),
+                (4, "missing_method"),
+                (7, "missing_method"),
+                (14, "argument_type_mismatch"),
+                (16, "missing_method"),
+                (16, "missing_method"),
+            ],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_required_block_parameter_is_nilable() {
+    let source = concat!(
+        "#: { (Integer) -> String } -> void\n",
+        "def run(&blk) = blk.call(1)\n",
+    );
+    // Known issue: the signature requires a block, so `blk` is never nil and `call` exists.
+    for compact in [false, true] {
+        assert_eq!(
+            missing_methods_in(source, compact),
+            [(2, "NilClass#call".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_or_assign_with_a_nilable_declared_value_is_nilable() {
+    let source = concat!(
+        "class A\n",
+        "  #: -> Integer\n",
+        "  def foo\n",
+        "    @x ||= 42 #: Integer?\n",
+        "  end\n",
+        "end\n",
+        "class B\n",
+        "  extend T::Sig\n",
+        "  sig { returns(T::Array[Integer]) }\n",
+        "  def items\n",
+        "    @items ||= T.let([], T.nilable(T::Array[Integer]))\n",
+        "  end\n",
+        "end\n",
+    );
+    // Known issue: `@x ||= value` returns `@x` when it is truthy and the new value otherwise,
+    // and the new value is not nil, so the result is not nil. The nilable type declares the
+    // ivar for memoization (Sorbet reveals `Integer`). Tyda returns the declared nilable type.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [(4, "return_type_mismatch"), (11, "return_type_mismatch")],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_any_value_is_not_an_object_for_a_sig_return() {
+    let source = concat!(
+        "class K\n",
+        "  extend T::Sig\n",
+        "  sig { returns(Object) }\n",
+        "  def k = 1\n",
+        "  sig { returns(BasicObject) }\n",
+        "  def b = 1\n",
+        "end\n",
+    );
+    // Known issue: `1` is an Integer, and Integer is an Object and a BasicObject.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [(4, "return_type_mismatch"), (6, "return_type_mismatch")],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_sorbet_runtime_constants_are_reported_as_undefined() {
+    let source = concat!(
+        "class K\n",
+        "  extend T::Sig\n",
+        "  Num = T.type_alias { T.any(Integer, Float) }\n",
+        "  sig { params(x: Num).returns(Num) }\n",
+        "  def f(x) = x\n",
+        "  def g = T.reveal_type(1)\n",
+        "end\n",
+        "class P < T::Struct\n",
+        "  prop :a, T::Array[Integer]\n",
+        "  const :h, T::Hash[Symbol, Integer]\n",
+        "  prop :s, T::Set[Integer]\n",
+        "end\n",
+        "class W\n",
+        "  T::Sig::WithoutRuntime.sig { returns(Integer) }\n",
+        "  def w = 1\n",
+        "end\n",
+    );
+    // Known issue: `T`, `T::Array`, `T::Hash`, `T::Set` and `T::Sig::WithoutRuntime` are
+    // defined by sorbet-runtime, and `returns` is the sig builder inside the block.
+    for compact in [false, true] {
+        let mut found = codes_in(source, compact);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                (3, "unresolved_constant"),
+                (3, "unresolved_constant"),
+                (6, "unresolved_constant"),
+                (9, "unresolved_constant"),
+                (10, "unresolved_constant"),
+                (11, "unresolved_constant"),
+                (14, "missing_method"),
+                (14, "unresolved_constant"),
+            ],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_sorbet_generic_class_index_is_missing() {
+    let source = concat!(
+        "class Box\n",
+        "  extend T::Sig\n",
+        "  extend T::Generic\n",
+        "  Elem = type_member\n",
+        "  sig { params(v: Elem).void }\n",
+        "  def initialize(v) = @v = v\n",
+        "end\n",
+        "class Use\n",
+        "  def a = Box[Integer].new(1)\n",
+        "end\n",
+    );
+    // Known issue: `T::Generic` gives the class `[]`, which returns the class itself.
+    for compact in [false, true] {
+        assert_eq!(
+            missing_methods_in(source, compact),
+            [(9, "Box#[]".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}
+
+#[test]
+fn known_issue_sorbet_bind_does_not_change_self() {
+    let source = concat!(
+        "class A\n",
+        "  extend T::Sig\n",
+        "  sig { returns(Integer) }\n",
+        "  def size = 1\n",
+        "end\n",
+        "class Use\n",
+        "  def blk_ret\n",
+        "    [1].map do\n",
+        "      T.bind(self, A)\n",
+        "      size\n",
+        "    end\n",
+        "  end\n",
+        "  def lam = -> { T.bind(self, A); size }\n",
+        "end\n",
+    );
+    // Known issue: after `T.bind(self, A)` the block body runs with `self` as an `A`, which has
+    // `size`.
+    for compact in [false, true] {
+        assert_eq!(
+            missing_methods_in(source, compact),
+            [(10, "Use#size".to_string()), (13, "Use#size".to_string())],
+            "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
+        );
+    }
+}

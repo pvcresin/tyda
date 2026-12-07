@@ -12,7 +12,6 @@
 
 ```ruby
 class Box
-  extend T::Sig
   extend T::Generic
   Elem = type_member
   sig { returns(Elem) }
@@ -30,8 +29,6 @@ end
 
 ```rbs
 class Box[Elem]
-  extend T::Sig
-
   def get: -> Elem
 end
 
@@ -55,7 +52,6 @@ end
 
 ```ruby
 module Container
-  extend T::Sig
   extend T::Generic
   Elem = type_member
   sig { returns(T::Array[Elem]) }
@@ -75,8 +71,6 @@ end
 
 ```rbs
 module Container[Elem]
-  extend T::Sig
-
   def items: -> Array[Elem]
 end
 
@@ -101,7 +95,6 @@ end
 
 ```ruby
 class Coll
-  extend T::Sig
   extend T::Generic
   include Enumerable
   Elem = type_member { { fixed: Integer } }
@@ -117,7 +110,6 @@ end
 
 ```rbs
 class Coll
-  extend T::Sig
   include Enumerable[Integer]
 
   def each: { (Integer) -> void } -> void
@@ -140,7 +132,6 @@ end
 
 ```ruby
 class Box
-  extend T::Sig
   extend T::Generic
   Elem = type_member
   sig { returns(Elem) }
@@ -159,8 +150,6 @@ end
 
 ```rbs
 class Box[Elem]
-  extend T::Sig
-
   def get: -> Elem
 end
 
@@ -184,7 +173,6 @@ end
 
 ```ruby
 class Fac
-  extend T::Sig
   extend T::Generic
   Item = type_template
   sig { returns(Item) }
@@ -196,8 +184,6 @@ end
 
 ```rbs
 class Fac
-  extend T::Sig
-
   def self.make: -> untyped
 end
 ```
@@ -214,7 +200,6 @@ end
 
 ```ruby
 class Box
-  extend T::Sig
   extend T::Generic
   Elem = type_member
   sig { params(v: Elem).void }
@@ -234,8 +219,6 @@ end
 
 ```rbs
 class Box[Elem]
-  extend T::Sig
-
   def initialize: (Elem v) -> void
   def each: { (Elem) -> void } -> void
 end
@@ -257,7 +240,6 @@ end
 
 ```ruby
 class Box
-  extend T::Sig
   extend T::Generic
   Elem = type_member
   sig { params(v: Elem).void }
@@ -275,8 +257,6 @@ end
 
 ```rbs
 class Box[Elem]
-  extend T::Sig
-
   def initialize: (Elem v) -> void
   def get: -> Elem
 end
@@ -299,7 +279,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { type_parameters(:U).params(k: T::Class[T.type_parameter(:U)]).returns(T.type_parameter(:U)) }
   def mk(k) = k.new
 end
@@ -312,8 +291,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def mk: [U] (Class k) -> U
 end
 

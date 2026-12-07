@@ -12,7 +12,6 @@
 
 ```ruby
 class A
-  extend T::Sig
   sig { params(blk: T.proc.bind(String).returns(Integer)).void }
   def d(&blk); end
 end
@@ -22,8 +21,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def d: { () [self: String] -> Integer } -> void
 end
 ```
@@ -40,7 +37,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { params(h: T.proc.bind(A).params(s: String).returns(Integer)).void }
   def a(h); end
 end
@@ -50,8 +46,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def a: ((^(String) [self: A] -> Integer) h) -> void
 end
 ```
@@ -68,7 +62,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   Num = T.type_alias { T.any(Integer, Float) }
   sig { params(x: Num).returns(Num) }
   def a(x) = x
@@ -82,8 +75,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def a: ((Integer | Float) x) -> (Integer | Float)
 end
 
@@ -104,7 +95,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   OldStyle = T.type_alias(T.any(Integer, String))
   sig { returns(OldStyle) }
   def b = 1
@@ -115,8 +105,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def b: -> (Integer | String)
 end
 ```
@@ -162,7 +150,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { returns(TrueClass) }
   def d = true
   sig { returns(FalseClass) }
@@ -174,8 +161,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def d: -> true
   def f: -> false
 end
@@ -193,7 +178,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { returns(T::Enumerator::Chain[Integer]) }
   def j = T.unsafe(nil)
 end
@@ -203,8 +187,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def j: -> Enumerator::Chain[Integer]
 end
 ```
@@ -221,7 +203,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { returns(T.attached_class) }
   def self.make = new
   sig { returns(T::Array[T.attached_class]) }
@@ -235,8 +216,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def self.make: -> instance
   def self.all: -> Array[instance]
   def self.find: -> instance?
@@ -255,7 +234,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { returns(Integer) }
   def size = 1
 end
@@ -273,8 +251,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def size: -> Integer
 end
 
@@ -295,7 +271,6 @@ end
 
 ```ruby
 class A
-  extend T::Sig
   sig { returns(String) }
   def nm = "x"
 end
@@ -308,8 +283,6 @@ end
 
 ```rbs
 class A
-  extend T::Sig
-
   def nm: -> String
 end
 

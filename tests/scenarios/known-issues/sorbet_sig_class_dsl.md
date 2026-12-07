@@ -12,13 +12,10 @@
 
 ```ruby
 module Greeter
-  extend T::Sig
-  extend T::Helpers
   requires_ancestor { Person }
   def nm = name
 end
 class Person
-  extend T::Sig
   sig { returns(String) }
   def name = "x"
 end
@@ -28,15 +25,10 @@ end
 
 ```rbs
 module Greeter : Person
-  extend T::Sig
-  extend T::Helpers
-
   def nm: -> String
 end
 
 class Person
-  extend T::Sig
-
   def name: -> String
 end
 ```
@@ -53,9 +45,7 @@ end
 
 ```ruby
 module Plugin
-  extend T::Helpers
   module ClassMethods
-    extend T::Sig
     sig { returns(String) }
     def plugin_name = "p"
   end
@@ -75,12 +65,9 @@ class Host
 end
 
 module Plugin
-  extend T::Helpers
 end
 
 module Plugin::ClassMethods
-  extend T::Sig
-
   def plugin_name: -> String
 end
 ```
@@ -97,7 +84,6 @@ end
 
 ```ruby
 module Factory
-  extend T::Sig
   extend T::Generic
   has_attached_class!
   sig { returns(T.attached_class) }
@@ -115,8 +101,6 @@ end
 
 ```rbs
 module Factory
-  extend T::Sig
-
   def make: -> untyped
 end
 
@@ -126,5 +110,33 @@ end
 
 class Widget
   extend Factory
+end
+```
+
+## Sorbet runtime modules are not emitted
+
+### update
+
+`sorbet/config`
+
+```ruby
+.
+```
+
+```ruby
+class A
+  extend T::Sig
+  extend T::Helpers
+
+  sig { returns(Integer) }
+  def one = 1
+end
+```
+
+### result
+
+```rbs
+class A
+  def one: -> Integer
 end
 ```

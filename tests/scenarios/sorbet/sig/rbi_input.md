@@ -1234,3 +1234,35 @@ class FinderUser
   def value: -> String
 end
 ```
+
+## An RBI sig types a source attribute and singleton method
+
+```rbi
+class Counter
+  sig { returns(Integer) }
+  def count; end
+
+  class << self
+    sig { returns(Integer) }
+    def make; end
+  end
+end
+```
+
+```ruby
+class Counter
+  def initialize = @count = 0
+  attr_reader :count
+  def self.make = new
+end
+```
+
+### result
+
+```rbs
+class Counter
+  def initialize: -> void
+  def count: -> Integer
+  def self.make: -> Integer
+end
+```
