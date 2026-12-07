@@ -8620,6 +8620,93 @@ fn read_in_another_file_keeps_columns_a_macro_does_not_replace() {
     assert_eq!(added("typed"), added("total"), "{with}\n{without}");
 }
 
+/// A project where `Viewer#show` runs `body`; `Catalog#items` is defined in another file, so a
+/// call on it waits for the merge.
+fn waiting_block_viewer(body: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("a_catalog.rb"),
+        concat!(
+            "class Catalog\n",
+            "  def items = load_items.map(&:to_s)\n",
+            "  def load_items = [1, 2]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("b_viewer.rb"),
+        format!("class Viewer\n  def keep(list) = list\n  def show\n    {body}\n  end\nend\n"),
+    )
+    .expect("failed to write source");
+    dir
+}
+
+// A block call whose receiver waits for another file is walked once when it is an argument,
+// as when it is a statement. The argument form adds only the `keep` call.
+#[test]
+fn coverage_walks_a_block_in_an_argument_on_a_waiting_receiver() {
+    let in_argument = waiting_block_viewer("keep(Catalog.new.items.reject { |item| item.empty? })");
+    let as_statement = waiting_block_viewer("Catalog.new.items.reject { |item| item.empty? }");
+    let (argument, statement) = (
+        project_coverage_by_kind(in_argument.path()),
+        project_coverage_by_kind(as_statement.path()),
+    );
+    let total = |report: &serde_json::Value, kind: &str| report[kind]["total"].as_u64().unwrap();
+    assert_eq!(
+        total(&argument, "method_call"),
+        total(&statement, "method_call") + 1,
+        "{argument}\n{statement}"
+    );
+    assert_eq!(
+        total(&argument, "value"),
+        total(&statement, "value"),
+        "{argument}\n{statement}"
+    );
+}
+
+// A call inside such a block is checked like a call in a statement's block.
+#[test]
+fn diagnostics_check_a_block_in_an_argument_on_a_waiting_receiver() {
+    for body in [
+        "Catalog.new.items.reject { |item| 1.nope }",
+        "keep(Catalog.new.items.reject { |item| 1.nope })",
+        "keep(keep(Catalog.new.items.select { |item| item }.reject { |item| 1.nope }))",
+    ] {
+        let stdout = diagnostics_for_target(waiting_block_viewer(body).path());
+        assert_eq!(
+            diagnostic_method_names(&stdout),
+            ["nope"],
+            "{body}: {stdout}"
+        );
+    }
+}
+
+// Known issue: a parameter of a block on an unknown receiver is `nil` unless it is a plain name
+// (`|item|`), so the call on it is reported. It should be `untyped`, with no diagnostic.
+#[test]
+fn known_issue_block_parameters_on_an_unknown_receiver_are_nil() {
+    for block in [
+        "select { _1.name }",
+        "select { |item,| item.name }",
+        "select { |item, *rest| item.name }",
+        "select { |item, count = 1| item.name }",
+        "map { |item, strict: true| item.name }",
+    ] {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        fs::write(
+            dir.path().join("viewer.rb"),
+            format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
+        )
+        .expect("failed to write source");
+        let stdout = diagnostics_for_target(dir.path());
+        assert!(
+            stdout.contains("Method `name` not found for `NilClass`"),
+            "known issue fixed; expect no diagnostic for `{block}`: {stdout}"
+        );
+    }
+}
+
 // `Stat.new.prefs || {}` reads a column that the model serializes. A self call to that method
 // waits for the read to resolve instead of taking `untyped`.
 #[test]
@@ -8871,37 +8958,21 @@ fn known_issue_inherited_query_read_from_another_file_returns_the_base_class() {
     );
 }
 
-// Known issue: a block in an argument of a call whose receiver waits for another file is not
-// walked, so its calls are not reference sites. The argument form should add only the `keep`
-// call to what the statement form counts.
+// Known issue: a block call whose receiver waits for another file gets no walk outside the
+// receiver chain and arguments of a statement call, so its calls are not reference sites. An
+// assignment of the call should count the calls the statement form counts.
 #[test]
-fn known_issue_coverage_skips_a_block_in_an_argument_on_a_waiting_receiver() {
-    let catalog = concat!(
-        "class Catalog\n",
-        "  def items = load_items.map(&:to_s)\n",
-        "  def load_items = [1, 2]\n",
-        "end\n",
-    );
-    let viewer = |body: &str| {
-        let dir = tempfile::tempdir().expect("failed to create tempdir");
-        fs::write(dir.path().join("a_catalog.rb"), catalog).expect("failed to write source");
-        fs::write(
-            dir.path().join("b_viewer.rb"),
-            format!("class Viewer\n  def keep(list) = list\n  def show\n    {body}\n  end\nend\n"),
-        )
-        .expect("failed to write source");
-        dir
-    };
-    let in_argument = viewer("keep(Catalog.new.items.reject { |item| item.empty? })");
-    let as_statement = viewer("Catalog.new.items.reject { |item| item.empty? }");
-    let (argument, statement) = (
-        project_coverage_by_kind(in_argument.path()),
+fn known_issue_coverage_skips_a_block_on_a_waiting_receiver_in_an_assignment() {
+    let assigned = waiting_block_viewer("x = Catalog.new.items.reject { |item| item.empty? }");
+    let as_statement = waiting_block_viewer("Catalog.new.items.reject { |item| item.empty? }");
+    let (assignment, statement) = (
+        project_coverage_by_kind(assigned.path()),
         project_coverage_by_kind(as_statement.path()),
     );
     assert!(
-        argument["method_call"]["total"].as_u64().unwrap()
-            < statement["method_call"]["total"].as_u64().unwrap() + 1,
-        "known issue fixed; expect the statement's count plus one: {argument}\n{statement}"
+        assignment["method_call"]["total"].as_u64().unwrap()
+            < statement["method_call"]["total"].as_u64().unwrap(),
+        "known issue fixed; expect the statement's count: {assignment}\n{statement}"
     );
 }
 
