@@ -2060,9 +2060,9 @@ fn known_issue_reader_inherited_from_an_active_model_class_is_missing() {
         "  end\n",
         "end\n",
     );
-    // Known issue: `ActiveModel::EachValidator` has no definition here, so `options` may be
-    // inherited (`ActiveModel::Validator#options`). A superclass under another undefined
-    // namespace is not reported.
+    // Known issue: outside Rails mode `ActiveModel::EachValidator` has no definition, so
+    // `options` may be inherited (`ActiveModel::Validator#options`). A superclass under another
+    // undefined namespace is not reported. Rails mode declares the validator API.
     for compact in [false, true] {
         let missing = missing_methods_in(source, compact);
         assert_eq!(
