@@ -291,6 +291,13 @@ impl<'a> InferenceEngine<'a> {
                 macro_forwarding::forwarded_macro_params(&def_node, &param_infos),
             );
         }
+        self.collect_method_body_surface(
+            class_name,
+            &method_name,
+            is_singleton,
+            &def_node,
+            parse_result,
+        );
 
         // Record hand-written bare ivar readers (no args, body is just reading a single `@ivar`) into the cold set. This is so they qualify for the pure-reader exception in self fact narrowing; it doesn't participate in render's return type resolution (independent of the attr_ivar channel).
         self.record_self_writes(class_name, &method_name, is_singleton, &def_node);
@@ -725,10 +732,7 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
-        let mut last_is_ivar_assign = false;
-        if let Some(body) = def_node.body() {
-            last_is_ivar_assign = Self::last_statement_is_ivar_assign(&body);
-        }
+        let body = def_node.body();
         let mut convention_facts = crate::registry::ConventionFacts {
             is_abstract: !is_singleton
                 && def_node
@@ -755,13 +759,21 @@ impl<'a> InferenceEngine<'a> {
                 class_name,
                 &method_name,
                 &return_type,
-                last_is_ivar_assign,
+                body.as_ref(),
+                parse_result,
             ) {
                 return_type = Type::Void;
             } else {
-                // A deferred return may still resolve to a type, so the rule waits for it.
-                convention_facts.void_when_unknown = Self::return_waits_on_call(&return_type)
-                    && self.is_void_when_unknown_by_name(class_name, &method_name);
+                // A deferred return may still resolve to a type, so the rule waits for it. A
+                // union with an `untyped` member renders as `untyped` and is decided there too.
+                convention_facts.void_when_unknown = (Self::return_waits_on_call(&return_type)
+                    || return_type.has_untyped_member())
+                    && self.is_void_when_unknown(
+                        class_name,
+                        &method_name,
+                        body.as_ref(),
+                        parse_result,
+                    );
             }
         }
 

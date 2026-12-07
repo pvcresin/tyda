@@ -257,6 +257,19 @@ impl Plugin for ActiveRecord {
     fn class_body_method_names(&self) -> &'static [&'static str] {
         CLASS_BODY_METHODS
     }
+
+    fn class_body_methods_keeping_accessors(&self) -> &'static [&'static str] {
+        // `scope` defines a class method; the others decorate an existing attribute or define
+        // methods under other names (`regenerate_token`).
+        &[
+            "scope",
+            "connects_to",
+            "encrypts",
+            "normalizes",
+            "generates_token_for",
+            "has_secure_token",
+        ]
+    }
 }
 
 pub(in crate::inference) fn synthetic_method_return(
@@ -331,7 +344,14 @@ fn instance_method_return(receiver_type: &Type, method_name: &str) -> Option<Typ
         | "marked_for_destruction?"
         | "readonly?"
         | "has_changes_to_save?"
-        | "saved_changes?" => Some(Type::Bool),
+        | "saved_changes?"
+        | "has_attribute?"
+        | "attribute_present?"
+        | "pluralize_table_names"
+        | "store_full_sti_class"
+        | "record_timestamps" => Some(Type::Bool),
+        "table_name_prefix" | "table_name_suffix" | "attribute_for_inspect" => Some(Type::String),
+        "attribute_names" | "accessed_fields" => Some(Type::Array(Some(Box::new(Type::String)))),
         "destroy" | "destroy!" | "delete" | "reload" | "lock!" | "increment" | "decrement"
         | "increment!" | "decrement!" | "toggle" | "tap_reload" => Some(receiver_type.clone()),
         "assign_attributes" | "attributes=" => Some(Type::Nil),
@@ -349,6 +369,13 @@ fn instance_method_return(receiver_type: &Type, method_name: &str) -> Option<Typ
         | "transaction"
         | "read_attribute"
         | "write_attribute"
+        | "read_attribute_before_type_cast"
+        | "attribute_before_type_cast"
+        | "attribute_in_database"
+        | "column_for_attribute"
+        | "lock_optimistically"
+        | "partial_updates"
+        | "partial_inserts"
         | "[]"
         | "[]="
         | "logger"
@@ -588,6 +615,18 @@ impl<'a> InferenceEngine<'a> {
         if self.is_active_record_model_class(class_name) {
             // A coder without a declared type decodes values the writes here do not show.
             let attr_ivar = (!ty_is_unknown).then(|| format!("@{attr_name}"));
+            // The accessors replace the generated ones. Those can be copies from another
+            // registry, where a change in place is not a fact of this file.
+            self.registry
+                .remove_generated_accessors(class_name, &attr_name);
+            // A `def` of the same name reaches the accessor with `super`.
+            self.registry.record_generated_module_methods(
+                class_name,
+                vec![
+                    ((Sym::new(&attr_name), false), ty.clone()),
+                    ((Sym::new(format!("{attr_name}=")), false), ty.clone()),
+                ],
+            );
             self.register_typed_attribute_accessors_inner(
                 class_name, &attr_name, ty, loc, attr_ivar, true,
             );

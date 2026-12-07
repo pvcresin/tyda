@@ -2107,16 +2107,59 @@ fn source_case_equality_overrides_in_root(root: &Node<'_>) -> SourceCaseEquality
     scan.overrides
 }
 
-/// The classes and modules a source declares under a namespace (`Core::Ctx` from
+/// Class and module names declared under another one (`Core::Ctx` from
 /// `module Core; class Ctx`). A top-level name needs no entry: a file analyzed alone keeps it
 /// as written, which is already the full name.
-/// Class and module names declared under another one (`Core::Ctx`). The preload reads every
-/// file, so this follows the declaration lines and their indentation instead of parsing:
-/// a declaration's parent is the nearest less-indented one above it.
 pub fn source_nested_namespaces(source: &str) -> Vec<String> {
-    // (indent, name); `None` marks `class << self`, whose body declares nothing visible.
-    let mut open: Vec<(usize, Option<String>)> = Vec::new();
     let mut names = Vec::new();
+    scan_declaration_lines(source, |line| {
+        if let DeclarationLine::Declared(name) = line
+            && name.contains("::")
+        {
+            names.push(name.to_string());
+        }
+    });
+    names
+}
+
+/// The classes and modules whose `class` / `module` bodies a source has.
+fn source_class_bodies(source: &str) -> rustc_hash::FxHashSet<String> {
+    let mut names = rustc_hash::FxHashSet::default();
+    scan_declaration_lines(source, |line| {
+        if let DeclarationLine::Declared(name) = line {
+            names.insert(name.to_string());
+        }
+    });
+    names
+}
+
+/// A line as `scan_declaration_lines` reads it.
+enum DeclarationLine<'l> {
+    /// A `class` / `module` line, with the full name it declares.
+    Declared(&'l str),
+    /// A line of a class or module body, trimmed, with the class or module it is written in
+    /// (`None` in `class << obj`). Lines of method bodies and of blocks, Hashes, Arrays, and
+    /// argument lists that span lines are not body lines.
+    Body(Option<&'l str>, &'l str),
+    /// A line of a method body, trimmed, with the method's name. A `def` line is the first
+    /// line of its body.
+    MethodBody(&'l str, &'l str),
+}
+
+/// A declaration `scan_declaration_lines` has seen open and not yet closed.
+enum OpenDeclaration {
+    /// A class or module; `None` for `class << obj`, whose body declares nothing visible.
+    Namespace(Option<String>),
+    /// A method body, or (`block`) a block, Hash, Array, or argument list that later lines
+    /// continue, with the name of the method it is written in.
+    Code { method: Option<String>, block: bool },
+}
+
+/// Follows the declaration lines of a source and their indentation instead of parsing, since
+/// the preload reads every file: a declaration's parent is the nearest less-indented one
+/// above it, and an `end` closes the declaration at its indentation.
+fn scan_declaration_lines(source: &str, mut visit: impl FnMut(DeclarationLine<'_>)) {
+    let mut open: Vec<(usize, OpenDeclaration)> = Vec::new();
     let mut heredoc_end: Option<String> = None;
     for line in source.lines() {
         let trimmed = line.trim_start();
@@ -2126,93 +2169,578 @@ pub fn source_nested_namespaces(source: &str) -> Vec<String> {
             }
             continue;
         }
-        let first = trimmed.as_bytes().first().copied();
-        if first == Some(b'#') {
+        let Some(&first) = trimmed.as_bytes().first() else {
+            continue;
+        };
+        if first == b'#' {
             continue;
         }
         heredoc_end = heredoc_terminator(line);
-        if !matches!(first, Some(b'c' | b'm' | b'e')) {
-            continue;
-        }
         let indent = line.len() - trimmed.len();
         // `end` closes the innermost declaration at its indentation, and any deeper one whose
         // `end` the scan missed.
-        if first == Some(b'e') {
-            if !open.is_empty()
-                && (trimmed == "end"
-                    || trimmed.starts_with("end ")
-                    || trimmed.starts_with("end;")
-                    || trimmed.starts_with("end."))
+        if first == b'e'
+            && (trimmed == "end"
+                || trimmed.starts_with("end ")
+                || trimmed.starts_with("end;")
+                || trimmed.starts_with("end."))
+        {
+            while open
+                .last()
+                .is_some_and(|(open_indent, _)| *open_indent > indent)
             {
-                while open
-                    .last()
-                    .is_some_and(|(open_indent, _)| *open_indent > indent)
-                {
-                    open.pop();
-                }
-                if open
-                    .last()
-                    .is_some_and(|(open_indent, _)| *open_indent == indent)
-                {
-                    open.pop();
-                }
+                open.pop();
+            }
+            if open
+                .last()
+                .is_some_and(|(open_indent, _)| *open_indent == indent)
+            {
+                open.pop();
             }
             continue;
         }
-        let Some(rest) = trimmed
+        // `})`, `]`, or `end)` closes code open at its indentation or deeper, but no
+        // declaration. A bracket indented under its opening line's arguments closes the
+        // innermost block.
+        let bracket = matches!(first, b'}' | b')' | b']');
+        if bracket
+            || (first == b'e'
+                && trimmed.starts_with("end")
+                && !trimmed[3..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            let depth = open.len();
+            while open.last().is_some_and(|(open_indent, open)| {
+                *open_indent >= indent && matches!(open, OpenDeclaration::Code { .. })
+            }) {
+                open.pop();
+            }
+            if bracket
+                && open.len() == depth
+                && matches!(
+                    open.last(),
+                    Some((_, OpenDeclaration::Code { block: true, .. }))
+                )
+            {
+                open.pop();
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed
             .strip_prefix("class ")
             .or_else(|| trimmed.strip_prefix("module "))
-        else {
-            continue;
-        };
-        // A declaration still open at the same indentation is the parent: its `end` has not
-        // come yet (`class Account` directly above `class Call`, as some generated code writes).
-        while open
-            .last()
-            .is_some_and(|(open_indent, _)| *open_indent > indent)
         {
-            open.pop();
-        }
-        let rest = rest.trim_start();
-        if rest.starts_with("<<") {
-            open.push((indent, None));
-            continue;
-        }
-        let written: &str = rest
-            .split(|c: char| c.is_whitespace() || c == ';' || c == '<' || c == '(')
-            .next()
-            .unwrap_or_default();
-        if written.is_empty()
-            || !written
-                .trim_start_matches("::")
-                .starts_with(|c: char| c.is_ascii_uppercase())
-        {
-            continue;
-        }
-        let outer = match open.last() {
-            Some((_, Some(outer))) => Some(outer.as_str()),
-            Some((_, None)) => {
-                open.push((indent, None));
+            // A declaration still open at the same indentation is the parent: its `end` has
+            // not come yet (`class Account` directly above `class Call`, as some generated
+            // code writes). Code open there has ended.
+            while open.last().is_some_and(|(open_indent, open)| {
+                *open_indent > indent
+                    || (*open_indent == indent && matches!(open, OpenDeclaration::Code { .. }))
+            }) {
+                open.pop();
+            }
+            let rest = rest.trim_start();
+            if rest.starts_with("<<") {
+                open.push((indent, OpenDeclaration::Namespace(None)));
                 continue;
             }
-            None => None,
-        };
-        let name = match (written.strip_prefix("::"), outer) {
-            (Some(absolute), _) => absolute.to_string(),
-            (None, Some(outer)) => crate::sym::join_scope(outer, written),
-            (None, None) => written.to_string(),
-        };
-        if name.contains("::") {
-            names.push(name.clone());
+            let written: &str = rest
+                .split(|c: char| c.is_whitespace() || c == ';' || c == '<' || c == '(')
+                .next()
+                .unwrap_or_default();
+            if written.is_empty()
+                || !written
+                    .trim_start_matches("::")
+                    .starts_with(|c: char| c.is_ascii_uppercase())
+            {
+                continue;
+            }
+            let outer = open.iter().rev().find_map(|(_, open)| match open {
+                OpenDeclaration::Namespace(name) => Some(name.as_deref()),
+                OpenDeclaration::Code { .. } => None,
+            });
+            let outer = match outer {
+                Some(Some(outer)) => Some(outer),
+                Some(None) => {
+                    open.push((indent, OpenDeclaration::Namespace(None)));
+                    continue;
+                }
+                None => None,
+            };
+            let name = match (written.strip_prefix("::"), outer) {
+                (Some(absolute), _) => absolute.to_string(),
+                (None, Some(outer)) => crate::sym::join_scope(outer, written),
+                (None, None) => written.to_string(),
+            };
+            visit(DeclarationLine::Declared(&name));
+            // `module Bundler; end` is closed on its own line.
+            let closed = rest.trim_end().ends_with(" end") || rest.trim_end().ends_with(";end");
+            if !closed {
+                open.push((indent, OpenDeclaration::Namespace(Some(name))));
+            }
+            continue;
         }
-        // `module Bundler; end` is closed on its own line.
-        let closed = rest.trim_end().ends_with(" end") || rest.trim_end().ends_with(";end");
-        if !closed {
-            open.push((indent, Some(name)));
+        let def = strip_visibility_prefix(trimmed).strip_prefix("def ");
+        let enclosing = match open.last() {
+            Some((_, OpenDeclaration::Namespace(owner))) => {
+                visit(DeclarationLine::Body(owner.as_deref(), trimmed));
+                None
+            }
+            Some((_, OpenDeclaration::Code { method, .. })) => method.as_deref(),
+            None => continue,
+        };
+        let method = match def {
+            Some(def) => {
+                let def = def.trim_start();
+                method_name_prefix(def.strip_prefix("self.").unwrap_or(def), true)
+            }
+            None => enclosing,
+        };
+        if let Some(method) = method {
+            visit(DeclarationLine::MethodBody(method, trimmed));
+        }
+        let opens_code = match def {
+            Some(def) => def_has_end_line(def),
+            None => line_opens_code(trimmed),
+        };
+        if opens_code {
+            let method = method.map(str::to_string);
+            let block = def.is_none();
+            open.push((indent, OpenDeclaration::Code { method, block }));
+        } else if matches!(
+            open.last(),
+            Some((_, OpenDeclaration::Code { block: true, .. }))
+        ) && closes_open_bracket(trimmed)
+        {
+            // The last line of an argument list (`  'timeout')`).
+            open.pop();
         }
     }
-    names
 }
+
+/// Whether a line closes more brackets than it opens, outside String literals.
+fn closes_open_bracket(line: &str) -> bool {
+    let mut depth = 0isize;
+    let mut quote = None;
+    for byte in line.bytes() {
+        match (quote, byte) {
+            (Some(open), _) if byte == open => quote = None,
+            (Some(_), _) => {}
+            (None, b'\'' | b'"') => quote = Some(byte),
+            (None, b'#') => break,
+            (None, b'(' | b'[' | b'{') => depth += 1,
+            (None, b')' | b']' | b'}') => depth -= 1,
+            _ => {}
+        }
+    }
+    depth < 0
+}
+
+/// Whether a line ends by opening a block, Hash, Array, or argument list that the next lines
+/// continue (`scope :recent, lambda {`, `included do |base|`).
+fn line_opens_code(line: &str) -> bool {
+    let line = line.trim_end();
+    if line.ends_with(['{', '[', '(']) || line == "do" || line.ends_with(" do") {
+        return true;
+    }
+    // Block parameters: `do |record|`, `{ |record|`.
+    line.ends_with('|')
+        && line[..line.len() - 1].rfind('|').is_some_and(|start| {
+            let before = line[..start].trim_end();
+            before.ends_with(" do") || before.ends_with('{')
+        })
+}
+
+/// `private def name` defines `name` as `def name` does.
+fn strip_visibility_prefix(line: &str) -> &str {
+    ["private ", "protected ", "public "]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .map_or(line, str::trim_start)
+}
+
+/// Whether the rest of a `def` line opens a body that a later `end` line closes: not an
+/// endless `def name = value` nor a one-line `def name; end`.
+fn def_has_end_line(def: &str) -> bool {
+    let def = def.trim_end();
+    if def.ends_with(" end") || def.ends_with(";end") {
+        return false;
+    }
+    let name_end = def
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(def.len());
+    let mut rest = &def[name_end..];
+    if rest.starts_with('(') {
+        let mut depth = 0usize;
+        let close = rest.char_indices().find_map(|(index, c)| {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(index);
+                    }
+                }
+                _ => {}
+            }
+            None
+        });
+        let Some(close) = close else {
+            return true;
+        };
+        rest = &rest[close + 1..];
+    }
+    let rest = rest.trim_start();
+    !(rest == "=" || rest.starts_with("= "))
+}
+
+/// Reader names each class body may define over a column accessor by a class-body call with
+/// literal names (`serialize :settings`, `mount_uploader :avatar`). Only what the model's own
+/// file also applies counts, so that a read from another file ends as a read there does:
+/// - A `def` or `alias` does not count; a read in the model's file keeps the column for most
+///   of them, and a waiting read loses the call's arguments and block parameters.
+/// - Calls known to only read the attributes they name (`validates :name`, callbacks, `scope`)
+///   do not count.
+/// - A macro Tyda does not know counts only when a method of its name in the same file calls
+///   one that defines methods; the model's file does not see a macro from another file.
+///
+/// A name here that defines nothing only makes another file wait for the merged definition.
+/// Writers and predicates are left out: an assignment's value is its right-hand side whatever
+/// the writer does, and a read of a column predicate takes the generated one in the model's
+/// file too.
+#[derive(Debug, Default)]
+pub struct AccessorOverrides {
+    /// Names by class.
+    pub names: Vec<(String, Vec<String>)>,
+}
+
+impl AccessorOverrides {
+    pub fn of(source: &str) -> Self {
+        let mut scan = AccessorOverrideScan::default();
+        scan_declaration_lines(source, |line| scan.read(&line));
+        scan.finish()
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.names.extend(other.names);
+    }
+}
+
+#[derive(Default)]
+struct AccessorOverrideScan {
+    names: Vec<(String, Vec<String>)>,
+    /// Names passed to a macro Tyda does not know, as (macro, class, names).
+    macro_names: Vec<(String, String, Vec<String>)>,
+    /// Methods whose body calls one that defines methods (`define_method`, `attr_reader`).
+    defining_methods: Vec<String>,
+    /// The call whose literal names continue on the next line (`attr_accessor :a,\n :b`),
+    /// with the macro Tyda does not know it calls.
+    continued: Option<Option<String>>,
+    /// A `delegate` call whose options may continue on the next lines.
+    delegate: Option<PendingDelegate>,
+}
+
+/// The names and argument text of a `delegate` call, read in full before naming the methods
+/// it defines.
+struct PendingDelegate {
+    owner: String,
+    names: Vec<String>,
+    arguments: String,
+}
+
+impl PendingDelegate {
+    /// The methods the call defines: the names, with the `prefix:` option applied
+    /// (`prefix: true` takes the `to:` target). A prefix or target that is not a literal
+    /// name leaves no name known.
+    fn defined_names(mut self) -> Vec<String> {
+        // A `:key => value` option is not a name.
+        let arguments = &self.arguments;
+        self.names.retain(|name| {
+            ![format!(":{name} =>"), format!(":{name}=>")]
+                .iter()
+                .any(|key| arguments.contains(key.as_str()))
+        });
+        let prefix = match keyword_option(&self.arguments, "prefix") {
+            None | Some("false" | "nil") => return self.names,
+            Some("true") => keyword_option(&self.arguments, "to").and_then(literal_name),
+            Some(value) => literal_name(value),
+        };
+        let Some(prefix) = prefix else {
+            return Vec::new();
+        };
+        self.names
+            .into_iter()
+            .map(|name| format!("{prefix}_{name}"))
+            .collect()
+    }
+}
+
+/// The value text of a keyword option (`key: value` or `:key => value`) in call arguments.
+fn keyword_option<'t>(arguments: &'t str, key: &str) -> Option<&'t str> {
+    let mut rest = arguments;
+    while let Some(at) = rest.find(key) {
+        let before = rest[..at].chars().next_back();
+        let after = &rest[at + key.len()..];
+        rest = after;
+        let value = if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            None
+        } else if let Some(value) = after.strip_prefix(':') {
+            (before != Some(':')).then_some(value)
+        } else if before == Some(':') {
+            after.trim_start().strip_prefix("=>")
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            let value = value.trim_start();
+            let end = value.find([',', ')']).unwrap_or(value.len());
+            return Some(value[..end].trim_end());
+        }
+    }
+    None
+}
+
+/// The method name a literal Symbol or String option value names.
+fn literal_name(value: &str) -> Option<&str> {
+    let name = match value.strip_prefix(':') {
+        Some(symbol) => symbol,
+        None => value
+            .strip_prefix(['"', '\''])
+            .and_then(|quoted| quoted.strip_suffix(['"', '\'']))?,
+    };
+    (method_name_prefix(name, false) == Some(name)).then_some(name)
+}
+
+impl AccessorOverrideScan {
+    /// The names by class, with those of macros this file defines with a method definer.
+    fn finish(mut self) -> AccessorOverrides {
+        if let Some(delegate) = self.delegate.take() {
+            let owner = delegate.owner.clone();
+            self.add_names(&owner, delegate.defined_names());
+        }
+        let defining = self.defining_methods;
+        let mut names = self.names;
+        names.extend(
+            self.macro_names
+                .into_iter()
+                .filter(|(callee, _, _)| defining.contains(callee))
+                .map(|(_, class, names)| (class, names)),
+        );
+        AccessorOverrides { names }
+    }
+
+    fn read(&mut self, line: &DeclarationLine<'_>) {
+        if let Some(mut delegate) = self.delegate.take() {
+            if let DeclarationLine::Body(Some(owner), text) = *line
+                && owner == delegate.owner
+            {
+                literal_name_args(text.trim_start(), &mut delegate.names);
+                delegate.arguments.push(' ');
+                delegate.arguments.push_str(text);
+                if text.trim_end().ends_with(',') {
+                    self.delegate = Some(delegate);
+                } else {
+                    let owner = delegate.owner.clone();
+                    self.add_names(&owner, delegate.defined_names());
+                }
+                return;
+            }
+            let owner = delegate.owner.clone();
+            self.add_names(&owner, delegate.defined_names());
+        }
+        let (owner, line) = match *line {
+            DeclarationLine::Body(Some(owner), line) => (owner, line),
+            DeclarationLine::MethodBody(method, line) => {
+                self.continued = None;
+                if self.defining_methods.last().map(String::as_str) != Some(method)
+                    && calls_method_definer(line)
+                {
+                    self.defining_methods.push(method.to_string());
+                }
+                return;
+            }
+            _ => {
+                self.continued = None;
+                return;
+            }
+        };
+        if let Some(arguments) = delegate_arguments(line) {
+            self.continued = None;
+            let mut names = Vec::new();
+            literal_name_args(arguments, &mut names);
+            let delegate = PendingDelegate {
+                owner: owner.to_string(),
+                names,
+                arguments: arguments.to_string(),
+            };
+            if line.trim_end().ends_with(',') {
+                self.delegate = Some(delegate);
+            } else {
+                self.add_names(owner, delegate.defined_names());
+            }
+            return;
+        }
+        let mut names = Vec::new();
+        let (continues, unknown) = match self.continued.take() {
+            Some(unknown) if line.starts_with([':', '"', '\'']) => {
+                (literal_name_args(line, &mut names), unknown)
+            }
+            _ => match accessor_names_of_body_line(line, &mut names) {
+                Some((continues, unknown)) => (continues, unknown.map(str::to_string)),
+                None => (false, None),
+            },
+        };
+        match &unknown {
+            Some(callee) => {
+                names.retain(|name| !name.ends_with(['=', '?']));
+                if !names.is_empty() {
+                    self.macro_names
+                        .push((callee.clone(), owner.to_string(), names));
+                }
+            }
+            None => self.add_names(owner, names),
+        }
+        if continues {
+            self.continued = Some(unknown);
+        }
+    }
+
+    fn add_names(&mut self, owner: &str, mut names: Vec<String>) {
+        names.retain(|name| !name.ends_with(['=', '?']));
+        if names.is_empty() {
+            return;
+        }
+        match self.names.last_mut() {
+            Some((class, class_names)) if class == owner => class_names.extend(names),
+            _ => self.names.push((owner.to_string(), names)),
+        }
+    }
+}
+
+/// The argument text of an ActiveSupport `delegate` call line.
+fn delegate_arguments(line: &str) -> Option<&str> {
+    let args = strip_visibility_prefix(line).strip_prefix("delegate")?;
+    let args = args.strip_prefix('(').or_else(|| args.strip_prefix(' '))?;
+    Some(args.trim_start())
+}
+
+/// Whether a method body line calls one that defines methods, as a Ruby call
+/// (`define_method`, `attr_reader`) or a library macro (`serialize`).
+fn calls_method_definer(line: &str) -> bool {
+    line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| word.len() >= 4 && crate::inference::defines_methods(word))
+}
+
+/// The accessor names one class-body line may define. Returns, for a line that may define
+/// any, whether its literal names continue on the next line and the macro Tyda does not know
+/// it calls.
+fn accessor_names_of_body_line<'l>(
+    line: &'l str,
+    names: &mut Vec<String>,
+) -> Option<(bool, Option<&'l str>)> {
+    let line = strip_visibility_prefix(line);
+    let callee = identifier_prefix(line)?;
+    let args = &line[callee.len()..];
+    let args = match args.strip_prefix('(') {
+        Some(args) => args,
+        None if args.starts_with(' ') => args,
+        None => return None,
+    };
+    if matches!(callee, "def" | "alias" | "alias_method") || RUBY_KEYWORDS.contains(&callee) {
+        return None;
+    }
+    let unknown = match crate::inference::class_body_accessor_call(callee) {
+        crate::inference::AccessorCall::Keeps => return None,
+        crate::inference::AccessorCall::Defines => None,
+        crate::inference::AccessorCall::Unknown => Some(callee),
+    };
+    let args = args.trim_start();
+    // `enum status: { ... }` names the attribute with a keyword whose value lists more.
+    if let Some(key) = identifier_prefix(args)
+        && let Some(value) = args[key.len()..].strip_prefix(':')
+    {
+        if value.trim_start().starts_with(['{', '[']) {
+            names.push(key.to_string());
+        }
+        return Some((false, unknown));
+    }
+    let continues = literal_name_args(args, names);
+    match callee {
+        // `alias_attribute :new, :old` defines only the new name.
+        "alias_attribute" => names.truncate(1),
+        // `store_accessor :store, :key` defines the keys and keeps the store's accessor.
+        "store_accessor" if !names.is_empty() => {
+            names.remove(0);
+        }
+        _ => {}
+    }
+    Some((continues, unknown))
+}
+
+/// Collects the leading literal Symbol and String arguments (`:a, "b"`). Returns whether the
+/// list ends the line with a comma.
+fn literal_name_args(args: &str, names: &mut Vec<String>) -> bool {
+    let mut rest = args;
+    loop {
+        let name = if let Some(symbol) = rest.strip_prefix(':') {
+            let Some(name) = method_name_prefix(symbol, false) else {
+                return false;
+            };
+            rest = &symbol[name.len()..];
+            name
+        } else if let Some(quote) = rest.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            let quoted = &rest[1..];
+            let Some(end) = quoted.find(quote) else {
+                return false;
+            };
+            rest = &quoted[end + 1..];
+            &quoted[..end]
+        } else {
+            return false;
+        };
+        // A String may hold anything (`where("name = ?")`); only a method name counts.
+        if method_name_prefix(name, true) == Some(name) {
+            names.push(name.to_string());
+        }
+        let Some(after_comma) = rest.trim_start().strip_prefix(',') else {
+            return false;
+        };
+        rest = after_comma.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+    }
+}
+
+/// A lowercase identifier at the start of `text`.
+fn identifier_prefix(text: &str) -> Option<&str> {
+    let end = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    let name = &text[..end];
+    name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        .then_some(name)
+}
+
+/// A method name at the start of `text`, with its `?` / `!` suffix, and with a writer's `=`
+/// when `writer` allows it (`name=(value)`, not `name = value`).
+fn method_name_prefix(text: &str, writer: bool) -> Option<&str> {
+    let name = identifier_prefix(text)?;
+    let rest = &text[name.len()..];
+    let suffix = match rest.as_bytes() {
+        [b'?' | b'!', ..] => 1,
+        [b'=', next, ..] if writer && !matches!(next, b'=' | b'~' | b'>' | b' ') => 1,
+        [b'='] if writer => 1,
+        _ => 0,
+    };
+    Some(&text[..name.len() + suffix])
+}
+
+/// Keywords that start a line like a call with arguments (`when :done`, `return :x`).
+const RUBY_KEYWORDS: &[&str] = &[
+    "and", "break", "case", "defined", "do", "else", "elsif", "ensure", "for", "if", "in", "next",
+    "not", "or", "redo", "rescue", "retry", "return", "super", "then", "undef", "unless", "until",
+    "when", "while", "yield",
+];
 
 /// The terminator of a heredoc that starts on this line (`<<~'END'`, `<<-SQL`, `<<EOS`).
 fn heredoc_terminator(line: &str) -> Option<String> {
@@ -2234,19 +2762,32 @@ fn heredoc_terminator(line: &str) -> Option<String> {
 pub struct SourceDeclarations {
     pub namespaces: Vec<String>,
     pub literal_hash_methods: Vec<(String, Vec<String>)>,
+    pub accessor_overrides: AccessorOverrides,
 }
 
 impl SourceDeclarations {
     pub fn of(source: &str) -> Self {
+        let mut namespaces = Vec::new();
+        let mut accessor_overrides = AccessorOverrideScan::default();
+        scan_declaration_lines(source, |line| {
+            if let DeclarationLine::Declared(name) = line
+                && name.contains("::")
+            {
+                namespaces.push(name.to_string());
+            }
+            accessor_overrides.read(&line);
+        });
         Self {
-            namespaces: source_nested_namespaces(source),
+            namespaces,
             literal_hash_methods: source_literal_hash_methods(source),
+            accessor_overrides: accessor_overrides.finish(),
         }
     }
 
     pub fn extend(&mut self, other: Self) {
         self.namespaces.extend(other.namespaces);
         self.literal_hash_methods.extend(other.literal_hash_methods);
+        self.accessor_overrides.extend(other.accessor_overrides);
     }
 }
 
@@ -3063,6 +3604,9 @@ fn build_engine_from_parse<'a>(
         match external_rbs_loading {
             ExternalRbsLoading::Preload => engine.pre_load_rbs(rbs_reg),
             ExternalRbsLoading::OnDemand => engine.set_external_rbs(rbs_reg),
+        }
+        if rbs_reg.has_source_accessor_overrides() {
+            engine.set_source_class_bodies(source_class_bodies(source));
         }
         timings.preload = preload_started.elapsed();
     }
@@ -4517,6 +5061,142 @@ end
                 "Tw::Account::Call::Inst",
                 "Tw::Next"
             ]
+        );
+    }
+
+    fn resolved_accessor_overrides(sources: &[&str]) -> Vec<String> {
+        let mut overrides = super::AccessorOverrides::default();
+        for source in sources {
+            overrides.extend(super::AccessorOverrides::of(source));
+        }
+        overrides
+            .names
+            .into_iter()
+            .flat_map(|(class, names)| names.into_iter().map(move |name| format!("{class}#{name}")))
+            .collect()
+    }
+
+    #[test]
+    fn accessor_overrides_reads_defining_calls_but_not_defs() {
+        let source = r#"
+class User < ApplicationRecord
+  validates :email, presence: true
+  before_save :normalize_name
+  scope :named, ->(name) { where(name: name) }
+  serialize :settings, type: Hash
+  enum status: { active: 0 }
+  attr_accessor :token,
+                "remember"
+  has_many :posts
+
+  def nickname = name
+  def avatar=(value); end
+  private def secret
+    where("email = ?", email)
+  end
+
+  def self.build(email)
+    new(email: email)
+  end
+
+  scope :recent, lambda {
+    order(:created_at)
+  }
+  scope :hanging, lambda { |name|
+                    where(name: name)
+                  }
+  serialize :after_hanging
+  safe_attributes(
+    'name',
+    'title')
+  serialize :after_arguments
+  alias enabled after_arguments
+  alias_method :disabled, :after_arguments
+  alias_attribute :login, :email
+  store_accessor :preferences, :theme
+  def enabled? = true
+end
+"#;
+        assert_eq!(
+            resolved_accessor_overrides(&[source]),
+            [
+                "User#settings",
+                "User#status",
+                "User#token",
+                "User#remember",
+                "User#posts",
+                "User#after_hanging",
+                "User#after_arguments",
+                "User#login",
+                "User#theme",
+            ]
+        );
+    }
+
+    #[test]
+    fn accessor_overrides_name_the_methods_a_delegate_defines() {
+        let source = r#"
+class Namespace < ApplicationRecord
+  delegate :name, :path, to: :owner, allow_nil: true, prefix: true
+  delegate :title, to: :route, prefix: :main
+  delegate :email, to: :user, prefix: false
+  delegate :plan,
+           :limit,
+           to: :settings,
+           prefix: "billing"
+  delegate :color, to: :theme
+  delegate :size, to: :@box, prefix: true
+  delegate :kind, to: :owner, prefix: method_prefix
+  delegate(:state,
+    :prefix => :ci, to: :pipeline)
+  delegate :stage, :prefix => :ci, :to => :pipeline
+  serialize :settings
+end
+"#;
+        assert_eq!(
+            resolved_accessor_overrides(&[source]),
+            [
+                "Namespace#owner_name",
+                "Namespace#owner_path",
+                "Namespace#main_title",
+                "Namespace#email",
+                "Namespace#billing_plan",
+                "Namespace#billing_limit",
+                "Namespace#color",
+                "Namespace#ci_state",
+                "Namespace#ci_stage",
+                "Namespace#settings",
+            ]
+        );
+    }
+
+    #[test]
+    fn accessor_overrides_counts_an_unknown_macro_only_when_its_file_defines_methods_with_it() {
+        let macros = r#"
+class TranslatedRecord < ApplicationRecord
+  def self.translates(*names)
+    names.each { |name| define_method(name) { read_translation(name) } }
+  end
+
+  def self.safe_attributes(*names)
+    @safe_attributes ||= []
+    @safe_attributes << names
+  end
+end
+"#;
+        let model = r#"
+class Article < TranslatedRecord
+  safe_attributes "title", "body"
+  translates :title,
+             :summary
+end
+"#;
+        assert!(resolved_accessor_overrides(&[model]).is_empty());
+        assert!(resolved_accessor_overrides(&[model, macros]).is_empty());
+        let one_file = format!("{macros}{model}");
+        assert_eq!(
+            resolved_accessor_overrides(&[&one_file]),
+            ["Article#title", "Article#summary"]
         );
     }
 

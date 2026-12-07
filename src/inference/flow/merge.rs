@@ -195,6 +195,7 @@ impl<'a> InferenceEngine<'a> {
             method_name: base.method_name.clone(),
             singleton_dispatch: base.singleton_dispatch,
             class_body_self: base.class_body_self,
+            in_block: base.in_block,
             method_context_singleton_dispatch: base.method_context_singleton_dispatch,
             yield_param_types: base.yield_param_types.clone(),
             current_block_param_name: base.current_block_param_name.clone(),
@@ -613,13 +614,33 @@ impl<'a> InferenceEngine<'a> {
         let mut merged = HashMap::new();
         for (name, then_ty) in then_scope.self_facts.iter() {
             if let Some(else_ty) = else_scope.self_facts.get(name) {
-                merged.insert(
-                    name.clone(),
-                    Self::merge_branch_types(then_ty.clone(), else_ty.clone()),
-                );
+                let merged_ty = if Self::is_projection_of(then_ty, else_ty) {
+                    else_ty.clone()
+                } else if Self::is_projection_of(else_ty, then_ty) {
+                    then_ty.clone()
+                } else {
+                    Self::merge_branch_types(then_ty.clone(), else_ty.clone())
+                };
+                merged.insert(name.clone(), merged_ty);
             }
         }
         Arc::new(merged)
+    }
+
+    /// Whether `ty` narrows `source` through projections, as a guard's fact narrows the read
+    /// it guarded (`x&.m` keeps `NonNilProjection(x)`). Joined with `source`, it adds nothing.
+    fn is_projection_of(ty: &Type, source: &Type) -> bool {
+        let mut current = ty;
+        while let Type::TruthyProjection(inner)
+        | Type::FalsyProjection(inner)
+        | Type::NonNilProjection(inner) = current
+        {
+            if **inner == *source {
+                return true;
+            }
+            current = inner;
+        }
+        false
     }
 
     fn merge_branch_self_override(

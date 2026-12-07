@@ -402,13 +402,42 @@ impl<'a> InferenceEngine<'a> {
             ) {
                 break 'no_recv result;
             }
-            let call = Type::MethodReturnRef(class_name.into(), method_name.clone().into());
+            let call = if scope.singleton_dispatch
+                && !self_overridden
+                && !scope.in_block
+                && self.instance_method_shadows_class_call(class_name, &method_name)
+            {
+                // A deferred self call is resolved without knowing it ran on the class object,
+                // so keep that in the receiver. A block may run on an instance instead
+                // (`after_create do ... end`), so it keeps the usual lookup.
+                Type::ReceiverMethodRef(
+                    Box::new(Type::Singleton(Sym::new(class_name))),
+                    Sym::new(&method_name),
+                )
+            } else {
+                Type::MethodReturnRef(class_name.into(), method_name.clone().into())
+            };
             match own_block_return {
                 Some(block) => Type::BlockCallRef(Box::new(call), Box::new(block)),
                 None => call,
             }
         };
         self.finish_self_call(&self_call, &method_name, result, &block_break_type)
+    }
+
+    /// Whether the class's instances answer `method_name` from the class's own ancestry (a
+    /// column reader, say), which a self call on the class object does not reach.
+    fn instance_method_shadows_class_call(&self, class_name: &str, method_name: &str) -> bool {
+        self.registry
+            .resolve_method_call_owners(class_name, method_name, false)
+            .first()
+            .is_some_and(|(owner, is_singleton)| {
+                !*is_singleton
+                    && !matches!(
+                        owner.as_str(),
+                        "Class" | "Module" | "Object" | "Kernel" | "BasicObject"
+                    )
+            })
     }
 
     /// Calls on implicit `self` with their own rules: macro templates, `define_method`, `proc` /
@@ -915,7 +944,14 @@ impl<'a> InferenceEngine<'a> {
 
             // Before giving up and deferring via MethodReturnRef, try the universal-method dispatch on the implicit self type.
             // Methods like to_s / ! / class / hash / object_id return a known shape regardless of which subclass `self` points to, so we can resolve them eagerly.
-            if call_node.block().is_none() {
+            // On an instance, a method only the class object has (`Module#name`) is not the answer:
+            // a later definition or an ancestor from another file answers it, so defer.
+            let class_object_only = matches!(
+                implicit_self_type,
+                Type::Class(self_class)
+                    if self.registry.method_only_on_class_object(self_class, method_name)
+            );
+            if call_node.block().is_none() && !class_object_only {
                 let direct =
                     self.resolve_method_on_call(implicit_self_type, method_name, &call_node);
                 // An `untyped` arm may only mean the callee waits on a later definition; defer so it resolves at the end.
@@ -979,7 +1015,13 @@ impl<'a> InferenceEngine<'a> {
         let call_node = node.as_call_node().expect("must be CallNode");
         let result = Self::include_optional_control_type(result, block_break_type);
         let result = self.dispatch_abstract_tail_call(implicit_self_type, method_name, result);
-        let result = Self::override_result_with_self_fact(scope, &call_node, method_name, result);
+        let result = Self::override_result_with_self_fact(
+            scope,
+            class_name,
+            &call_node,
+            method_name,
+            result,
+        );
         let original_result = result;
         let assignment_result = if self_overridden {
             None

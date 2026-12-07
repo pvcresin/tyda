@@ -436,3 +436,32 @@ class Fx::ServerError < Fx::Error
   def b: -> 1
 end
 ```
+
+## A class method self call reaches the inherited class method from another file
+
+### update
+
+### file: lib/base.rb
+
+```ruby
+class Base
+  def foo = 1
+  def self.foo = "s"
+end
+```
+
+```ruby
+class Child < Base
+  def self.baz = foo
+  def qux = foo
+end
+```
+
+### result
+
+```rbs
+class Child < Base
+  def self.baz: -> "s"
+  def qux: -> 1
+end
+```

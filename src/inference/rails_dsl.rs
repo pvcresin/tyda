@@ -3323,6 +3323,12 @@ impl<'a> InferenceEngine<'a> {
         preserve_explicit_methods: bool,
     ) {
         let is_virtual_attribute = attr_ivar.is_none();
+        // Accessors that yield to a `def` of the same name are also replaced by a later one.
+        let origin = if preserve_explicit_methods {
+            MethodOrigin::SourceDsl
+        } else {
+            MethodOrigin::RubySource
+        };
         let getter_is_explicit = preserve_explicit_methods
             && self
                 .registry
@@ -3343,7 +3349,7 @@ impl<'a> InferenceEngine<'a> {
                     raw_return_type: ty.clone(),
                     sorbet_modifier_comments: Vec::new(),
                     rbs_annotated: true,
-                    origin: MethodOrigin::RubySource,
+                    origin,
                     attr_ivar: attr_ivar.clone(),
                     is_singleton: false,
                     rbs_method_types: Default::default(),
@@ -3390,7 +3396,7 @@ impl<'a> InferenceEngine<'a> {
                     raw_return_type: ty,
                     sorbet_modifier_comments: Vec::new(),
                     rbs_annotated: true,
-                    origin: MethodOrigin::RubySource,
+                    origin,
                     attr_ivar,
                     is_singleton: false,
                     rbs_method_types: Default::default(),

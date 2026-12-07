@@ -18,7 +18,7 @@ impl TypeRegistry {
         &mut self,
         class_name: &str,
         macro_name: &str,
-        args: Vec<Sym>,
+        args: Vec<MacroArg>,
     ) {
         let entry = (Sym::new(macro_name), args);
         let cold = self.class_data_mut(class_name).cold_mut();
@@ -54,12 +54,9 @@ impl TypeRegistry {
                 else {
                     continue;
                 };
-                let replaced = self.names_replaced_by_source_macro(
-                    &owner,
-                    method,
-                    args.iter().map(Sym::as_str),
-                );
-                let mut names = args.clone();
+                let replaced =
+                    self.names_replaced_by_source_macro(class_name, &owner, method, args);
+                let mut names: Vec<Sym> = args.iter().map(|(name, _)| *name).collect();
                 names.extend(method.param_infos.iter().filter_map(
                     |param| match &param.default_type {
                         Some(Type::LiteralSymbol(name)) => Some(*name),

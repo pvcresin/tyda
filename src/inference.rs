@@ -60,6 +60,7 @@ pub(crate) mod hover;
 mod hover_snapshots;
 mod local_map;
 mod macro_forwarding;
+mod method_surface;
 mod method_tables;
 mod narrowing;
 mod node_guard;
@@ -88,7 +89,9 @@ use hover::{
 use local_map::LocalMap;
 use node_guard::InferNodeGuard;
 pub use node_guard::set_infer_node_fuel_budget;
-pub(crate) use plugins::builtin_plugin_manifests;
+pub(crate) use plugins::{
+    AccessorCall, builtin_plugin_manifests, class_body_accessor_call, defines_methods,
+};
 pub(crate) use scope::Scope;
 use scope::{CorrelatedWorlds, ExceptionEntry, merge_identical_scope_maps, union_jump_locals};
 use self_effects::{SelfFactEffect, SelfWriteSummaries, SelfWrites};
@@ -344,6 +347,18 @@ fn local_reader_fact_key(node: &Node<'_>) -> Option<String> {
     ))
 }
 
+/// `name` or `self.name` with no arguments or block: both read the same self method, so they
+/// share narrowing subjects and self facts.
+fn is_self_reader_call(call: &ruby_prism::CallNode<'_>) -> bool {
+    call.arguments().is_none()
+        && call.block().is_none()
+        && match call.receiver() {
+            None => true,
+            Some(Node::SelfNode { .. }) => call.call_operator_loc().is_some(),
+            Some(_) => false,
+        }
+}
+
 /// `recorded_breaks`: the scope holds this loop's `break` types, so statement-level ones are
 /// accounted for. `nexts_leave`: reaching the predicate again could end the loop.
 #[derive(Clone, Copy)]
@@ -435,6 +450,8 @@ struct ProcessedStatement {
     deferred_effect: Option<SelfFactEffect>,
     /// The statement's value, when processing inferred it.
     value: Option<Type>,
+    /// A reader whose value the statement's writer stored, with the type it reads.
+    stored_reader: Option<(String, Type)>,
 }
 
 struct IndexWriteKey<'n, 'pr> {
@@ -663,6 +680,11 @@ pub struct InferenceEngine<'a> {
     late_ivar_reads: FxHashSet<(String, String)>,
     external_rbs: Option<&'a TypeRegistry>,
     merged_external_classes: FxHashSet<String>,
+    /// The classes and modules whose bodies this source has, when another source may replace a
+    /// column accessor (see `forget_column_accessors_replaced_elsewhere`).
+    source_class_bodies: Option<FxHashSet<String>>,
+    /// Read when a method may be `void` by convention.
+    value_used_self_calls: std::cell::RefCell<Option<flow::ValueUsedSelfCalls>>,
     /// How many class declarations were merged in from stdlib or external RBS on demand. An
     /// inference that saw this change may resolve more when it runs again.
     class_loads: usize,

@@ -71,6 +71,8 @@ pub(crate) struct Scope {
     pub(super) singleton_dispatch: bool,
     /// The scope is a class body, where `self` is the class itself.
     pub(super) class_body_self: bool,
+    /// The scope is a block body, which a DSL can run with another `self`.
+    pub(super) in_block: bool,
     pub(super) method_context_singleton_dispatch: Option<bool>,
     pub(super) yield_param_types: Vec<Vec<Type>>,
     pub(super) current_block_param_name: Option<String>,
@@ -171,6 +173,7 @@ impl Scope {
             method_name: self.method_name.clone(),
             singleton_dispatch: self.singleton_dispatch,
             class_body_self: self.class_body_self,
+            in_block: self.in_block,
             method_context_singleton_dispatch: self.method_context_singleton_dispatch,
             yield_param_types: self.yield_param_types.clone(),
             current_block_param_name: self.current_block_param_name.clone(),
@@ -206,6 +209,7 @@ impl Scope {
 
     pub(super) fn fork_for_block(&self) -> Self {
         let mut scope = self.clone();
+        scope.in_block = true;
         // A block in a class body is mostly a DSL block that runs on an instance later.
         if scope.class_body_self {
             scope.class_body_self = false;

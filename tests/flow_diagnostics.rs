@@ -2117,6 +2117,8 @@ fn argument_appended_to_a_string_local_is_checked() {
         "  end\n",
         "end\n",
     );
+    // `String#<<` returns its receiver whatever it is given, but the argument is still an
+    // expression: it is checked like the argument of the same call on an Array.
     for compact in [false, true] {
         let missing = missing_methods_in(source, compact);
         assert_eq!(
@@ -2126,7 +2128,7 @@ fn argument_appended_to_a_string_local_is_checked() {
                 (6, "NilClass#upcase".to_string()),
                 (11, "NilClass#upcase".to_string()),
             ],
-            "compact={compact}"
+            "compact: {compact}"
         );
     }
 }
@@ -2455,6 +2457,259 @@ fn guarded_attribute_reader_on_a_local_is_not_nil() {
             missing_lines,
             [(16, "NilClass#chomp"), (22, "NilClass#chomp")],
             "compact={compact}: {actual:?}"
+        );
+    }
+}
+
+fn missing_method_names(source: &str, compact: bool) -> Vec<String> {
+    diagnostics(source, compact)
+        .into_iter()
+        .filter(|diagnostic| diagnostic.code == "missing_method")
+        .map(|diagnostic| diagnostic.unresolved_method)
+        .collect()
+}
+
+#[test]
+fn mixin_hooks_that_send_include_add_the_module() {
+    let source = concat!(
+        "module Counter\n",
+        "  def count = 1\n",
+        "end\n",
+        "module Countable\n",
+        "  def self.included(base)\n",
+        "    base.send :include, Counter\n",
+        "  end\n",
+        "end\n",
+        "class Basket\n",
+        "  include Countable\n",
+        "end\n",
+        "class Shop\n",
+        "  def total = Basket.new.count\n",
+        "  def missing = Basket.new.weight\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        assert_eq!(
+            missing_method_names(source, compact),
+            ["Basket#weight"],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn mixin_hooks_that_change_their_target_open_its_surface() {
+    let source = concat!(
+        "module Evaluated\n",
+        "  def self.included(base)\n",
+        "    base.class_eval do\n",
+        "      attr_reader :size\n",
+        "    end\n",
+        "  end\n",
+        "end\n",
+        "module Passed\n",
+        "  def self.included(base)\n",
+        "    Registry.register(base)\n",
+        "  end\n",
+        "end\n",
+        "module Extended\n",
+        "  def self.extended(base)\n",
+        "    base.send(:define_method, :label) { :x }\n",
+        "  end\n",
+        "end\n",
+        "module Wrapper\n",
+        "  def self.included(base)\n",
+        "    base.include Evaluated\n",
+        "  end\n",
+        "end\n",
+        "module Plain\n",
+        "  def self.included(base)\n",
+        "    base.extend ClassMethods\n",
+        "    puts base.name if base.respond_to?(:name)\n",
+        "  end\n",
+        "  module ClassMethods\n",
+        "    def build = new\n",
+        "  end\n",
+        "end\n",
+        "module SelfExtending\n",
+        "  def self.included(base)\n",
+        "    base.extend self\n",
+        "  end\n",
+        "  def helper = 1\n",
+        "end\n",
+        "class Jar; include SelfExtending; end\n",
+        "class Box; include Evaluated; end\n",
+        "class Bag; include Passed; end\n",
+        "class Tag; extend Extended; end\n",
+        "class Crate; include Wrapper; end\n",
+        "class Can; include Plain; end\n",
+        "class Shop\n",
+        "  def box = Box.new.size\n",
+        "  def bag = Bag.new.size\n",
+        "  def tag = Tag.new.label\n",
+        "  def crate = Crate.new.size\n",
+        "  def can = Can.new.size\n",
+        "  def jar = Jar.new.size + Jar.helper\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        assert_eq!(
+            missing_method_names(source, compact),
+            ["Can#size", "Jar#size"],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn mixin_calls_on_constants_in_method_bodies_and_blocks_add_the_module() {
+    let source = concat!(
+        "module Greeting\n",
+        "  def greet = \"hi\"\n",
+        "end\n",
+        "class Visitor; end\n",
+        "class Guest; end\n",
+        "class Host; end\n",
+        "module Setup\n",
+        "  def self.prepare\n",
+        "    Visitor.include Greeting\n",
+        "    Host.include Greeting.for_host\n",
+        "  end\n",
+        "end\n",
+        "[1].each do\n",
+        "  Guest.send(:include, Greeting)\n",
+        "end\n",
+        "class Shop\n",
+        "  def visitor = Visitor.new.greet\n",
+        "  def guest = Guest.new.greet\n",
+        "  def host = Host.new.wave\n",
+        "  def missing = Visitor.new.wave\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        assert_eq!(
+            missing_method_names(source, compact),
+            ["Visitor#wave"],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn class_macros_written_in_ruby_add_mixins_or_open_the_caller() {
+    let source = concat!(
+        "module Ranked\n",
+        "  def rank = 1\n",
+        "end\n",
+        "module Macros\n",
+        "  def acts_as_ranked\n",
+        "    send :include, Ranked\n",
+        "  end\n",
+        "  def acts_as_open\n",
+        "    configure_open\n",
+        "  end\n",
+        "  def configure_open\n",
+        "    class_eval do\n",
+        "      attr_reader :opened\n",
+        "    end\n",
+        "  end\n",
+        "end\n",
+        "class Player\n",
+        "  extend Macros\n",
+        "  acts_as_ranked\n",
+        "end\n",
+        "class Door\n",
+        "  extend Macros\n",
+        "  acts_as_open\n",
+        "end\n",
+        "class Store\n",
+        "  def self.setting(name) = (@settings ||= []) << name\n",
+        "  setting :a\n",
+        "end\n",
+        "module Tracked\n",
+        "  def track = 1\n",
+        "end\n",
+        "class Cart\n",
+        "  def self.tracks(on: false)\n",
+        "    return unless on\n",
+        "    include Tracked\n",
+        "  end\n",
+        "  tracks on: true\n",
+        "end\n",
+        "class Shop\n",
+        "  def player = Player.new.rank\n",
+        "  def door = Door.new.opened\n",
+        "  def missing = Player.new.score\n",
+        "  def store = Store.new.value\n",
+        "  def cart = Cart.new.track\n",
+        "end\n",
+    );
+    for compact in [false, true] {
+        assert_eq!(
+            missing_method_names(source, compact),
+            ["Player#score", "Store#value"],
+            "compact={compact}"
+        );
+    }
+}
+
+#[test]
+fn nil_guarded_self_readers_match_with_and_without_explicit_self() {
+    let source = concat!(
+        "class Span\n",
+        "  attr_accessor :start, :finish\n",
+        "  def initialize(start, finish)\n",
+        "    @start = start\n",
+        "    @finish = finish\n",
+        "  end\n",
+        "  def ratio = rand(10) > 5 ? 3 : nil\n",
+        "  def nested_operand\n",
+        "    return 0 if start.nil? || finish.nil?\n",
+        "    x = start + ((finish - start + 1) * 2 / 100)\n",
+        "    x\n",
+        "  end\n",
+        "  def nested_operand_after_plain_method_guard\n",
+        "    return 0 if ratio.nil?\n",
+        "    x = ratio + (start.to_i * 1)\n",
+        "    x\n",
+        "  end\n",
+        "  def parenthesized_conjunction\n",
+        "    (start && finish) ? finish - start : 0\n",
+        "  end\n",
+        "  def explicit_self_reader\n",
+        "    if self.start && self.start.positive?\n",
+        "      self.start + 1\n",
+        "    end\n",
+        "  end\n",
+        "  def explicit_self_guard_bare_use\n",
+        "    return 0 if self.finish.nil?\n",
+        "    finish + 1\n",
+        "  end\n",
+        "  def unguarded\n",
+        "    finish - start\n",
+        "  end\n",
+        "  def written_after_guard\n",
+        "    return 0 if self.start.nil?\n",
+        "    self.start = nil\n",
+        "    self.start + 1\n",
+        "  end\n",
+        "end\n",
+        "Span.new(1, 2)\n",
+        "Span.new(nil, nil)\n",
+    );
+    for compact in [false, true] {
+        let missing: Vec<_> = diagnostics(source, compact)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == "missing_method")
+            .map(|diagnostic| (diagnostic.line, diagnostic.unresolved_method))
+            .collect();
+        assert_eq!(
+            missing,
+            [
+                (31, "NilClass#-".to_string()),
+                (36, "NilClass#+".to_string())
+            ],
+            "compact={compact}"
         );
     }
 }

@@ -79,6 +79,8 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            source_class_bodies: None,
+            value_used_self_calls: std::cell::RefCell::new(None),
             class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
@@ -200,6 +202,8 @@ impl<'a> InferenceEngine<'a> {
             late_ivar_reads: FxHashSet::default(),
             external_rbs: None,
             merged_external_classes: FxHashSet::default(),
+            source_class_bodies: None,
+            value_used_self_calls: std::cell::RefCell::new(None),
             class_loads: 0,
             ancestor_walk_memo: FxHashSet::default(),
             ancestor_walk_memo_generation: 0,
@@ -487,6 +491,10 @@ impl<'a> InferenceEngine<'a> {
 
     pub fn set_analyzing_rbi_declaration(&mut self, enabled: bool) {
         self.analyzing_rbi_declaration = enabled;
+    }
+
+    pub(crate) fn set_source_class_bodies(&mut self, names: FxHashSet<String>) {
+        self.source_class_bodies = Some(names);
     }
 
     pub fn set_defer_unresolved_body_call_sites(&mut self, enabled: bool) {

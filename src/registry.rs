@@ -361,6 +361,7 @@ mod file_local;
 mod includer_dsl;
 mod keyword_args;
 pub mod knowledge_precedence;
+mod method_surface;
 mod output;
 mod stdlib_returns;
 
@@ -1145,6 +1146,8 @@ pub struct DirtyPattern {
     columns: Vec<(Sym, Type)>,
     /// Columns declared `null: false` (or with a default), whose readers never return nil.
     non_null_columns: Vec<Sym>,
+    /// The table may have columns that are not listed.
+    open: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirtyKind {
@@ -1245,6 +1248,7 @@ impl DirtyPattern {
         Self {
             columns,
             non_null_columns: Vec::new(),
+            open: false,
         }
     }
 
@@ -1252,6 +1256,7 @@ impl DirtyPattern {
         self.columns.is_empty()
     }
     fn merge_from(&mut self, other: &DirtyPattern) {
+        self.open |= other.open;
         for (name, ty) in &other.columns {
             if !self.columns.iter().any(|(existing, _)| existing == name) {
                 self.columns.push((*name, ty.clone()));
@@ -1621,6 +1626,14 @@ impl MixinKind {
             Self::Include => "included",
             Self::Extend => "extended",
             Self::Prepend => "prepended",
+        }
+    }
+
+    pub(crate) fn hook_bit(&self) -> u8 {
+        match self {
+            Self::Include => 1,
+            Self::Extend => 2,
+            Self::Prepend => 4,
         }
     }
 }
@@ -2252,15 +2265,74 @@ pub struct ClassDataCold {
     /// Attribute names whose methods are generated at runtime by macros Tyda does not model
     /// (`attr_encrypted :token` -> `token`, `token=`, `token_changed?`) or by `select` aliases.
     pub runtime_attributes: Vec<Sym>,
+    /// Columns whose accessors a DSL replaced (`serialize :settings`). The schema can live in
+    /// another registry, so a merge replays the replacement on the generated accessors there.
+    pub replaced_column_accessors: Vec<Sym>,
     /// Class-body calls (macro name, literal symbol arguments) whose definition was not loaded
     /// yet; resolved against source-defined class methods once the ancestors are known.
-    pub pending_class_macros: Vec<(Sym, Vec<Sym>)>,
-    /// Class methods (name, parameter names) whose body passes those parameters on to another
-    /// receiverless call (`mount_uploader(field, uploader)`), so their values name accessors.
-    pub macro_forwarded_params: Vec<(Sym, Vec<Sym>)>,
+    pub pending_class_macros: Vec<(Sym, Vec<MacroArg>)>,
+    /// Class methods whose body passes parameters on to receiverless calls that may define
+    /// accessors named by them (`mount_uploader(field, uploader)`).
+    pub macro_forwarded_params: Vec<(Sym, Vec<ForwardedParam>)>,
     /// Methods the source does not name: an `include` / `extend` / `prepend` of a module computed
     /// at runtime (`include Routing.url_helpers`), or a `define_method` with a computed name.
     pub has_dynamic_method_surface: bool,
+    /// Hook kinds (`MixinKind::hook_bit`) whose `included` / `extended` / `prepended` body
+    /// changes its target in a way Tyda does not model (`base.class_eval do ... end`).
+    pub opening_mixin_hooks: u8,
+    /// What each source method does to the method surface of `self` when called as a
+    /// class macro. Only methods with at least one fact are stored.
+    pub macro_surface_facts: Vec<MacroSurfaceFacts>,
+    /// Receiverless class-body calls with no definition known when the file was collected;
+    /// one defined in another file can be a class macro with surface facts.
+    pub unresolved_class_macro_calls: Vec<Sym>,
+    /// Mixin calls written in this scope on a constant it could not resolve yet
+    /// (`ApplicationRecord.include Helpers` in another file's method body), resolved once
+    /// all files are merged.
+    pub deferred_constant_mixins: Vec<DeferredConstantMixin>,
+}
+
+/// `Receiver.include Module` with the receiver and module as written. A module computed at
+/// runtime is `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredConstantMixin {
+    pub receiver: Sym,
+    pub module: Option<Sym>,
+    pub kind: MixinKind,
+}
+
+/// A class-method parameter its body passes on to receiverless calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardedParam {
+    pub name: Sym,
+    /// Reaches a call that defines methods or replaces an accessor (`define_method`,
+    /// `mount_uploader`).
+    pub defines_accessor: bool,
+    /// Other calls it reaches, resolved where the macro is called, with the argument
+    /// position it is passed in.
+    pub callees: Vec<MacroArg>,
+    /// Calls it reaches that, as known library calls, define no accessor (`validates_each`).
+    /// A class method of the same name written in source still counts by its own facts.
+    pub library_callees: Vec<MacroArg>,
+}
+
+/// A name passed to a call with its positional argument index. `None` when the parameter it
+/// binds is unknown: after a splat, or as a keyword value.
+pub type MacroArg = (Sym, Option<u16>);
+
+/// The method-surface effects of one source method body on its receiver.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacroSurfaceFacts {
+    pub method: Sym,
+    pub is_singleton: bool,
+    /// Static `include` / `extend` / `prepend` on self that every call of the method runs,
+    /// with module names as written.
+    pub mixins: Box<[(Sym, MixinKind)]>,
+    /// Receiverless calls written as statements, with whether every call of the method runs
+    /// them; they can be other macros.
+    pub calls: Box<[(Sym, bool)]>,
+    /// The body calls something that defines methods on self that Tyda does not replay.
+    pub defines_methods: bool,
 }
 
 /// Owner-dependent DSL collected on a concern and applied at each includer.
@@ -2370,6 +2442,66 @@ struct ClassDerived {
 }
 
 impl ClassData {
+    /// Makes the generated reader and writer of a replaced column untyped. Accessors written
+    /// in source keep their own types.
+    pub(crate) fn replace_generated_column_accessor(&mut self, column: &str) {
+        let writer = format!("{column}=");
+        for (name, is_reader) in [(column, true), (writer.as_str(), false)] {
+            let Some(method) = self
+                .method_index
+                .get(name)
+                .and_then(|slots| slots.get(false))
+                .and_then(|idx| self.methods.get_mut(idx))
+                .filter(|method| method.origin.is_synthetic_dsl())
+            else {
+                continue;
+            };
+            let method = Arc::make_mut(method);
+            method.raw_return_type = Type::Untyped;
+            if is_reader {
+                method.attr_ivar = Some(format!("@{column}"));
+            } else {
+                for param in &mut method.param_infos {
+                    param.default_type = Some(Type::Untyped);
+                }
+            }
+        }
+    }
+
+    /// Whether the method at `idx` is a reader, writer, or predicate generated for a column
+    /// of this class's own table.
+    fn is_generated_column_accessor(&self, idx: usize) -> bool {
+        let Some(pattern) = self.cold().dirty_method_pattern.as_ref() else {
+            return false;
+        };
+        let Some(method) = self.methods.get(idx) else {
+            return false;
+        };
+        if method.is_singleton || method.origin != MethodOrigin::SyntheticDsl {
+            return false;
+        }
+        let name = method.name.as_str();
+        let column = name
+            .strip_suffix('=')
+            .or_else(|| name.strip_suffix('?'))
+            .unwrap_or(name);
+        pattern.has_column(column)
+    }
+
+    /// Whether `name` reads a column of this class's own table through the generated reader,
+    /// with no `def` of its own that could do more.
+    fn reads_column_through_generated_reader(&self, name: &str) -> bool {
+        self.cold()
+            .dirty_method_pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.has_column(name))
+            && self
+                .methods
+                .iter()
+                .filter(|method| !method.is_singleton && method.name == name)
+                .all(|method| method.origin == MethodOrigin::SyntheticDsl)
+    }
+
     fn derived(&self) -> &ClassDerived {
         self.derived.get_or_init(Default::default)
     }
@@ -2400,6 +2532,20 @@ impl ClassData {
             || !self.methods.is_empty()
             || self.superclass.is_some()
             || !self.mixins.is_empty()
+    }
+
+    /// Like `has_type_substance`, but methods a framework generates (schema columns, DSLs)
+    /// do not count: they say nothing about the class body, which can live in another file.
+    pub fn has_declared_substance(&self) -> bool {
+        self.user_defined
+            || self.loc.is_some()
+            || self.file_path.is_some()
+            || self.superclass.is_some()
+            || !self.mixins.is_empty()
+            || self
+                .methods
+                .iter()
+                .any(|method| method.origin != MethodOrigin::SyntheticDsl)
     }
 
     pub fn merge_dirty_pattern(&mut self, src: &DirtyPattern) {
@@ -2630,6 +2776,47 @@ impl RegistryDeepBytes {
         self.container_bytes += other.container_bytes;
         self.constant_ivar_bytes += other.constant_ivar_bytes;
         self.total_bytes += other.total_bytes;
+    }
+}
+
+/// Source class macros already checked for accessor-defining parameters, and those in progress.
+#[derive(Default)]
+struct MacroParamSearch {
+    in_progress: Vec<(Sym, Sym)>,
+    done: Vec<((Sym, Sym), Vec<Sym>)>,
+    hit_cycle: bool,
+}
+
+/// The parameters an argument at positional index `position` may bind. An unknown position,
+/// or a parameter list whose binding depends on the argument count (a required parameter
+/// after an optional or rest one), may reach every parameter.
+fn params_bound_at(params: &[ParamInfo], position: Option<u16>) -> Vec<&ParamInfo> {
+    let positional: Vec<&ParamInfo> = params
+        .iter()
+        .filter(|param| {
+            matches!(
+                param.kind,
+                ParamKind::Required | ParamKind::Optional | ParamKind::Rest
+            )
+        })
+        .collect();
+    let rest = positional
+        .iter()
+        .position(|param| param.kind == ParamKind::Rest);
+    let leading = rest.unwrap_or(positional.len());
+    let ordered = positional
+        .iter()
+        .skip_while(|param| param.kind == ParamKind::Required)
+        .all(|param| param.kind != ParamKind::Required);
+    let Some(position) = position.filter(|_| ordered).map(usize::from) else {
+        return params.iter().collect();
+    };
+    if position < leading {
+        positional.get(position).copied().into_iter().collect()
+    } else {
+        rest.and_then(|index| positional.get(index).copied())
+            .into_iter()
+            .collect()
     }
 }
 
@@ -2969,11 +3156,17 @@ pub(crate) struct SourceDeclarationIndex {
     namespaces: FxHashSet<Box<str>>,
     /// `Owner.method` -> the keys of the literal Hash its body is.
     literal_hash_methods: FxHashMap<Box<str>, Box<[Box<str>]>>,
+    /// Class -> instance methods its body may define over a column accessor.
+    accessor_overrides: FxHashMap<Sym, FxHashSet<Sym>>,
+    /// Every method name in `accessor_overrides`, to rule a name out without a class lookup.
+    accessor_override_names: FxHashSet<Box<str>>,
 }
 
 impl SourceDeclarationIndex {
     fn is_empty(&self) -> bool {
-        self.namespaces.is_empty() && self.literal_hash_methods.is_empty()
+        self.namespaces.is_empty()
+            && self.literal_hash_methods.is_empty()
+            && self.accessor_overrides.is_empty()
     }
 
     fn extend(&mut self, other: &Self) {
@@ -2982,6 +3175,14 @@ impl SourceDeclarationIndex {
             self.literal_hash_methods
                 .insert(method.clone(), keys.clone());
         }
+        for (class, names) in &other.accessor_overrides {
+            self.accessor_overrides
+                .entry(*class)
+                .or_default()
+                .extend(names.iter().copied());
+        }
+        self.accessor_override_names
+            .extend(other.accessor_override_names.iter().cloned());
     }
 }
 
@@ -3274,10 +3475,47 @@ impl TypeRegistry {
                 .literal_hash_methods
                 .insert(method.into_boxed_str(), keys);
         }
+        // Only a column of some table has a generated accessor to replace.
+        let columns: FxHashSet<&str> = self
+            .class_data
+            .values()
+            .filter_map(|data| data.cold().dirty_method_pattern.as_ref())
+            .flat_map(|pattern| pattern.columns.iter().map(|(column, _)| column.as_str()))
+            .collect();
+        let index = Arc::make_mut(&mut self.source_declarations);
+        for (class, names) in declarations.accessor_overrides.names {
+            let names: Vec<&String> = names
+                .iter()
+                .filter(|name| columns.contains(name.as_str()))
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            index
+                .accessor_override_names
+                .extend(names.iter().map(|name| name.as_str().into()));
+            index
+                .accessor_overrides
+                .entry(Sym::new(&class))
+                .or_default()
+                .extend(names.into_iter().map(Sym::new));
+        }
     }
 
     pub(crate) fn source_declares_namespace(&self, name: &str) -> bool {
         self.source_declarations.namespaces.contains(name)
+    }
+
+    pub(crate) fn has_source_accessor_overrides(&self) -> bool {
+        !self.source_declarations.accessor_overrides.is_empty()
+    }
+
+    /// The instance methods the body of `class_name` in some source may define over a column
+    /// accessor (see `analysis::source_accessor_overrides`).
+    pub(crate) fn source_accessor_overrides(&self, class_name: &str) -> Option<&FxHashSet<Sym>> {
+        self.source_declarations
+            .accessor_overrides
+            .get(&Sym::new(class_name))
     }
 
     /// The keys of the literal Hash `owner.method` returns in some source file.
@@ -4269,6 +4507,18 @@ impl TypeRegistry {
         {
             self.remove_method_variant(class_name, method.name.as_str(), method.is_singleton);
         }
+        // A `def` of a generated column accessor takes its parameters from itself. Calls keep
+        // resolving to the generated accessor, which now carries the `def`'s parameters.
+        if is_user
+            && let Some(idx) = self.generated_column_accessor_slot(
+                class_name,
+                method.name.as_str(),
+                method.is_singleton,
+            )
+            && let Some(data) = self.class_data.get_mut(class_name)
+        {
+            Arc::make_mut(&mut data.methods[idx]).param_infos = method.param_infos.clone();
+        }
         if is_user {
             self.file_contribution_names.insert(class_name.to_string());
             self.file_contribution_method_names.insert(method.name);
@@ -4388,7 +4638,7 @@ impl TypeRegistry {
         true
     }
 
-    fn clear_owner_lookup_cache_after_method_change(&self) {
+    pub(crate) fn clear_owner_lookup_cache_after_method_change(&self) {
         if self
             .owner_lookup_cache_enabled
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -4404,7 +4654,19 @@ impl TypeRegistry {
     }
 
     /// static evaluation of `column_names`: dirty pattern column order, and STI inherits via the superclass chain.
+    /// `None` when the table may have columns that are not listed.
     pub fn schema_column_names(&self, class_name: &str) -> Option<Vec<String>> {
+        let pattern = self.schema_columns(class_name)?;
+        (!pattern.open).then(|| {
+            pattern
+                .columns
+                .iter()
+                .map(|(name, _)| name.as_str().to_string())
+                .collect()
+        })
+    }
+
+    fn schema_columns(&self, class_name: &str) -> Option<&DirtyPattern> {
         let mut current = Some(class_name.to_string());
         let mut depth = 0;
         while let Some(cls) = current {
@@ -4415,13 +4677,7 @@ impl TypeRegistry {
             depth += 1;
             let data = self.class_data.get(cls.as_str())?;
             if let Some(pattern) = data.cold().dirty_method_pattern.as_ref() {
-                return Some(
-                    pattern
-                        .columns
-                        .iter()
-                        .map(|(name, _)| name.as_str().to_string())
-                        .collect(),
-                );
+                return Some(pattern);
             }
             current = data.superclass.as_ref().map(|sc| {
                 self.resolve_superclass_ref_borrow(&cls, sc.as_ref())
@@ -4489,12 +4745,17 @@ impl TypeRegistry {
             if let Some(pattern) = data.cold().dirty_method_pattern.as_ref()
                 && let Some(accessor) = pattern.column_accessor_type(column)
             {
+                // A reader declared by a DSL (`belongs_to`, `validates presence:`) describes the
+                // stored value; a `def` body does not.
                 if let Some(method) = Self::method_for_lookup_kind(data, column, Some(false))
+                    && (method.origin.is_synthetic_dsl() || method.has_annotation())
                     && !matches!(method.raw_return_type, Type::Untyped)
                 {
                     return Some(method.raw_return_type.clone());
                 }
-                return Some(accessor);
+                // A DSL that retyped the column (`serialize`) still says what is stored.
+                let retyped = self.generated_module_method_return(cls.as_str(), column, false);
+                return Some(retyped.unwrap_or(accessor));
             }
             current = data.superclass.as_ref().map(|sc| {
                 self.resolve_superclass_ref_borrow(&cls, sc.as_ref())
@@ -4504,26 +4765,170 @@ impl TypeRegistry {
         None
     }
 
+    /// Whether `class_name` itself resolves `method_name` to a generated column accessor.
+    pub(crate) fn is_generated_column_accessor(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+    ) -> bool {
+        self.generated_column_accessor_slot(class_name, method_name, is_singleton)
+            .is_some()
+    }
+
+    /// Whether `owner`'s instance method `name` is still the column accessor generated from the
+    /// schema, which no DSL or definition known here has replaced.
+    pub(crate) fn is_schema_column_accessor(&self, owner: &str, name: &str) -> bool {
+        let Some(data) = self.class_data.get(owner) else {
+            return false;
+        };
+        let Some(idx) = self.generated_column_accessor_slot(owner, name, false) else {
+            return false;
+        };
+        let column = name
+            .strip_suffix('=')
+            .or_else(|| name.strip_suffix('?'))
+            .unwrap_or(name);
+        let cold = data.cold();
+        data.methods[idx].attr_ivar.is_none()
+            && !cold
+                .replaced_column_accessors
+                .iter()
+                .any(|replaced| replaced.as_str() == column)
+            && !cold
+                .generated_module_methods
+                .iter()
+                .any(|((method, is_singleton), _)| !*is_singleton && method.as_str() == name)
+    }
+
+    /// The column's schema type when every class `class_name` reaches (a module reaches its
+    /// includers) has the generated reader and writer of one table, so the reader returns what
+    /// the writer stored. Mixins this registry lacks are read from `external`.
+    pub(crate) fn generated_column_pair_type(
+        &self,
+        class_name: &str,
+        column: &str,
+        external: Option<&TypeRegistry>,
+    ) -> Option<Type> {
+        let writer = format!("{column}=");
+        let (_, owners) = self.owner_list_entry(class_name, &writer, false)?;
+        let (_, reader_owners) = self.owner_list_entry(class_name, column, false)?;
+        if owners != reader_owners {
+            return None;
+        }
+        let mut types: Vec<Type> = Vec::new();
+        for &(owner, is_singleton) in owners.iter() {
+            let paired = !is_singleton
+                && self.is_generated_column_accessor(owner.as_str(), &writer, false)
+                && self.is_generated_column_accessor(owner.as_str(), column, false)
+                && self.class_data.get(owner.as_str()).is_some_and(|data| {
+                    !data
+                        .cold()
+                        .replaced_column_accessors
+                        .iter()
+                        .any(|name| name.as_str() == column)
+                })
+                // Active Record defines the accessors in a module that later mixins override.
+                && ![column, writer.as_str()].iter().any(|name| {
+                    self.mixin_defines_instance_method(external, owner.as_str(), name, &mut Vec::new())
+                });
+            if !paired {
+                return None;
+            }
+            let ty = self.schema_column_accessor_type(owner.as_str(), column)?;
+            if !types.contains(&ty) {
+                types.push(ty);
+            }
+        }
+        (!types.is_empty()).then(|| Type::from_type_vec(types))
+    }
+
+    fn generated_column_accessor_slot(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+    ) -> Option<usize> {
+        let data = self.class_data.get(class_name)?;
+        data.cold().dirty_method_pattern.as_ref()?;
+        data.method_index
+            .get(method_name)
+            .and_then(|slots| slots.get(is_singleton))
+            .filter(|&idx| data.is_generated_column_accessor(idx))
+    }
+
+    /// Whether a module mixed into `class_name`, directly or through another module, defines
+    /// the instance method `name`. A module this registry lacks is read from `external`; one
+    /// neither has counts as not defining it, as in method lookup.
+    fn mixin_defines_instance_method(
+        &self,
+        external: Option<&TypeRegistry>,
+        class_name: &str,
+        name: &str,
+        seen: &mut Vec<String>,
+    ) -> bool {
+        if seen.iter().any(|seen| seen == class_name) {
+            return false;
+        }
+        seen.push(class_name.to_string());
+        let data = self
+            .class_data
+            .get(class_name)
+            .or_else(|| external.and_then(|registry| registry.class_data.get(class_name)));
+        let Some(data) = data else {
+            return false;
+        };
+        data.mixins
+            .iter()
+            .filter(|mixin| mixin.kind != MixinKind::Extend)
+            .any(|mixin| {
+                let module = self
+                    .resolve_scoped_class_ref_borrow(class_name, mixin.module_name.as_ref())
+                    .to_string();
+                let module_data = self.class_data.get(module.as_str()).or_else(|| {
+                    external.and_then(|registry| registry.class_data.get(module.as_str()))
+                });
+                module_data.is_some_and(|module_data| {
+                    Self::method_for_lookup_kind(module_data, name, Some(false)).is_some()
+                }) || self.mixin_defines_instance_method(external, &module, name, seen)
+            })
+    }
+
     /// A DSL replaced this column's accessor, so the schema type no longer describes its value.
     pub(crate) fn mark_column_accessor_replaced(&mut self, class_name: &str, column: &str) {
-        let ivar = format!("@{column}");
-        if self.has_method_variant(class_name, column, false) {
-            if let Some(data) = self.class_data.get_mut(class_name)
-                && let Some(method) = data
-                    .methods
-                    .iter_mut()
-                    .find(|method| method.name.as_str() == column && !method.is_singleton)
-                && method.origin.is_synthetic_dsl()
-            {
-                let method = Arc::make_mut(method);
-                method.raw_return_type = Type::Untyped;
-                method.attr_ivar = Some(ivar);
-            }
+        let name = Sym::new(column);
+        let data = self.class_data_mut(class_name);
+        let cold = data.cold_mut();
+        if !cold.replaced_column_accessors.contains(&name) {
+            cold.replaced_column_accessors.push(name);
+        }
+        if data
+            .method_index
+            .get(column)
+            .is_some_and(|slots| slots.has(false))
+        {
+            data.replace_generated_column_accessor(column);
             return;
         }
         let mut method = DirtyPattern::build_method_def(column, Type::Untyped);
-        method.attr_ivar = Some(ivar);
+        method.attr_ivar = Some(format!("@{column}"));
         self.add_method_def(class_name, method);
+    }
+
+    /// Removes the reader and writer a schema column generated, for a DSL that defines its own.
+    pub(crate) fn remove_generated_accessors(&mut self, class_name: &str, attr_name: &str) {
+        for name in [attr_name.to_string(), format!("{attr_name}=")] {
+            let is_generated = self.class_data.get(class_name).is_some_and(|data| {
+                data.method_index
+                    .get(name.as_str())
+                    .and_then(|slots| slots.get(false))
+                    .and_then(|idx| data.methods.get(idx))
+                    .is_some_and(|method| method.origin == MethodOrigin::SyntheticDsl)
+            });
+            if is_generated {
+                self.remove_method_variant(class_name, &name, false);
+            }
+        }
     }
 
     pub(crate) fn mark_dynamic_method_surface(&mut self, class_name: &str) {
@@ -4557,7 +4962,7 @@ impl TypeRegistry {
         &mut self,
         class_name: &str,
         method_name: &str,
-        params: Vec<Sym>,
+        params: Vec<ForwardedParam>,
     ) {
         let method_name = Sym::new(method_name);
         let entries = &mut self
@@ -4570,45 +4975,122 @@ impl TypeRegistry {
         }
     }
 
-    /// The columns a source-defined class macro replaces when called with the literal symbol
-    /// `args`: only names its body passes on to another macro, either from the positional
-    /// arguments or from symbol defaults of forwarded parameters. A macro that merely stores
-    /// the names (`self.attributes_to_nullify += attributes`) leaves the columns alone.
-    pub(crate) fn names_replaced_by_source_macro<'n>(
+    /// The columns a source-defined class macro replaces when `class_name` calls it with the
+    /// literal symbol `args`: only names bound to a parameter its body passes on to a call that
+    /// may define an accessor, and symbol defaults of such parameters. A macro that stores the
+    /// names (`self.attributes_to_nullify += attributes`) or only validates them leaves the
+    /// columns alone.
+    pub(crate) fn names_replaced_by_source_macro(
         &self,
+        class_name: &str,
         owner: &str,
         method: &MethodDef,
-        args: impl IntoIterator<Item = &'n str>,
+        args: &[MacroArg],
     ) -> Vec<Sym> {
-        let Some(forwarded) = self.class_data.get(owner).and_then(|data| {
-            data.cold_opt()?
-                .macro_forwarded_params
-                .iter()
-                .find(|(name, _)| *name == method.name)
-                .map(|(_, params)| params)
-        }) else {
+        let replacing = self.accessor_defining_macro_params(
+            class_name,
+            owner,
+            method.name,
+            &mut MacroParamSearch::default(),
+        );
+        if replacing.is_empty() {
             return Vec::new();
-        };
-        let is_forwarded =
-            |param: &ParamInfo| forwarded.iter().any(|name| name.as_str() == param.name);
-        let forwards_positional = method.param_infos.iter().any(|param| {
-            matches!(
-                param.kind,
-                ParamKind::Required | ParamKind::Optional | ParamKind::Rest
-            ) && is_forwarded(param)
-        });
-        let mut names: Vec<Sym> = if forwards_positional {
-            args.into_iter().map(Sym::new).collect()
-        } else {
-            Vec::new()
-        };
+        }
+        let is_replacing =
+            |param: &ParamInfo| replacing.iter().any(|name| name.as_str() == param.name);
+        let mut names: Vec<Sym> = args
+            .iter()
+            .filter(|(_, position)| {
+                params_bound_at(&method.param_infos, *position)
+                    .into_iter()
+                    .any(is_replacing)
+            })
+            .map(|(name, _)| *name)
+            .collect();
         names.extend(method.param_infos.iter().filter_map(|param| {
-            match (&param.default_type, is_forwarded(param)) {
+            match (&param.default_type, is_replacing(param)) {
                 (Some(Type::LiteralSymbol(name)), true) => Some(*name),
                 _ => None,
             }
         }));
         names
+    }
+
+    /// The parameters of a source class macro that reach a call which may define an accessor
+    /// named by them.
+    fn accessor_defining_macro_params(
+        &self,
+        class_name: &str,
+        owner: &str,
+        method_name: Sym,
+        search: &mut MacroParamSearch,
+    ) -> Vec<Sym> {
+        let key = (Sym::new(owner), method_name);
+        if let Some((_, params)) = search.done.iter().find(|(done, _)| *done == key) {
+            return params.clone();
+        }
+        if search.in_progress.contains(&key) {
+            search.hit_cycle = true;
+            return Vec::new();
+        }
+        let Some(forwarded) = self.class_data.get(owner).and_then(|data| {
+            data.cold_opt()?
+                .macro_forwarded_params
+                .iter()
+                .find(|(name, _)| *name == method_name)
+                .map(|(_, params)| params)
+        }) else {
+            return Vec::new();
+        };
+        search.in_progress.push(key);
+        let outer_hit_cycle = std::mem::take(&mut search.hit_cycle);
+        let params: Vec<Sym> = forwarded
+            .iter()
+            .filter(|param| {
+                param.defines_accessor
+                    || param.callees.iter().any(|callee| {
+                        self.callee_may_define_accessor(class_name, callee, true, search)
+                    })
+                    || param.library_callees.iter().any(|callee| {
+                        self.callee_may_define_accessor(class_name, callee, false, search)
+                    })
+            })
+            .map(|param| param.name)
+            .collect();
+        search.in_progress.pop();
+        // A result that met a macro still in progress is partial, so it is not reused.
+        if !search.hit_cycle {
+            search.done.push((key, params.clone()));
+        }
+        search.hit_cycle |= outer_hit_cycle;
+        params
+    }
+
+    /// A source class macro may define an accessor when the parameter the argument binds is
+    /// passed on to such a call in turn. Any other call counts as `unresolved_defines` says: a
+    /// call Tyda knows nothing about may define anything, a known library call defines nothing.
+    fn callee_may_define_accessor(
+        &self,
+        class_name: &str,
+        &(callee, position): &MacroArg,
+        unresolved_defines: bool,
+        search: &mut MacroParamSearch,
+    ) -> bool {
+        let Some((owner, true)) =
+            self.first_method_call_owner_cached(class_name, callee.as_str(), true)
+        else {
+            return unresolved_defines;
+        };
+        let Some(method) = self
+            .lookup_method_def(&owner, callee.as_str(), true)
+            .filter(|method| !method.origin.is_rbs_file_source() && method.loc.is_some())
+        else {
+            return unresolved_defines;
+        };
+        let replacing = self.accessor_defining_macro_params(class_name, &owner, callee, search);
+        params_bound_at(&method.param_infos, position)
+            .into_iter()
+            .any(|param| replacing.iter().any(|name| name.as_str() == param.name))
     }
 
     /// Whether a runtime attribute on the class or its ancestors may have generated
@@ -4653,6 +5135,18 @@ impl TypeRegistry {
             if !pattern.non_null_columns.contains(&name) {
                 pattern.non_null_columns.push(name);
             }
+        }
+    }
+
+    /// The class's table may have columns that were not registered.
+    pub fn mark_schema_columns_open(&mut self, class_name: &str) {
+        if let Some(pattern) = self
+            .class_data_mut(class_name)
+            .cold_mut()
+            .dirty_method_pattern
+            .as_mut()
+        {
+            pattern.open = true;
         }
     }
 
@@ -4793,6 +5287,8 @@ impl TypeRegistry {
         if removed {
             self.refresh_mixin_hook_method_flag();
             self.mixin_hook_mixins_applied = false;
+            self.invalidate_owner_walks();
+            self.clear_owner_lookup_cache_after_method_change();
         }
     }
 
@@ -5735,7 +6231,10 @@ impl TypeRegistry {
         }
         // comes from `attr_reader` / `attr_accessor` (holds a backing ivar).
         if let Some(method) = Self::method_for_lookup_kind(data, method_name, Some(is_singleton)) {
-            return Some(method.attr_ivar.is_some());
+            return Some(
+                method.attr_ivar.is_some()
+                    || data.reads_column_through_generated_reader(method_name),
+            );
         }
         // a DB column reader from the AR schema (matches a column name; excludes associations/writers/predicates).
         if !is_singleton
@@ -6599,14 +7098,65 @@ impl TypeRegistry {
         prefer_singleton: bool,
         ty: Type,
     ) -> Type {
-        if prefer_singleton || !matches!(ty, Type::Untyped) {
+        if prefer_singleton {
             return ty;
         }
-        if !self.resolved_method_is_synthetic_dsl(class_name, method_name) {
-            return ty;
+        if !matches!(ty, Type::Untyped)
+            || !self.resolved_method_is_synthetic_dsl(class_name, method_name)
+        {
+            return self.column_type_under_untyped_override(class_name, method_name, ty);
         }
         self.schema_column_accessor_type(class_name, method_name)
             .unwrap_or(ty)
+    }
+
+    /// A read of a column reader that a source `def` replaces, made in a file without the
+    /// `def` (see `analysis::AccessorOverrides`), takes the column type when the `def` returns
+    /// `untyped`, as a read in the model's own file does. `resolved` is the `def`'s return as
+    /// far as it resolves; a reference left in it prints as `untyped`, and once it resolves
+    /// the reads of the `def` run again.
+    fn column_type_under_untyped_override(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        resolved: Type,
+    ) -> Type {
+        if !self
+            .source_declarations
+            .accessor_override_names
+            .contains(method_name)
+        {
+            return resolved;
+        }
+        let untyped = match &resolved {
+            Type::Union(parts) => parts.iter().all(Type::renders_as_untyped),
+            _ => resolved.renders_as_untyped(),
+        };
+        if !untyped || !self.is_column_reader_replaced_by_source_def(class_name, method_name) {
+            return resolved;
+        }
+        self.schema_column_accessor_type(class_name, method_name)
+            .unwrap_or(resolved)
+    }
+
+    fn is_column_reader_replaced_by_source_def(&self, class_name: &str, method_name: &str) -> bool {
+        let Some((owner, false)) =
+            self.resolve_first_method_call_owner_ref(class_name, method_name, false)
+        else {
+            return false;
+        };
+        let Some(data) = self.class_data.get(owner) else {
+            return false;
+        };
+        self.source_accessor_overrides(owner)
+            .is_some_and(|names| names.contains(&Sym::new(method_name)))
+            && Self::method_for_lookup_kind(data, method_name, Some(false))
+                .is_some_and(|method| method.origin.is_user_source() && method.attr_ivar.is_none())
+            && !data
+                .cold()
+                .replaced_column_accessors
+                .iter()
+                .any(|replaced| replaced.as_str() == method_name)
     }
 
     fn resolved_method_is_synthetic_dsl(&self, class_name: &str, method_name: &str) -> bool {
@@ -7860,6 +8410,22 @@ impl TypeRegistry {
             .collect()
     }
 
+    /// Instances of the class have no such method, and only the class object answers it
+    /// through an instance method of `Class` or `Module` (`Module#name`). A module is never
+    /// such a class: its instance methods may run on a class object that extends it.
+    pub(crate) fn method_only_on_class_object(&self, class_name: &str, method_name: &str) -> bool {
+        self.class_data
+            .get(class_name)
+            .is_some_and(|data| !data.is_module)
+            && self
+                .resolve_method_call_owner_ref(class_name, method_name, false)
+                .is_none()
+            && matches!(
+                self.resolve_method_call_owner_ref(class_name, method_name, true),
+                Some(("Class" | "Module", false))
+            )
+    }
+
     pub(crate) fn method_call_has_user_source_definition(
         &self,
         class_name: &str,
@@ -8750,6 +9316,23 @@ impl TypeRegistry {
         }
         let replaced = Self::replace_model_class(returns, &owner, class_name);
         (replaced != *returns).then_some(replaced)
+    }
+
+    /// Whether a return found on an ancestor names that ancestor's class, as the ancestor's
+    /// `instance` bound there (`Base.first` read for `Model.first`). The receiver class is the
+    /// real answer only for some argument forms, which a reference does not keep.
+    fn return_names_ancestor_owner(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+        ret: &Type,
+    ) -> bool {
+        self.first_method_call_owner_cached(class_name, method_name, is_singleton)
+            .is_some_and(|(owner, _)| {
+                owner.as_ref() != class_name
+                    && Self::replace_model_class(ret, &owner, class_name) != *ret
+            })
     }
 
     fn replace_model_class(ty: &Type, from: &str, to: &str) -> Type {
@@ -10912,6 +11495,11 @@ impl TypeRegistry {
             let resolved = Self::deferred_self_return(&resolved, &resolved_receiver);
             let resolved =
                 Self::keep_receiver_type_arguments(resolved, &resolved_receiver, &method_name);
+            let resolved = if prefer_singleton {
+                resolved
+            } else {
+                self.column_type_under_untyped_override(receiver_class, &method_name, resolved)
+            };
             if Self::is_concrete_for_global_resolve(&resolved) {
                 resolved
             } else if let Some(ivar_ty) =
@@ -11030,6 +11618,11 @@ impl TypeRegistry {
                             budget,
                         );
                         visiting.remove(&(*class_name, *method_name));
+                        let resolved = self.column_type_under_untyped_override(
+                            class_name,
+                            method_name,
+                            resolved,
+                        );
                         if Self::is_concrete_for_global_resolve(&resolved) {
                             self.bind_instance_outside_ref_class(
                                 context_class,
@@ -12113,6 +12706,10 @@ impl TypeRegistry {
                 if let Some(block) = own_block {
                     resolved = Self::substitute_block_return_refs(&resolved, &|| block.clone());
                 }
+                if !is_singleton {
+                    resolved =
+                        self.column_type_under_untyped_override(ref_class, method_name, resolved);
+                }
                 if resolved != Type::Untyped {
                     return self.bind_instance_outside_ref_class(class_name, ref_class, resolved);
                 }
@@ -13117,7 +13714,8 @@ impl TypeRegistry {
         }
     }
 
-    /// The caller-context walk resolves parameter and source-method return refs. Every other
+    /// The caller-context walk resolves parameter refs, source-method return refs, and calls
+    /// on a receiver (`self.name` in a file without `name`). Every other
     /// node is rebuilt from its children, which reproduces the input exactly — except
     /// `Type::Union`, which goes back through `from_type_vec_preserve_untyped` and can
     /// come out re-normalized. A subtree with neither is handed straight back.
@@ -13155,10 +13753,10 @@ impl TypeRegistry {
             | Type::PatternTrailingRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
-            | Type::ReceiverMethodRef(subject, _)
             | Type::SplatRef(subject) => {
                 Self::call_site_walk_is_identity(subject, resolve_method_return_refs)
             }
+            Type::ReceiverMethodRef(..) => false,
             Type::Proc(proc_type) => {
                 Self::call_site_walk_is_identity(&proc_type.return_type, resolve_method_return_refs)
             }
@@ -13431,11 +14029,25 @@ impl TypeRegistry {
                             if !visiting.insert(key.clone()) {
                                 return None;
                             }
-                            // `self` in the return is the receiver (`dup`, `to_sym`).
+                            // `self` and `instance` in the return are the receiver (`dup`,
+                            // `Model.create`).
+                            let prefer_singleton = matches!(resolved_receiver, Type::Singleton(_));
                             let resolved = self
-                                .lookup_argless_receiver_return(&receiver_class, method_name, false)
+                                .lookup_argless_receiver_return(
+                                    &receiver_class,
+                                    method_name,
+                                    prefer_singleton,
+                                )
+                                .filter(|return_type| {
+                                    !self.return_names_ancestor_owner(
+                                        &receiver_class,
+                                        method_name.as_str(),
+                                        prefer_singleton,
+                                        return_type,
+                                    )
+                                })
                                 .map(|return_type| {
-                                    let return_type = Self::substitute_self_type(
+                                    let return_type = Self::deferred_self_return(
                                         &return_type,
                                         &resolved_receiver,
                                     );
@@ -15286,44 +15898,55 @@ impl TypeRegistry {
 
     pub fn apply_mixin_hook_mixins(&mut self) {
         if !self.mixin_hook_mixins_applied {
-            if self.has_mixin_hook_mixins {
-                for _ in 0..8 {
-                    let mut additions: Vec<(String, String, MixinKind)> = Vec::new();
-                    for (class_name, data) in &self.class_data {
-                        for mixin in &data.mixins {
-                            let hook_owner = self
-                                .resolve_scoped_class_ref(class_name, mixin.module_name.as_ref());
-                            let Some(hook_owner_data) = self.class_data.get(hook_owner.as_str())
-                            else {
-                                continue;
-                            };
-                            let hook_mixins = hook_owner_data.hook_mixins_by_kind(&mixin.kind);
-                            for hook_mixin in hook_mixins {
-                                let target = self.resolve_mixin_hook_mixin_target(
-                                    &hook_owner,
-                                    hook_mixin.module_name.as_ref(),
-                                );
-                                additions.push((
-                                    class_name.to_string(),
-                                    target,
-                                    hook_mixin.kind.clone(),
-                                ));
-                            }
-                        }
-                    }
-                    let mut changed = false;
-                    for (class_name, target, kind) in additions {
-                        changed |= self.add_mixin(&class_name, &target, kind);
-                    }
-                    if !changed {
-                        break;
-                    }
+            self.apply_deferred_constant_mixins();
+            // A class macro can add a mixin whose hook adds more, and a hook can extend the
+            // module that defines a macro, so both repeat until neither adds a mixin.
+            loop {
+                self.apply_hook_mixins();
+                if !self.apply_class_macro_surfaces() {
+                    break;
                 }
             }
             self.add_mixin_hook_call_sites();
             self.mixin_hook_mixins_applied = true;
         }
         self.apply_includer_bound_dsl();
+    }
+
+    fn apply_hook_mixins(&mut self) {
+        if self.has_mixin_hook_mixins {
+            for _ in 0..8 {
+                let mut additions: Vec<(String, String, MixinKind)> = Vec::new();
+                for (class_name, data) in &self.class_data {
+                    for mixin in &data.mixins {
+                        let hook_owner =
+                            self.resolve_scoped_class_ref(class_name, mixin.module_name.as_ref());
+                        let Some(hook_owner_data) = self.class_data.get(hook_owner.as_str()) else {
+                            continue;
+                        };
+                        let hook_mixins = hook_owner_data.hook_mixins_by_kind(&mixin.kind);
+                        for hook_mixin in hook_mixins {
+                            let target = self.resolve_mixin_hook_mixin_target(
+                                &hook_owner,
+                                hook_mixin.module_name.as_ref(),
+                            );
+                            additions.push((
+                                class_name.to_string(),
+                                target,
+                                hook_mixin.kind.clone(),
+                            ));
+                        }
+                    }
+                }
+                let mut changed = false;
+                for (class_name, target, kind) in additions {
+                    changed |= self.add_mixin(&class_name, &target, kind);
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
     }
 
     pub fn add_required_ancestor(&mut self, class_name: &str, ancestor_name: &str) {
@@ -15641,6 +16264,10 @@ impl TypeRegistry {
         class_name: &str,
         generated_artifacts_present: bool,
     ) -> bool {
+        // A relation forwards the methods it does not define to its model class.
+        if Self::is_active_record_relation_base(class_name.trim_scope_prefix()) {
+            return false;
+        }
         let mut visited: Vec<String> = Vec::new();
         let mut touched_framework_base = false;
         if !self.ancestor_knowledge_complete_inner(
@@ -15652,6 +16279,7 @@ impl TypeRegistry {
         }
         if self.walked_closure_defines_method_missing(&visited)
             || self.walked_closure_has_dynamic_method_surface(&visited)
+            || self.walked_closure_runs_opening_mixin_hook(&visited)
         {
             return false;
         }
@@ -15663,11 +16291,12 @@ impl TypeRegistry {
         let inherits_active_record = self.class_inherits_from_active_record(class_name);
         // A table can name a model whose class is not in the analyzed source (`License` from an
         // `ee/` directory); its columns alone say nothing about the rest of its surface.
-        if !inherits_active_record && self.schema_column_names(class_name).is_some() {
+        let schema_columns = self.schema_columns(class_name);
+        if !inherits_active_record && schema_columns.is_some() {
             return false;
         }
         if inherits_active_record
-            && self.schema_column_names(class_name).is_none()
+            && schema_columns.is_none_or(|columns| columns.open)
             && !generated_surface_known
         {
             return false;
@@ -15702,6 +16331,15 @@ impl TypeRegistry {
             &mut touched_framework_base,
         );
         generated_artifacts_present && self.walked_closure_has_declaration_backed_methods(&visited)
+    }
+
+    pub(crate) fn is_active_record_relation_base(name: &str) -> bool {
+        matches!(
+            name,
+            "ActiveRecord::Relation"
+                | "ActiveRecord::AssociationRelation"
+                | "ActiveRecord::Associations::CollectionProxy"
+        )
     }
 
     fn class_inherits_from_active_record(&self, class_name: &str) -> bool {
@@ -16493,6 +17131,38 @@ mod tests {
     }
 
     #[test]
+    fn arguments_bind_parameters_by_position() {
+        let param = |name: &str, kind| ParamInfo {
+            name: name.to_string(),
+            kind,
+            default_type: None,
+        };
+        let bound = |params: &[ParamInfo], position| -> Vec<String> {
+            params_bound_at(params, position)
+                .into_iter()
+                .map(|param| param.name.clone())
+                .collect()
+        };
+        let params = [
+            param("a", ParamKind::Required),
+            param("b", ParamKind::Optional),
+            param("rest", ParamKind::Rest),
+            param("key", ParamKind::KeywordOptional),
+        ];
+        assert_eq!(bound(&params, Some(0)), ["a"]);
+        assert_eq!(bound(&params, Some(1)), ["b"]);
+        assert_eq!(bound(&params, Some(5)), ["rest"]);
+        assert_eq!(bound(&params, None), ["a", "b", "rest", "key"]);
+        assert!(bound(&params[..2], Some(2)).is_empty());
+        let post_required = [
+            param("a", ParamKind::Required),
+            param("rest", ParamKind::Rest),
+            param("z", ParamKind::Required),
+        ];
+        assert_eq!(bound(&post_required, Some(0)), ["a", "rest", "z"]);
+    }
+
+    #[test]
     fn method_index_freeze_round_trip() {
         let mut index = MethodIndex::default();
         index.set_slot(Sym::new("save"), false, 0);
@@ -16754,6 +17424,28 @@ mod tests {
     }
 
     #[test]
+    fn generated_column_reader_method_stays_pure_but_a_source_override_does_not() {
+        let mut registry = TypeRegistry::new();
+        registry.register_dirty_pattern_columns(
+            "Post",
+            vec![
+                (Sym::new("title"), Type::String),
+                (Sym::new("body"), Type::String),
+            ],
+        );
+        let start = registry.method_defs_len("Post");
+        registry.add_method_def("Post", test_method("title", Type::String));
+        registry.add_method_def("Post", test_method("title=", Type::String));
+        registry.add_method_def("Post", test_method("body", Type::String));
+        registry.mark_methods_synthetic_dsl_from("Post", start);
+        // a `def body` in the model may do more than read the column.
+        registry.add_method_def("Post", test_method("body", Type::String));
+        assert!(registry.is_pure_ivar_reader_method("Post", "title", false));
+        assert!(!registry.is_pure_ivar_reader_method("Post", "title=", false));
+        assert!(!registry.is_pure_ivar_reader_method("Post", "body", false));
+    }
+
+    #[test]
     fn method_visibility_merges_add_if_absent() {
         let mut source = TypeRegistry::new();
         source.set_method_visibility("A", "keep", false, Some(Visibility::Private));
@@ -16999,6 +17691,19 @@ mod tests {
         registry.set_superclass("Item", "ApplicationRecord");
 
         assert!(registry.ancestor_knowledge_complete("Item"));
+    }
+
+    #[test]
+    fn open_schema_columns_leave_the_method_surface_unproven() {
+        let mut registry = TypeRegistry::new();
+        declare_class(&mut registry, "Item");
+        registry.set_superclass("Item", "ApplicationRecord");
+        registry.register_dirty_pattern_columns("Item", vec![(Sym::new("id"), Type::Integer)]);
+        assert!(registry.method_surface_knowledge_complete("Item", false));
+
+        registry.mark_schema_columns_open("Item");
+        assert!(!registry.method_surface_knowledge_complete("Item", false));
+        assert!(registry.schema_column_names("Item").is_none());
     }
 
     #[test]

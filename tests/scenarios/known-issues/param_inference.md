@@ -315,3 +315,42 @@ class Alert
   def initialize: (?title: String?, ?alert_options: untyped) -> void
 end
 ```
+
+## A nil guard on a parameter keeps its call-site type in the ivar
+
+```ruby
+class Name
+  attr_reader :value
+
+  def initialize(value:)
+    raise ArgumentError unless value
+    @value = value
+  end
+end
+
+class NilCheckedName
+  attr_reader :value
+
+  def initialize(value:)
+    raise ArgumentError if value.nil?
+    @value = value
+  end
+end
+
+Name.new(value: "x")
+NilCheckedName.new(value: "x")
+```
+
+### result
+
+```rbs
+class Name
+  def value: -> String
+  def initialize: (value: String) -> void
+end
+
+class NilCheckedName
+  def value: -> String
+  def initialize: (value: String) -> void
+end
+```

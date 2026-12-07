@@ -516,7 +516,8 @@ impl CoverageAccumulator {
             };
 
             for method in &data.methods {
-                if method.origin.is_rbs_file_source() || method.origin.is_synthetic_dsl() {
+                // The same methods the RBS output prints.
+                if method.origin.is_rbs_file_source() {
                     continue;
                 }
                 let signature = registry.lookup_method_sig_exact(

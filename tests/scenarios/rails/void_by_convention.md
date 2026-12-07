@@ -91,6 +91,248 @@ class Member < ApplicationRecord
 end
 ```
 
+## A method that returns a literal beside an unknown call stays untyped
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def assign_to(group)
+    return false if group.nil?
+
+    begin
+      mystery_call.frobnicate(group)
+    rescue ArgumentError
+      false
+    end
+  end
+
+  def set_checked(flag)
+    if flag
+      mystery_call.frobnicate
+    else
+      :skipped
+    end
+  end
+
+  def set_listed
+    mystery_call.each { |item| return [item] if item }
+    mystery_call.frobnicate
+  end
+end
+
+class MysteryJob < ApplicationJob
+  def perform
+    mystery_call.frobnicate
+  rescue ArgumentError
+    true
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def assign_to: (untyped group) -> untyped
+  def set_checked: (untyped flag) -> untyped
+  def set_listed: -> untyped
+end
+
+class MysteryJob < ApplicationJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> untyped
+  def perform: -> untyped
+end
+```
+
+## A method that returns a variable beside an unknown call stays untyped
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_order(fallback)
+    order = mystery_call.frobnicate
+    return fallback unless order
+
+    order
+  end
+
+  def set_cached
+    return @cached if defined?(@cached)
+
+    @cached = mystery_call.frobnicate
+  end
+end
+
+class MysteryJob < ApplicationJob
+  def perform
+    response = mystery_call.frobnicate
+    mystery_call.log(response)
+    response
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_order: (untyped fallback) -> untyped
+  def set_cached: -> untyped
+end
+
+class MysteryJob < ApplicationJob
+  def self.perform_later: -> (false | MysteryJob)
+  def self.perform_now: -> untyped
+  def perform: -> untyped
+end
+```
+
+## A predicate is not void by convention
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_flag? = mystery_call.frobnicate
+
+  def set_flag = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_flag?: -> untyped
+  def set_flag: -> void
+end
+```
+
+## A method whose value its own file uses stays untyped
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def attributes_for(time)
+    { pick_up_at: set_pick_up_at(time), label: "#{set_label}" }
+  end
+
+  def set_pick_up_at(time) = mystery_call.clamp(time)
+
+  def set_label = mystery_call.frobnicate
+
+  def refresh
+    set_touched
+    return set_stamp if mystery_call
+
+    set_stamp
+  end
+
+  def set_touched = mystery_call.frobnicate
+
+  def set_stamp = mystery_call.frobnicate
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def attributes_for: (untyped time) -> { pick_up_at: untyped, label: String }
+  def set_pick_up_at: (untyped time) -> untyped
+  def set_label: -> untyped
+  def refresh: -> void
+  def set_touched: -> void
+  def set_stamp: -> void
+end
+```
+
+## A method that only assigns or returns nil beside an unknown call is void
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_flag(flag)
+    self.flag = flag ? false : mystery_call.frobnicate
+  end
+
+  def flag=(value)
+    @flag = value
+  end
+
+  def set_early(flag)
+    return if flag
+    return nil unless mystery_call
+
+    mystery_call.frobnicate
+  end
+
+  def set_nested
+    helper = -> { return true }
+    mystery_call.frobnicate(helper)
+  end
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_flag: (untyped flag) -> void
+  def flag=: (untyped value) -> untyped
+  def set_early: (untyped flag) -> void
+  def set_nested: -> void
+end
+```
+
+## A set_ method is void wherever the unknown method it calls is defined
+
+### update
+
+```ruby
+class Member < ApplicationRecord
+  def set_early = label
+
+  def label
+    if @custom
+      @custom
+    else
+      "default"
+    end
+  end
+
+  def custom=(value)
+    @custom = value
+  end
+
+  def set_late = label
+
+  def set_stored
+    self.custom = label
+  end
+
+  def show_late = label
+end
+```
+
+### result
+
+```rbs
+class Member < ApplicationRecord
+  def set_early: -> void
+  def label: -> untyped
+  def custom=: (untyped value) -> untyped
+  def set_late: -> void
+  def set_stored: -> void
+  def show_late: -> untyped
+end
+```
+
 ## A caller of a set_ method sees its type
 
 ### update
