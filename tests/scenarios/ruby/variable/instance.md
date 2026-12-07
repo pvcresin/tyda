@@ -917,3 +917,35 @@ class Node
   def child: -> LocalEnv
 end
 ```
+
+## An ivar set from a parameter keeps the unknown part of a partly unknown argument
+
+```ruby
+class Line
+  attr_reader :extensions
+
+  def initialize(extensions)
+    @extensions = extensions
+  end
+end
+
+class Spec
+  def data(file)
+    extensions = file.ready? ? file.parts : []
+    Line.new(extensions)
+  end
+end
+```
+
+### result
+
+```rbs
+class Line
+  def extensions: -> untyped
+  def initialize: (untyped extensions) -> void
+end
+
+class Spec
+  def data: (untyped file) -> Line
+end
+```

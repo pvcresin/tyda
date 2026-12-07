@@ -8715,6 +8715,25 @@ fn diagnostics_block_parameters_on_an_unknown_receiver_are_not_nil() {
     }
 }
 
+// Known issue: on an unknown receiver, methods named like an iteration (`each`,
+// `each_with_index`, ...) are taken to yield one element and no keyword. The receiver is
+// unknown, so a second value in `*rest` and a keyword should be `untyped`, as they are for
+// `select` and `map`.
+#[test]
+fn known_issue_each_on_an_unknown_receiver_yields_exactly_one_value() {
+    for block in [
+        "each { |*rest| rest[1].name }",
+        "each { |item, limit: nil| limit.name }",
+    ] {
+        let names = unknown_receiver_block_diagnostics(block);
+        assert_eq!(
+            names,
+            ["name"],
+            "known issue fixed; move `{block}` to the test above"
+        );
+    }
+}
+
 // A block with a keyword or block parameter still binds the values a method of this file
 // yields, and so do the numbered parameters of a `super` block. A keyword that is not yielded
 // has its default.
@@ -9033,6 +9052,64 @@ fn known_issue_coverage_skips_a_block_on_a_waiting_receiver_in_an_assignment() {
         assignment["method_call"]["total"].as_u64().unwrap()
             < statement["method_call"]["total"].as_u64().unwrap(),
         "known issue fixed; expect the statement's count: {assignment}\n{statement}"
+    );
+}
+
+// Known issue: coverage takes a local whose name starts with `_` (`_1`, `_item`) for a constant,
+// so an untyped one counts as an unknown `constant_reference`. It should be a `value` site.
+#[test]
+fn known_issue_coverage_counts_an_underscore_local_as_a_constant_reference() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("viewer.rb"),
+        "class Viewer\n  def show(list) = list.select { _1 }\nend\n",
+    )
+    .expect("failed to write source");
+    let report = project_coverage_by_kind(dir.path());
+    assert_eq!(
+        report["constant_reference"]["unknown"].as_u64(),
+        Some(1),
+        "known issue fixed; expect no constant reference: {report}"
+    );
+}
+
+// Known issue: `extensions` is `untyped`, because one arm of the argument is unknown, and the
+// reader of the ivar it is stored in should be `untyped` too (the scenario path gets this
+// right). The CLI keeps only the known arm, so the reader is the empty array `[ ]`.
+#[test]
+fn known_issue_ivar_from_a_partly_unknown_argument_drops_the_unknown_part() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("line.rb"),
+        concat!(
+            "class Line\n",
+            "  attr_reader :extensions\n",
+            "  def initialize(extensions)\n",
+            "    @extensions = extensions\n",
+            "  end\n",
+            "end\n",
+            "class Spec\n",
+            "  def data(file)\n",
+            "    extensions = file.ready? ? file.parts : []\n",
+            "    Line.new(extensions)\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def initialize: (untyped extensions) -> void\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def extensions: -> [ ]\n"),
+        "known issue fixed; drop this check and assert `def extensions: -> untyped`: {stdout}"
     );
 }
 
