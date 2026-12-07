@@ -37,7 +37,7 @@ impl<'a> InferenceEngine<'a> {
         )?;
         let mut block_scope = scope.fork_for_block();
         if let Some(params) = block.parameters() {
-            self.bind_block_param_types(
+            self.bind_call_block_param_types(
                 class_name,
                 &params,
                 &param_types,

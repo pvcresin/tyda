@@ -351,6 +351,10 @@ snapshot に置き換える（block 内の `n.to_s` や `n * 2` も型あり走�
 snapshot は `first_walk_call_snapshots` に残し、`missing_method` 診断はそちらで判定する。block 内の推論には
 `reduce` の累積値などまだ粗い部分があり、hover の改善で診断を変えない（誤検出を増やさない）ためである。
 `proc` / `lambda` の block 引数は、型なし走査でも `untyped` として束縛する（未束縛のまま `nil` にしない）。
+block 引数は形によらず必ず束縛する（`bind_call_block_params`）。位置引数（番号付き引数 `_1`、`it`、分解、省略可能、`*rest` を含む）は
+yield された型を受け取り、yield に現れない keyword 引数は既定値の型、`**opts` は `Hash[Symbol, untyped]`、`&blk` は `untyped` になる。
+受け手やメソッドが分からず yield の内容が不明な block では、すべての引数を `untyped`、`*rest` を `Array[untyped]` とする
+（`bind_unknown_block_params`）。値が 1 つ渡されたとは見なさないので、`*rest` だけの block も 1 要素の tuple にならない。
 受け手が `untyped` や遅延参照（`Marshal.load(s)` のように後で解決する呼び出し）の block 付き呼び出しは、
 値の推論で block に入らない。それが文になっている呼び出しの連鎖の途中（`x.then { }.tap { |a| a.y }.tap { }`）や
 引数の中（`update(names: x.reject { |a| a.y })`）にある場合は、文の走査がその呼び出しを文と同じように 1 回走査する。

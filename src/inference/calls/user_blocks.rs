@@ -196,9 +196,6 @@ impl<'a> InferenceEngine<'a> {
         let block_local_names = Self::block_scoped_local_names(&block, parse_result);
         let named_requireds =
             Self::extract_block_required_param_infos_from_source(&block, parse_result);
-        let has_only_simple_positional_params = block
-            .parameters()
-            .is_some_and(|params| Self::block_has_only_simple_positional_params(&params));
         let has_only_plain_required_params = block
             .parameters()
             .is_some_and(|params| Self::block_has_only_plain_required_params(&params));
@@ -228,28 +225,19 @@ impl<'a> InferenceEngine<'a> {
                 parse_result.source(),
             );
         } else if let Some(params_node) = block.parameters() {
-            if let Some(np) = params_node.as_numbered_parameters_node() {
-                for i in 0..(np.maximum() as usize) {
-                    let ty = block_param_types.get(i).cloned().unwrap_or(Type::Untyped);
-                    block_scope.set(&format!("_{}", i + 1), ty);
-                }
-            } else if params_node.as_it_parameters_node().is_some() {
-                let ty = block_param_types.first().cloned().unwrap_or(Type::Untyped);
-                block_scope.set("it", ty);
-            } else if has_only_simple_positional_params {
+            if block_param_types.is_empty() {
                 // Without a declared signature the yielded values are unknown, not missing.
-                let unknown_param_types;
-                let bound_param_types = if block_param_types.is_empty() {
-                    unknown_param_types =
-                        vec![Type::Untyped; Self::block_positional_param_count(&block)];
-                    &unknown_param_types
-                } else {
-                    &block_param_types
-                };
-                self.bind_block_param_types(
+                self.bind_unknown_block_params(
                     class_name,
                     &params_node,
-                    bound_param_types,
+                    parse_result,
+                    &mut block_scope,
+                );
+            } else {
+                self.bind_call_block_param_types(
+                    class_name,
+                    &params_node,
+                    &block_param_types,
                     parse_result,
                     &mut block_scope,
                 );

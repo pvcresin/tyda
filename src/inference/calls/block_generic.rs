@@ -63,7 +63,7 @@ impl<'a> InferenceEngine<'a> {
         };
         let (arg_types, _) =
             self.collect_call_arg_types_with_kw_skip(call_node, parse_result, class_name, scope, 0);
-        self.bind_block_param_types(
+        self.bind_call_block_param_types(
             class_name,
             &params_node,
             &arg_types,
@@ -534,9 +534,6 @@ impl<'a> InferenceEngine<'a> {
 
         let named_requireds =
             Self::extract_block_required_param_infos_from_source(&block, parse_result);
-        let has_only_simple_positional_params = block
-            .parameters()
-            .is_some_and(|params| Self::block_has_only_simple_positional_params(&params));
         let has_only_plain_required_params = block
             .parameters()
             .is_some_and(|params| Self::block_has_only_plain_required_params(&params));
@@ -685,7 +682,7 @@ impl<'a> InferenceEngine<'a> {
                 } else {
                     block_scope.set("it", ty);
                 }
-            } else if has_only_simple_positional_params {
+            } else {
                 self.bind_block_param_types(
                     class_name,
                     &params_node,

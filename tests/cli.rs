@@ -8682,28 +8682,88 @@ fn diagnostics_check_a_block_in_an_argument_on_a_waiting_receiver() {
     }
 }
 
-// Known issue: a parameter of a block on an unknown receiver is `nil` unless it is a plain name
-// (`|item|`), so the call on it is reported. It should be `untyped`, with no diagnostic.
+/// The methods reported missing in `list.<call>`, where `list` is an untyped parameter.
+fn unknown_receiver_block_diagnostics(block: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("viewer.rb"),
+        format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
+    )
+    .expect("failed to write source");
+    diagnostic_method_names(&diagnostics_for_target(dir.path()))
+}
+
+// A parameter of a block on an unknown receiver is `untyped`, not `nil`, whatever its form.
 #[test]
-fn known_issue_block_parameters_on_an_unknown_receiver_are_nil() {
+fn diagnostics_block_parameters_on_an_unknown_receiver_are_not_nil() {
     for block in [
         "select { _1.name }",
+        "select { _2.name }",
         "select { |item,| item.name }",
-        "select { |item, *rest| item.name }",
-        "select { |item, count = 1| item.name }",
-        "map { |item, strict: true| item.name }",
+        "select { |item, *rest| item.name + rest.name }",
+        "select { |*rest| rest[1].name }",
+        "select { |item, (left, right)| item.name + left.name }",
+        "select { |item, count = 1| item.name + count.name }",
+        "map { |*rest| rest[1].name }",
+        "map { |item, strict: true| item.name + strict.name }",
+        "map { |item, **options| options.name }",
+        "map { |item, &callback| callback.name }",
+        "select do |item|\n    item.name\n  rescue StandardError\n    false\n  end",
     ] {
-        let dir = tempfile::tempdir().expect("failed to create tempdir");
-        fs::write(
-            dir.path().join("viewer.rb"),
-            format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
-        )
-        .expect("failed to write source");
-        let stdout = diagnostics_for_target(dir.path());
-        assert!(
-            stdout.contains("Method `name` not found for `NilClass`"),
-            "known issue fixed; expect no diagnostic for `{block}`: {stdout}"
-        );
+        let names = unknown_receiver_block_diagnostics(block);
+        assert!(names.is_empty(), "{block}: {names:?}");
+    }
+}
+
+// A block with a keyword or block parameter still binds the values a method of this file
+// yields, and so do the numbered parameters of a `super` block. A keyword that is not yielded
+// has its default.
+#[test]
+fn diagnostics_block_parameters_beside_a_keyword_take_the_yielded_values() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("pairs.rb"),
+        r#"class Pairs
+  def each_pair = yield(1, "a")
+
+  def show
+    each_pair { |number, label, strict: nil, &callback| number.first_gap; label.second_gap; strict.third_gap }
+    each_pair { |*all, **options| all.first.rest_gap }
+  end
+end
+
+class Labels < Pairs
+  def each_pair
+    super { _2.super_gap }
+  end
+end
+"#,
+    )
+    .expect("failed to write source");
+    let stdout = diagnostics_for_target(dir.path());
+    let mut reported: Vec<(String, String)> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|d| d["code"] == "missing_method")
+        .map(|d| {
+            (
+                d["method_name"].as_str().unwrap_or_default().to_string(),
+                d["message"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    reported.sort();
+    let expected = [
+        ("first_gap", "Integer"),
+        ("rest_gap", "Integer"),
+        ("second_gap", "String"),
+        ("super_gap", "String"),
+        ("third_gap", "NilClass"),
+    ];
+    assert_eq!(reported.len(), expected.len(), "{stdout}");
+    for ((method, message), (expected_method, receiver)) in reported.iter().zip(expected) {
+        assert_eq!(method, expected_method, "{stdout}");
+        assert!(message.ends_with(&format!("for `{receiver}`")), "{stdout}");
     }
 }
 

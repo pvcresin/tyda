@@ -204,7 +204,7 @@ class DeferredArrayTransformationOverride
   def mapped: -> :source_map
   def collected: -> :source_collect
   def values: -> [ ]
-  def load_raw: (nil _value) -> :deferred
+  def load_raw: (untyped _value) -> :deferred
 end
 ```
 

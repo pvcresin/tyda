@@ -631,10 +631,9 @@ impl<'a> InferenceEngine<'a> {
                         0,
                     )))));
                 }
-                let (block_return, control_type) = self.infer_block_return_with_param_types(
+                let (block_return, control_type) = self.infer_block_return_with_unknown_params(
                     class_name,
                     &block,
-                    std::slice::from_ref(&Type::Untyped),
                     parse_result,
                     scope,
                 );

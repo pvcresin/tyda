@@ -80,6 +80,117 @@ class Object < BasicObject
 end
 ```
 
+## Block parameters are `untyped` when the receiver is unknown
+
+### update
+
+```ruby
+class Pairs
+  def labels(list)
+    out = []
+    list.select { out << _1.to_s }
+    out
+  end
+
+  def picked(list)
+    last = 0
+    list.map { last = _1 }
+    last
+  end
+
+  def names(list)
+    out = []
+    list.select { |name,| out << name }
+    out
+  end
+
+  def rest(list)
+    out = nil
+    list.select { |*rest| out = rest }
+    out
+  end
+
+  def options(list)
+    out = nil
+    list.select { |item, strict: true, **options, &callback| out = [item, strict, options, callback] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Pairs
+  def labels: (untyped list) -> Array[untyped]
+  def picked: (untyped list) -> untyped
+  def names: (untyped list) -> Array[untyped]
+  def rest: (untyped list) -> Array[untyped]?
+  def options: (untyped list) -> [untyped, untyped, Hash[Symbol, untyped], untyped]?
+end
+```
+
+## Block parameters beside a keyword or block parameter take the yielded values
+
+### update
+
+```ruby
+class Pairs
+  def each_pair = yield(1, "a")
+
+  def firsts
+    found = []
+    each_pair { found << _1 }
+    found
+  end
+
+  def all
+    out = nil
+    each_pair { |*all, strict: true| out = [all, strict] }
+    out
+  end
+
+  def labeled
+    out = nil
+    each_pair { |number, label = "z", strict: true, &callback| out = [number, label, strict, callback] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Pairs
+  def each_pair: [R] { (Integer, String) -> R } -> R
+  def firsts: -> Array[1]
+  def all: -> [[1, "a"], true]
+  def labeled: -> [1, "a", true, untyped]
+end
+```
+
+## Numbered parameters in an `instance_exec` block take the arguments
+
+### update
+
+```ruby
+class Runner
+  def run(target)
+    out = nil
+    target.instance_exec(1, "a") { out = [_1, _2] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Runner
+  def run: (untyped target) -> [1, "a"]?
+end
+```
+
 ## block local variable (`;`)
 
 ### update
