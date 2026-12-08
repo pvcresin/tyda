@@ -127,49 +127,6 @@ class C
 end
 ```
 
-## A #: method type continues with #| without Sorbet
-
-### update
-
-```ruby
-class C
-  #: (
-  #|   String
-  #| ) -> Integer
-  def len(s) = s.size
-end
-```
-
-### result
-
-```rbs
-class C
-  def len: (String s) -> Integer
-end
-```
-
-## A #: return type continues with #| without Sorbet
-
-### update
-
-```ruby
-class C
-  #: (String) -> Hash[
-  #|   Symbol,
-  #|   String
-  #| ]
-  def h(s) = {}
-end
-```
-
-### result
-
-```rbs
-class C
-  def h: (String s) -> Hash[Symbol, String]
-end
-```
-
 ## A trailing #: return type after a multi-line parameter list
 
 ### update

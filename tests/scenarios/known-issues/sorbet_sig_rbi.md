@@ -113,8 +113,8 @@ end
 
 ```ruby
 class A
-  LIMIT = compute
   def self.compute = 1
+  LIMIT = compute
   def lim = LIMIT
 end
 ```
@@ -130,6 +130,7 @@ end
 ```rbs
 class A
   LIMIT: Integer
+
   def self.compute: -> 1
   def lim: -> Integer
 end

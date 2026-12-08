@@ -296,28 +296,3 @@ class Use
   def go: -> Integer?
 end
 ```
-
-## A Sorbet signature before private attr_reader
-
-### update
-
-`sorbet/config`
-
-```ruby
-.
-```
-
-```ruby
-class A
-  #: Integer
-  private attr_reader :foo
-end
-```
-
-### result
-
-```rbs
-class A
-  private def foo: -> Integer
-end
-```

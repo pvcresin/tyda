@@ -686,12 +686,12 @@ class HolderUser
 end
 ```
 
-## A class type parameter comment binds through new in another file
+## A class type parameter from @rbs generic binds through new in another file
 
 ### update
 
 ```ruby
-#: [E]
+# @rbs generic E
 class Box
   #: (E) -> void
   def initialize(v)

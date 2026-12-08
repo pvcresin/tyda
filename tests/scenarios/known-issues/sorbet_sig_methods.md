@@ -12,6 +12,7 @@
 
 ```ruby
 class A
+  extend T::Sig
   sig(:final) { returns(Integer) }
   def c = 1
 end
@@ -21,6 +22,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def c: -> Integer
 end
 ```
@@ -62,6 +65,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { returns(Integer) }
   attr_reader :count
   def initialize
@@ -74,6 +78,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def count: -> Integer
   def initialize: -> void
 end
@@ -91,6 +97,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { params(name: String).returns(String) }
   attr_writer :name
 end
@@ -100,6 +107,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def name=: (String name) -> String
 end
 ```
@@ -116,6 +125,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { returns(T.nilable(String)) }
   attr_accessor :label
   def initialize
@@ -128,6 +138,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def label: -> String?
   def label=: (String? label) -> String?
   def initialize: -> void
@@ -146,6 +158,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { returns(Integer) }
   attr_accessor :x, :y
 end
@@ -155,6 +168,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def x: -> Integer
   def x=: (Integer x) -> Integer
   def y: -> Integer
@@ -174,6 +189,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { returns(T.nilable(Integer)) }
   attr_accessor :foo
   def peek = @foo
@@ -184,6 +200,8 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def foo: -> Integer?
   def foo=: (Integer? foo) -> Integer?
   def peek: -> Integer?
@@ -202,6 +220,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { params(args: Integer, opts: String, blk: T.proc.returns(Integer)).void }
   def initialize(*args, **opts, &blk)
     @a = args
@@ -218,10 +237,12 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def initialize: (*Integer args, **String opts) { () -> Integer } -> void
   def a2: -> Array[Integer]
   def o2: -> Hash[Symbol, String]
-  def b2: -> ^() -> Integer
+  def b2: -> (^() -> Integer)
 end
 ```
 
@@ -237,6 +258,7 @@ end
 
 ```ruby
 class A
+  extend T::Sig
   sig { returns(T::Array[Integer]) }
   def items
     @items ||= T.let([], T.nilable(T::Array[Integer]))
@@ -249,7 +271,43 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def items: -> Array[Integer]
   def peek: -> Array[Integer]?
+end
+```
+
+## Ivars written in a Sorbet sig initialize keep their types
+
+### update
+
+`sorbet/config`
+
+```ruby
+.
+```
+
+```ruby
+class A
+  extend T::Sig
+
+  sig { void }
+  def initialize
+    @x = T.let(42, Integer)
+  end
+
+  def gx = @x
+end
+```
+
+### result
+
+```rbs
+class A
+  extend T::Sig
+
+  def initialize: -> void
+  def gx: -> Integer
 end
 ```

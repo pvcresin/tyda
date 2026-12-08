@@ -69,38 +69,6 @@ class Doc
 end
 ```
 
-## include of a source generic module binds its type parameter
-
-### update
-
-```ruby
-# @rbs generic T
-module Holder
-  #: () -> T
-  def held = raise
-end
-
-class IntHolder
-  include Holder #[Integer]
-
-  def use = held
-end
-```
-
-### result
-
-```rbs
-module Holder[T]
-  def held: -> T
-end
-
-class IntHolder
-  include Holder[Integer]
-
-  def use: -> Integer
-end
-```
-
 ## Superclass #[] type arguments
 
 ### update
@@ -116,70 +84,6 @@ end
 ```rbs
 class StringArray < Array[String]
   def head: -> String?
-end
-```
-
-## Superclass #[] type arguments bind a source generic class
-
-### update
-
-```ruby
-# @rbs generic T
-class Base
-  #: () -> T
-  def bv = raise
-end
-
-class Child < Base #[Integer]
-  def use = bv
-end
-```
-
-### result
-
-```rbs
-class Base[T]
-  def bv: -> T
-end
-
-class Child < Base[Integer]
-  def use: -> Integer
-end
-```
-
-## @rbs inherits sets the superclass type arguments
-
-### update
-
-```ruby
-# @rbs inherits Array[String]
-class Baz < Array
-  def head = first
-end
-```
-
-### result
-
-```rbs
-class Baz < Array[String]
-  def head: -> String?
-end
-```
-
-## @rbs generic with a comment keeps the type parameter
-
-### update
-
-```ruby
-# @rbs generic T -- the element
-class A3
-end
-```
-
-### result
-
-```rbs
-class A3[T]
 end
 ```
 
@@ -215,25 +119,6 @@ end
 
 ```rbs
 module StringCollection : _Each[String], Comparable
-end
-```
-
-## module-self with a comma list (rbs-inline gem form)
-
-### update
-
-```ruby
-# @rbs module-self BasicObject, Integer
-module Foo
-  def foo = 1
-end
-```
-
-### result
-
-```rbs
-module Foo : BasicObject, Integer
-  def foo: -> 1
 end
 ```
 

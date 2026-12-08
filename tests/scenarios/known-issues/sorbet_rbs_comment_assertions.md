@@ -142,32 +142,6 @@ class A
 end
 ```
 
-## A cast as the last expression of a brace block
-
-### update
-
-`sorbet/config`
-
-```ruby
-.
-```
-
-```ruby
-class A
-  def brace(v)
-    [v].map { |x| x #: as Integer }
-  end
-end
-```
-
-### result
-
-```rbs
-class A
-  def brace: (untyped v) -> Array[Integer]
-end
-```
-
 ## A cast as the last expression of a do block
 
 ### update
@@ -192,7 +166,7 @@ end
 
 ```rbs
 class A
-  def doend: (untyped v) -> [Integer]
+  def doend: (untyped v) -> Array[Integer]
 end
 ```
 

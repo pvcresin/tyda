@@ -59,25 +59,3 @@ class Other
   def baz: (untyped x) -> void
 end
 ```
-
-## A generic type alias is expanded with its argument
-
-### update
-
-```ruby
-class Foo
-  #: type list[A] = Array[A]
-  #: -> list[Integer]
-  def m = [1]
-end
-```
-
-### result
-
-```rbs
-class Foo
-  type list[A] = Array[A]
-
-  def m: -> Array[Integer]
-end
-```

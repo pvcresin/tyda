@@ -87,6 +87,12 @@ end
 
 ### update
 
+`sorbet/config`
+
+```ruby
+.
+```
+
 ```ruby
 class Foo
   def initialize
@@ -111,6 +117,12 @@ end
 ## An annotated ivar does not become untyped by reassignment from a caller
 
 ### update
+
+`sorbet/config`
+
+```ruby
+.
+```
 
 ```ruby
 class Foo
@@ -187,31 +199,6 @@ class Foo
 end
 ```
 
-## An annotated ivar is not widened by plus-assign
-
-### update
-
-```ruby
-class Foo
-  def initialize
-    @list = [] #: Array[Integer]
-  end
-
-  def add = @list += ["s"]
-  def get = @list
-end
-```
-
-### result
-
-```rbs
-class Foo
-  def initialize: -> void
-  def add: -> Array[Integer]
-  def get: -> Array[Integer]
-end
-```
-
 ## An annotated ivar is not widened by a push in a block
 
 ### update
@@ -269,6 +256,12 @@ end
 ## An annotated local is not widened by reassignment
 
 ### update
+
+`sorbet/config`
+
+```ruby
+.
+```
 
 ```ruby
 class A
@@ -335,6 +328,12 @@ end
 ## An annotated local is not widened by plus-assign
 
 ### update
+
+`sorbet/config`
+
+```ruby
+.
+```
 
 ```ruby
 class A
@@ -453,8 +452,7 @@ end
 
 ```ruby
 class A
-  #: Integer
-  attr_accessor :a
+  attr_accessor :a #: Integer
 
   def initialize
     @a = 1

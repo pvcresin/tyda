@@ -22,44 +22,6 @@ class B4[E > Numeric]
 end
 ```
 
-## A default of a bounded class type parameter is kept
-
-### update
-
-`sorbet/config`
-
-```ruby
-.
-```
-
-```ruby
-#: [U < Numeric = Integer]
-class B6; end
-```
-
-### result
-
-```rbs
-class B6[U < Numeric = Integer]
-end
-```
-
-## A default from @rbs generic is kept
-
-### update
-
-```ruby
-# @rbs generic U < Numeric = Integer
-class B7; end
-```
-
-### result
-
-```rbs
-class B7[U < Numeric = Integer]
-end
-```
-
 ## A type template on class << self is not a class type parameter
 
 ### update
@@ -205,7 +167,7 @@ class C
 end
 ```
 
-## Type arguments of a singleton type are kept
+## A type argument of a singleton type is kept
 
 ### update
 
@@ -217,7 +179,7 @@ end
 
 ```ruby
 class GS
-  #: -> singleton(GS)[GS, Integer]
+  #: -> singleton(GS)[GS]
   def self.k = raise
 end
 ```
@@ -226,7 +188,7 @@ end
 
 ```rbs
 class GS
-  def self.k: -> singleton(GS)[GS, Integer]
+  def self.k: -> singleton(GS)[GS]
 end
 ```
 

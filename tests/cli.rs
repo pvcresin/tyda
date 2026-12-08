@@ -762,7 +762,7 @@ fn known_issue_generic_method_called_from_another_file_returns_the_type_paramete
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("box.rb"),
-        r#"#: [E]
+        r#"# @rbs generic E
 class Box
   #: (E) -> void
   def initialize(v)

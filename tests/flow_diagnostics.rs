@@ -17,6 +17,15 @@ fn diagnostics_with_registry(
     workspace_registry: Option<&TypeRegistry>,
     compact: bool,
 ) -> Vec<tyda::diagnostics::TypeDiagnostic> {
+    diagnostics_in_project(source, workspace_registry, None, compact)
+}
+
+fn diagnostics_in_project(
+    source: &str,
+    workspace_registry: Option<&TypeRegistry>,
+    project_root: Option<PathBuf>,
+    compact: bool,
+) -> Vec<tyda::diagnostics::TypeDiagnostic> {
     let vendor_rbs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("vendor/rbs");
     let lazy_loader =
         LazyRbsLoader::from_rbs_roots(vec![vendor_rbs.join("core"), vendor_rbs.join("stdlib")]);
@@ -25,7 +34,7 @@ fn diagnostics_with_registry(
         rails_mode: false,
         dsl_activation: DslActivation::default(),
         project_versions: ProjectVersions::default(),
-        project_root: None,
+        project_root,
     };
     let snapshot = if compact {
         analyze_cli_diagnostic_target_snapshot_timed(
@@ -2552,25 +2561,33 @@ fn codes_in(source: &str, compact: bool) -> Vec<(u32, &'static str)> {
         .collect()
 }
 
+fn sorbet_codes_in(source: &str, compact: bool) -> Vec<(u32, &'static str)> {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    std::fs::create_dir_all(dir.path().join("sorbet")).expect("failed to create sorbet dir");
+    std::fs::write(dir.path().join("sorbet/config"), ".\n").expect("failed to write sorbet/config");
+    diagnostics_in_project(source, None, Some(dir.path().to_path_buf()), compact)
+        .into_iter()
+        .map(|diagnostic| (diagnostic.line, diagnostic.code))
+        .collect()
+}
+
 #[test]
 fn known_issue_push_to_a_declared_array_is_not_checked() {
     let source = concat!(
         "list = [] #: Array[Integer]\n",
         "list << \"s\"\n",
         "class Foo\n",
-        "  def initialize\n",
-        "    @list = [] #: Array[Integer]\n",
-        "  end\n",
-        "  def add(thing) = @list << thing\n",
+        "  # @rbs @list: Array[Integer]\n",
+        "  def initialize = @list = []\n",
+        "  def add = @list << \"s\"\n",
         "end\n",
-        "Foo.new.add(\"hi\")\n",
         "#: (Array[Integer]) -> void\n",
         "def fill(xs)\n",
         "  xs << \"s\"\n",
         "end\n",
     );
     // Known issue: `Array[Integer]#<<` takes an `Integer`, so each push of a String should be an
-    // `argument_type_mismatch` (lines 2, 7 and 12). Tyda does not check arguments against the
+    // `argument_type_mismatch` (lines 2, 6 and 10). Tyda does not check arguments against the
     // receiver's type arguments.
     for compact in [false, true] {
         assert_eq!(
@@ -2598,6 +2615,25 @@ fn known_issue_type_assertion_with_an_unrelated_value_is_not_reported() {
 #[test]
 fn known_issue_write_to_a_declared_variable_is_not_checked() {
     let source = concat!(
+        "class B\n",
+        "  # @rbs @w: Integer\n",
+        "  def set_w = @w = \"s\"\n",
+        "end\n",
+    );
+    // Known issue: the write puts a String into an ivar declared as Integer, so line 3 should be
+    // reported. Tyda does not check writes against the declared type.
+    for compact in [false, true] {
+        assert_eq!(
+            codes_in(source, compact),
+            [],
+            "known issue fixed (compact: {compact}); drop this check and expect the report"
+        );
+    }
+}
+
+#[test]
+fn known_issue_write_to_a_sorbet_declared_variable_is_not_checked() {
+    let source = concat!(
         "class A\n",
         "  def initialize\n",
         "    @x = 1 #: Integer\n",
@@ -2611,18 +2647,15 @@ fn known_issue_write_to_a_declared_variable_is_not_checked() {
         "    z\n",
         "  end\n",
         "end\n",
-        "class B\n",
-        "  # @rbs @w: Integer\n",
-        "  def set_w = @w = \"s\"\n",
-        "end\n",
     );
-    // Known issue: each write puts a String into a variable declared as Integer, so lines 6, 7,
-    // 10 and 16 should be reported. Tyda does not check writes against the declared type.
+    // Known issue: in a Sorbet project `#:` on an assignment and `T.let` declare the variable, so
+    // each write of a String should be reported (lines 6, 7 and 10). Tyda does not check writes
+    // against the declared type.
     for compact in [false, true] {
         assert_eq!(
-            codes_in(source, compact),
+            sorbet_codes_in(source, compact),
             [],
-            "known issue fixed (compact: {compact}); drop this check and expect the four reports"
+            "known issue fixed (compact: {compact}); drop this check and expect the three reports"
         );
     }
 }
@@ -2757,7 +2790,7 @@ fn known_issue_or_assign_with_a_nilable_declared_value_is_nilable() {
     // ivar for memoization (Sorbet reveals `Integer`). Tyda returns the declared nilable type.
     for compact in [false, true] {
         assert_eq!(
-            codes_in(source, compact),
+            sorbet_codes_in(source, compact),
             [(4, "return_type_mismatch"), (11, "return_type_mismatch")],
             "known issue fixed (compact: {compact}); drop this check and assert no diagnostics"
         );

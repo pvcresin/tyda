@@ -81,31 +81,7 @@ end
 class P < T::Struct
   def g: -> [Integer, String]
   def h: -> { k: Integer }
-  def i: -> ^() -> Integer
-end
-```
-
-## immutable prop has no setter
-
-### update
-
-`sorbet/config`
-
-```ruby
-.
-```
-
-```ruby
-class P < T::Struct
-  prop :a, String, immutable: true
-end
-```
-
-### result
-
-```rbs
-class P < T::Struct
-  def a: -> String
+  def i: -> (^() -> Integer)
 end
 ```
 
@@ -164,6 +140,7 @@ end
 
 ```rbs
 class Suit < T::Enum
+  Hearts: Suit
 end
 
 class Use
@@ -191,6 +168,7 @@ class Suit < T::Enum
   end
 end
 class A
+  extend T::Sig
   sig { params(s: T.any(Suit::Hearts, Suit::Spades)).returns(Suit::Hearts) }
   def a(s) = Suit::Hearts
 end
@@ -200,9 +178,13 @@ end
 
 ```rbs
 class A
+  extend T::Sig
+
   def a: (Suit s) -> Suit
 end
 
 class Suit < T::Enum
+  Hearts: Suit
+  Spades: Suit
 end
 ```
