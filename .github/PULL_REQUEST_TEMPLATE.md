@@ -1,4 +1,4 @@
-<!-- Title and body: English. Use an imperative title, like a commit subject. -->
+<!-- Title and body: English. Use an imperative title, like a commit subject. Keep the body short: reviewers read the diff for details. -->
 
 ## Background
 

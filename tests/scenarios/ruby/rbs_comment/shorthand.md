@@ -686,6 +686,37 @@ class HolderUser
 end
 ```
 
+## A class type parameter from @rbs generic binds through new in another file
+
+### update
+
+```ruby
+# @rbs generic E
+class Box
+  #: (E) -> void
+  def initialize(v)
+    @v = v
+  end
+
+  #: -> E
+  def get = @v
+end
+```
+
+```ruby
+class BoxUser
+  def value = Box.new(1).get
+end
+```
+
+### result
+
+```rbs
+class BoxUser
+  def value: -> Integer
+end
+```
+
 ## An interface embedded with @rbs!
 
 ### update
