@@ -203,7 +203,15 @@ impl<'a> InferenceEngine<'a> {
         if Self::can_track_ivar_write_locally(&write_node.value(), &value_type) {
             scope.set_self_fact(&ivar_name, value_type.clone());
         }
-        self.record_ivar_type(class_name, &ivar_name, value_type, scope);
+        let span = Self::fact_span(&write_node.location());
+        self.record_ivar_type(class_name, &ivar_name, value_type, scope, span);
+    }
+
+    /// The source span that names a call or a write among a body's facts.
+    pub(in crate::inference) fn fact_span(
+        location: &ruby_prism::Location<'_>,
+    ) -> Option<(usize, usize)> {
+        Some((location.start_offset(), location.end_offset()))
     }
 
     pub(in crate::inference) fn record_ivar_type(
@@ -212,14 +220,30 @@ impl<'a> InferenceEngine<'a> {
         ivar_name: &str,
         value_type: Type,
         scope: &Scope,
+        span: Option<(usize, usize)>,
     ) {
         if scope.singleton_dispatch {
             self.record_singleton_ivar(class_name, ivar_name, value_type);
         } else {
             let value_type = Self::ivar_value_outside_initialize(scope, value_type);
-            self.registry
-                .add_ivar_type(class_name, ivar_name, value_type);
+            self.add_instance_ivar_write(class_name, ivar_name, value_type, span);
         }
+    }
+
+    pub(in crate::inference) fn add_instance_ivar_write(
+        &mut self,
+        class_name: &str,
+        ivar_name: &str,
+        value_type: Type,
+        span: Option<(usize, usize)>,
+    ) {
+        self.note_body_fact(span, || BodyFactRecord::IvarWrite {
+            class_name: Sym::new(class_name),
+            ivar: Sym::new(ivar_name),
+            value: value_type.clone(),
+        });
+        self.registry
+            .add_ivar_type(class_name, ivar_name, value_type);
     }
 
     /// Stored ivar `ParamRef`s bind to `initialize` arguments, so another method's parameter is an

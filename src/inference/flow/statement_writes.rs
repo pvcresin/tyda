@@ -110,13 +110,8 @@ impl<'a> InferenceEngine<'a> {
         if Self::can_track_ivar_write_locally(&write_node.value(), &result_type) {
             scope.set_self_fact(&ivar_name, result_type.clone());
         }
-        if scope.singleton_dispatch {
-            self.record_singleton_ivar(class_name, &ivar_name, result_type);
-        } else {
-            let result_type = Self::ivar_value_outside_initialize(scope, result_type);
-            self.registry
-                .add_ivar_type(class_name, &ivar_name, result_type);
-        }
+        let span = Self::fact_span(&write_node.location());
+        self.record_ivar_type(class_name, &ivar_name, result_type, scope, span);
     }
 
     pub(in crate::inference) fn process_constant_or_write_statement(
@@ -339,13 +334,8 @@ impl<'a> InferenceEngine<'a> {
         if Self::can_track_ivar_write_locally(&write_node.value(), &result_type) {
             scope.set_self_fact(&ivar_name, result_type.clone());
         }
-        if scope.singleton_dispatch {
-            self.record_singleton_ivar(class_name, &ivar_name, result_type);
-        } else {
-            let result_type = Self::ivar_value_outside_initialize(scope, result_type);
-            self.registry
-                .add_ivar_type(class_name, &ivar_name, result_type);
-        }
+        let span = Self::fact_span(&write_node.location());
+        self.record_ivar_type(class_name, &ivar_name, result_type, scope, span);
     }
 
     pub(in crate::inference) fn process_instance_variable_and_write_statement(
@@ -369,13 +359,8 @@ impl<'a> InferenceEngine<'a> {
         if Self::can_track_ivar_write_locally(&write_node.value(), &result_type) {
             scope.set_self_fact(&ivar_name, result_type.clone());
         }
-        if scope.singleton_dispatch {
-            self.record_singleton_ivar(class_name, &ivar_name, result_type);
-        } else {
-            let result_type = Self::ivar_value_outside_initialize(scope, result_type);
-            self.registry
-                .add_ivar_type(class_name, &ivar_name, result_type);
-        }
+        let span = Self::fact_span(&write_node.location());
+        self.record_ivar_type(class_name, &ivar_name, result_type, scope, span);
     }
 
     pub(in crate::inference) fn process_global_variable_write_statement(

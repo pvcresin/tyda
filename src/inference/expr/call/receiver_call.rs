@@ -563,34 +563,38 @@ impl<'a> InferenceEngine<'a> {
                         method_is_singleton,
                     ));
                 }
-                self.record_inferred_call_site(&target_class, {
-                    let caller_context =
-                        self.call_site_caller_context_for_target(TargetedCallSite {
-                            target_class: &target_class,
-                            method_name,
+                self.record_inferred_call_site_at(
+                    &target_class,
+                    {
+                        let caller_context =
+                            self.call_site_caller_context_for_target(TargetedCallSite {
+                                target_class: &target_class,
+                                method_name,
+                                method_is_singleton,
+                                caller_class: class_name,
+                                scope,
+                                arg_types: &arg_types,
+                                keyword_arg_types: &kw_types,
+                                block: &block,
+                            });
+                        let keyword_arg_types = kw_types
+                            .into_iter()
+                            .map(|(name, ty)| (name.into(), ty))
+                            .collect();
+                        CallSite {
+                            method_name: method_name.into(),
                             method_is_singleton,
-                            caller_class: class_name,
-                            scope,
-                            arg_types: &arg_types,
-                            keyword_arg_types: &kw_types,
-                            block: &block,
-                        });
-                    let keyword_arg_types = kw_types
-                        .into_iter()
-                        .map(|(name, ty)| (name.into(), ty))
-                        .collect();
-                    CallSite {
-                        method_name: method_name.into(),
-                        method_is_singleton,
-                        arg_types,
-                        keyword_arg_types,
-                        keyword_rest_shape,
-                        block: block.map(Box::new),
-                        caller_context,
-                        open_splat,
-                        self_call: matches!(receiver, Node::SelfNode { .. }),
-                    }
-                });
+                            arg_types,
+                            keyword_arg_types,
+                            keyword_rest_shape,
+                            block: block.map(Box::new),
+                            caller_context,
+                            open_splat,
+                            self_call: matches!(receiver, Node::SelfNode { .. }),
+                        }
+                    },
+                    Self::fact_span(&call_node.location()),
+                );
             } else if self.coverage_recorder.is_some() && scoped_call_args.is_none() {
                 let _ = self.collect_call_arg_types_scoped(node, parse_result, class_name, scope);
             }

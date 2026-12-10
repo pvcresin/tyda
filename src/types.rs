@@ -229,6 +229,14 @@ impl Type {
         found
     }
 
+    /// Calls `f` with each reference to a block value in the type, outermost first.
+    pub(crate) fn for_each_block_yield_ref(&self, f: &mut impl FnMut(&Type)) {
+        if matches!(self, Type::BlockYieldRef(..)) {
+            f(self);
+        }
+        self.for_each_part(&mut |part| part.for_each_block_yield_ref(f));
+    }
+
     /// A reference to what `call` gives its block, with `f` applied to the receiver of the
     /// call.
     pub(crate) fn block_yield_with_receiver(

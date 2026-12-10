@@ -211,6 +211,10 @@ impl<'a> InferenceEngine<'a> {
             let grouped_call_sites = Self::group_call_sites_by_method(&data.call_sites);
             let mut all_param_types: Vec<Vec<Type>> = Vec::with_capacity(data.methods.len());
             let mut has_call_sites: Vec<bool> = Vec::with_capacity(data.methods.len());
+            // A call that gives a block value whose definition is not in this file says
+            // nothing yet about the parameters, so the method keeps its references for the
+            // merged files.
+            let mut waits_for_block_value: Vec<bool> = Vec::with_capacity(data.methods.len());
             let caller_ctx_memo = CallerCtxMemoScope::enter();
             for method in &data.methods {
                 let mut method_call_sites: Vec<&CallSite> = grouped_call_sites
@@ -232,6 +236,15 @@ impl<'a> InferenceEngine<'a> {
                     .map(|(site, forwarded)| forwarded.as_ref().unwrap_or(site))
                     .collect();
                 has_call_sites.push(!method_call_sites.is_empty());
+                waits_for_block_value.push(method_call_sites.iter().any(|site| {
+                    site.arg_types
+                        .iter()
+                        .chain(site.keyword_arg_types.iter().map(|(_, ty)| ty))
+                        .any(|ty| {
+                            ty.contains_block_yield_ref()
+                                && self.registry.without_unanswered_block_yields(ty) != *ty
+                        })
+                }));
                 let param_types = if method_call_sites
                     .iter()
                     .any(|site| Self::call_site_contains_method_ref(site))
@@ -268,11 +281,13 @@ impl<'a> InferenceEngine<'a> {
                 .methods
                 .iter()
                 .position(|method| method.name == "initialize" && !method.is_singleton)
+                .filter(|&init_idx| !waits_for_block_value[init_idx])
                 .and_then(|init_idx| {
+                    // An ivar keeps the type of a block value, not the reference to it.
                     let init_param_types: Vec<Type> = all_param_types
                         .get(init_idx)?
                         .iter()
-                        .cloned()
+                        .map(|ty| self.registry.with_settled_block_yields(ty))
                         .map(Type::widen_arg_for_param)
                         .collect();
                     init_param_types
@@ -291,7 +306,9 @@ impl<'a> InferenceEngine<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(idx, method)| {
-                    if !Self::method_needs_parameter_reference_resolution(method) {
+                    if !Self::method_needs_parameter_reference_resolution(method)
+                        || waits_for_block_value[idx]
+                    {
                         return None;
                     }
                     let mut param_types_with_defaults = all_param_types[idx].clone();

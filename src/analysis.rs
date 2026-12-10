@@ -573,6 +573,7 @@ pub fn replay_param_dependent_bodies(
                 positional,
                 keywords,
                 reads_other_files: request.reads_other_files,
+                records_block_value_facts: request.records_block_value_facts,
             })
         })
         .collect();

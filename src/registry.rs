@@ -413,6 +413,77 @@ pub struct ParamDependentBody {
     pub keywords: Vec<Sym>,
     /// The calls on method references that lost their arguments or block.
     pub reference_calls: Vec<ReferenceCall>,
+    /// The call sites and ivar writes the body recorded with a block value that waits for a
+    /// definition.
+    pub block_value_facts: Vec<BodyFact>,
+}
+
+/// A call site or an ivar write that a method body recorded, with the source span of the call
+/// or the write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyFact {
+    pub span: (usize, usize),
+    pub record: BodyFactRecord,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyFactRecord {
+    CallSite {
+        class_name: Sym,
+        site: CallSite,
+    },
+    IvarWrite {
+        class_name: Sym,
+        ivar: Sym,
+        value: Type,
+    },
+}
+
+impl BodyFact {
+    /// Both facts come from the same source site and are about the same method or ivar.
+    pub(crate) fn is_same_site(&self, other: &BodyFact) -> bool {
+        if self.span != other.span {
+            return false;
+        }
+        match (&self.record, &other.record) {
+            (
+                BodyFactRecord::CallSite { class_name, site },
+                BodyFactRecord::CallSite {
+                    class_name: other_class,
+                    site: other_site,
+                },
+            ) => {
+                class_name == other_class
+                    && site.method_name == other_site.method_name
+                    && site.method_is_singleton == other_site.method_is_singleton
+            }
+            (
+                BodyFactRecord::IvarWrite {
+                    class_name, ivar, ..
+                },
+                BodyFactRecord::IvarWrite {
+                    class_name: other_class,
+                    ivar: other_ivar,
+                    ..
+                },
+            ) => class_name == other_class && ivar == other_ivar,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn for_each_type(&self, f: &mut impl FnMut(&Type)) {
+        match &self.record {
+            BodyFactRecord::CallSite { site, .. } => site.for_each_type(f),
+            BodyFactRecord::IvarWrite { value, .. } => f(value),
+        }
+    }
+
+    /// The fact holds a block value that waits for a definition.
+    pub(crate) fn holds_block_yield_ref(&self) -> bool {
+        let mut found = false;
+        self.for_each_type(&mut |ty| found = found || ty.contains_block_yield_ref());
+        found
+    }
 }
 
 /// A call on a method reference that kept no arguments or block.
@@ -432,6 +503,9 @@ pub struct ParamReplayRequest {
     pub keywords: Vec<(SharedName, Type)>,
     /// A call on a reference the merged files type, so the replay reads them.
     pub reads_other_files: bool,
+    /// A block value the body waited for is known now, so the replay records again the sites
+    /// of `body.block_value_facts`.
+    pub records_block_value_facts: bool,
 }
 
 /// The values a source method gives its block, and the definition that yields them.
@@ -448,6 +522,8 @@ pub struct ParamReplayResult {
     pub body: ParamDependentBody,
     pub return_type: Type,
     pub block_meta: Option<MethodBlockMeta>,
+    /// What the replay recorded at the sites of `body.block_value_facts`.
+    pub block_value_facts: Vec<BodyFact>,
 }
 
 /// Prints each CLI resolution step's time under `TYDA_RESOLUTION_TIMING`.
@@ -1595,6 +1671,19 @@ impl MethodDef {
 }
 
 impl CallSite {
+    /// Every type the site records: arguments, keywords, and the block's parameters and return.
+    pub(crate) fn for_each_type(&self, f: &mut impl FnMut(&Type)) {
+        self.arg_types.iter().for_each(&mut *f);
+        self.keyword_arg_types.iter().for_each(|(_, ty)| f(ty));
+        if let Some(shape) = self.keyword_rest_shape.as_deref() {
+            f(shape);
+        }
+        if let Some(block) = self.block.as_deref() {
+            block.params.iter().for_each(|param| f(&param.param_type));
+            f(&block.return_type);
+        }
+    }
+
     pub fn deep_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<CallSite>();
         bytes += self.arg_types.len() * std::mem::size_of::<Type>();
@@ -5509,6 +5598,181 @@ impl TypeRegistry {
         data.call_sites_revision = data.call_sites_revision.wrapping_add(1);
     }
 
+    /// Gives the facts a body recorded with a block value that waited for a definition the
+    /// types a replay of the body found at the same source sites. Only a part that waited
+    /// takes the replay's type, and only when the replay settled it: for the rest the replay
+    /// reads its file with less than the merged registry knows.
+    pub(crate) fn replace_block_value_facts(
+        &mut self,
+        body: &ParamDependentBody,
+        replayed: &[BodyFact],
+    ) {
+        let settled = |ty: &Type| {
+            Self::is_concrete_for_global_resolve(ty) && !Self::type_contains_untyped_member(ty)
+        };
+        let take = |first_pass: &Type, replayed: &Type| {
+            (first_pass.contains_block_yield_ref() && settled(replayed)).then(|| replayed.clone())
+        };
+        for fact in &body.block_value_facts {
+            let Some(found) = replayed.iter().rfind(|other| other.is_same_site(fact)) else {
+                continue;
+            };
+            match (&fact.record, &found.record) {
+                (
+                    BodyFactRecord::CallSite { class_name, site },
+                    BodyFactRecord::CallSite { site: found, .. },
+                ) => {
+                    let Some(settled_site) = Self::call_site_with_settled_parts(site, found, &take)
+                    else {
+                        continue;
+                    };
+                    let owner = self
+                        .resolve_method_call_owner_ref(
+                            class_name.as_str(),
+                            site.method_name.as_ref(),
+                            site.method_is_singleton,
+                        )
+                        .map(|(owner, owner_is_singleton)| (Sym::new(owner), owner_is_singleton))
+                        .filter(|owner| *owner != (*class_name, site.method_is_singleton));
+                    let recorders =
+                        std::iter::once((*class_name, site.method_is_singleton)).chain(owner);
+                    for (recorder, is_singleton) in recorders {
+                        let mut first_pass = site.clone();
+                        first_pass.method_is_singleton = is_singleton;
+                        if !self.drop_call_site(recorder, &first_pass) {
+                            continue;
+                        }
+                        let mut settled_site = settled_site.clone();
+                        settled_site.method_is_singleton = is_singleton;
+                        self.add_call_site(recorder.as_str(), settled_site);
+                    }
+                }
+                (
+                    BodyFactRecord::IvarWrite {
+                        class_name,
+                        ivar,
+                        value,
+                    },
+                    BodyFactRecord::IvarWrite { value: found, .. },
+                ) => {
+                    let Some(settled_value) = take(value, found) else {
+                        continue;
+                    };
+                    if self.drop_block_value_ivar_types(*class_name, *ivar, value) {
+                        self.add_ivar_type(class_name.as_str(), ivar.as_str(), settled_value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `first_pass` with each part `take` gives a type for, read from the same part of
+    /// `replayed`. `None` when the two sites differ in shape or no part changes.
+    fn call_site_with_settled_parts(
+        first_pass: &CallSite,
+        replayed: &CallSite,
+        take: &impl Fn(&Type, &Type) -> Option<Type>,
+    ) -> Option<CallSite> {
+        if first_pass.arg_types.len() != replayed.arg_types.len()
+            || first_pass.open_splat != replayed.open_splat
+        {
+            return None;
+        }
+        let mut site = first_pass.clone();
+        let mut changed = false;
+        let mut settle = |part: &mut Type, replayed: &Type| {
+            if let Some(ty) = take(part, replayed) {
+                *part = ty;
+                changed = true;
+            }
+        };
+        for (part, replayed) in site.arg_types.iter_mut().zip(&replayed.arg_types) {
+            settle(part, replayed);
+        }
+        site.keyword_arg_types = site
+            .keyword_arg_types
+            .drain()
+            .map(|(name, mut part)| {
+                if let Some(replayed) = replayed.keyword_arg_types.get(name.as_ref()) {
+                    settle(&mut part, replayed);
+                }
+                (name, part)
+            })
+            .collect();
+        if let (Some(part), Some(replayed)) = (
+            site.keyword_rest_shape.as_deref_mut(),
+            replayed.keyword_rest_shape.as_deref(),
+        ) {
+            settle(part, replayed);
+        }
+        if let (Some(block), Some(replayed)) =
+            (site.block.as_deref_mut(), replayed.block.as_deref())
+        {
+            if block.params.len() == replayed.params.len() {
+                for (param, replayed) in block.params.iter_mut().zip(&replayed.params) {
+                    settle(&mut param.param_type, &replayed.param_type);
+                }
+            }
+            settle(&mut block.return_type, &replayed.return_type);
+        }
+        if !changed {
+            return None;
+        }
+        // A part read from the replay may name an ivar of the caller.
+        if site.caller_context.is_none() {
+            site.caller_context = replayed.caller_context.clone();
+        }
+        Some(site)
+    }
+
+    /// Drops the call site equal to `site`. `false` when the class holds none.
+    fn drop_call_site(&mut self, class_name: Sym, site: &CallSite) -> bool {
+        let Some(data) = self.class_data.get_mut(&class_name) else {
+            return false;
+        };
+        if !data.call_sites.iter().any(|existing| existing == site) {
+            return false;
+        }
+        let kept: Vec<CallSite> = data
+            .call_sites
+            .take_all()
+            .into_iter()
+            .filter(|existing| existing != site)
+            .collect();
+        if let Some(fingerprints) = data.call_site_fingerprints.as_mut() {
+            fingerprints.remove(&call_site_fingerprint(site));
+        }
+        for site in kept {
+            data.call_sites.push(site);
+        }
+        data.call_sites_revision = data.call_sites_revision.wrapping_add(1);
+        true
+    }
+
+    /// Drops the types an ivar holds from the write of `value` that hold a block value
+    /// waiting for a definition. `false` when the ivar holds none of them.
+    fn drop_block_value_ivar_types(&mut self, class_name: Sym, ivar: Sym, value: &Type) -> bool {
+        let Some(value) = Self::without_ivar_back_edges(value.clone(), ivar.as_str()) else {
+            return false;
+        };
+        let waited: Vec<&Type> = value
+            .union_member_slice()
+            .iter()
+            .filter(|member| member.contains_block_yield_ref())
+            .collect();
+        let Some(types) = self
+            .class_data
+            .get_mut(&class_name)
+            .and_then(|data| data.ivars.get_mut(&ivar))
+        else {
+            return false;
+        };
+        let before = types.len();
+        types.retain(|ty| *ty != value && !waited.contains(&ty));
+        types.len() != before
+    }
+
     /// Makes `call_site` the only call site of its method.
     pub(crate) fn replace_method_call_sites(&mut self, class_name: &str, call_site: CallSite) {
         let mut call_site = call_site;
@@ -6543,14 +6807,33 @@ impl TypeRegistry {
         if method.origin.is_synthetic_dsl() {
             return None;
         }
-        // Only an unsettled return or yield can take the replay's result.
         let settled = |ty: &Type| {
             Self::is_concrete_for_global_resolve(ty) && !Self::type_contains_untyped_member(ty)
         };
+        // A block value the merged files answer lets the replay type what the body gave to
+        // other methods and ivars.
+        let mut block_values_resolve = false;
+        for fact in &body.block_value_facts {
+            fact.for_each_type(&mut |ty| {
+                ty.for_each_block_yield_ref(&mut |block_value| {
+                    if block_values_resolve {
+                        return;
+                    }
+                    let resolved = self.resolve_deferred_refs_for_context(
+                        &body.owner,
+                        body.is_singleton,
+                        block_value,
+                    );
+                    block_values_resolve =
+                        resolved != Type::Untyped && !resolved.contains_block_yield_ref();
+                });
+            });
+        }
+        // Apart from that, only an unsettled return or yield can take the replay's result.
         let yields_settled = self
             .lookup_method_block_meta(body.owner.as_str(), body.method.as_str(), body.is_singleton)
             .is_none_or(|meta| meta.yield_param_types.iter().all(settled));
-        if settled(&method.raw_return_type) && yields_settled {
+        if settled(&method.raw_return_type) && yields_settled && !block_values_resolve {
             return None;
         }
         let mut sites: Vec<&CallSite> = data
@@ -6600,11 +6883,12 @@ impl TypeRegistry {
             }
         });
         if sites.is_empty() {
-            return references_resolve.then(|| ParamReplayRequest {
+            return (references_resolve || block_values_resolve).then(|| ParamReplayRequest {
                 body: body.clone(),
                 positional: Vec::new(),
                 keywords: Vec::new(),
                 reads_other_files: true,
+                records_block_value_facts: block_values_resolve,
             });
         }
         let (positional, keywords) = self.merged_call_site_param_types(method, &sites);
@@ -6612,7 +6896,7 @@ impl TypeRegistry {
         // reference, so the replay types that part as the first pass did. Resolving those
         // references here, before returns resolve, would repeat that work for every body.
         // The replay helps only when a parameter whose call lost its shape gets a type.
-        let mut known = references_resolve;
+        let mut known = references_resolve || block_values_resolve;
         let mut settle = |ty: Type, unsettled: Type, lost_shape: bool| {
             if ty != Type::Untyped && Self::is_concrete_for_global_resolve(&ty) {
                 known |= lost_shape;
@@ -6639,7 +6923,8 @@ impl TypeRegistry {
             body: body.clone(),
             positional,
             keywords,
-            reads_other_files: references_resolve,
+            reads_other_files: references_resolve || block_values_resolve,
+            records_block_value_facts: block_values_resolve,
         })
     }
 
@@ -9919,13 +10204,13 @@ impl TypeRegistry {
                     }
                 })
                 .collect();
+            // An ivar keeps the type of a block value, not the reference to it.
             let widened_params: Vec<Type> = resolved_params
                 .iter()
-                .cloned()
                 .enumerate()
                 .map(|(index, ty)| {
                     Self::replace_forwarded_markers(
-                        ty.widen_arg_for_param(),
+                        self.with_settled_block_yields(ty).widen_arg_for_param(),
                         &Type::ParamRef(index),
                     )
                 })
@@ -13475,6 +13760,21 @@ impl TypeRegistry {
             }
             _ => ty.map_parts(&mut |part| self.without_unanswered_block_yields(part)),
         }
+    }
+
+    /// `ty` with the type of each block value the registry settles in place of its
+    /// reference. A block value it cannot settle stays a reference.
+    pub(crate) fn with_settled_block_yields(&self, ty: &Type) -> Type {
+        if !ty.contains_block_yield_ref() {
+            return ty.clone();
+        }
+        if matches!(ty, Type::BlockYieldRef(..)) {
+            let resolved = self.resolve_block_yield_with_known_receiver(ty.clone());
+            let settled = Self::is_concrete_for_global_resolve(&resolved)
+                && !Self::type_contains_untyped_member(&resolved);
+            return if settled { resolved } else { ty.clone() };
+        }
+        ty.map_parts(&mut |part| self.with_settled_block_yields(part))
     }
 
     fn is_part_of_undefined_receiver_call_block(&self, subject: &Type) -> bool {

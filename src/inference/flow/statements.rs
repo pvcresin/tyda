@@ -125,7 +125,7 @@ impl<'a> InferenceEngine<'a> {
         if let Some(ivar_name) = &ivar_name
             && value_type != Type::Untyped
         {
-            self.record_ivar_type(class_name, ivar_name, value_type.clone(), scope);
+            self.record_ivar_type(class_name, ivar_name, value_type.clone(), scope, None);
         }
         if scope.singleton_dispatch || value.as_splat_node().is_some() {
             return None;
@@ -826,31 +826,35 @@ impl<'a> InferenceEngine<'a> {
                 self.record_hover_block_return(&call_node, block.return_type.clone());
             }
             let call_site_method_name: Arc<str> = method_name.clone().into();
-            self.record_inferred_call_site(class_name, {
-                let caller_context = Self::call_site_caller_context(
-                    class_name,
-                    scope,
-                    &arg_types,
-                    &kw_types,
-                    keyword_rest_shape.as_deref(),
-                    &block,
-                );
-                let keyword_arg_types = kw_types
-                    .into_iter()
-                    .map(|(name, ty)| (name.into(), ty))
-                    .collect();
-                CallSite {
-                    method_name: call_site_method_name.clone(),
-                    method_is_singleton: scope.singleton_dispatch,
-                    arg_types,
-                    keyword_arg_types,
-                    keyword_rest_shape,
-                    block: block.map(Box::new),
-                    caller_context,
-                    open_splat,
-                    self_call: true,
-                }
-            });
+            self.record_inferred_call_site_at(
+                class_name,
+                {
+                    let caller_context = Self::call_site_caller_context(
+                        class_name,
+                        scope,
+                        &arg_types,
+                        &kw_types,
+                        keyword_rest_shape.as_deref(),
+                        &block,
+                    );
+                    let keyword_arg_types = kw_types
+                        .into_iter()
+                        .map(|(name, ty)| (name.into(), ty))
+                        .collect();
+                    CallSite {
+                        method_name: call_site_method_name.clone(),
+                        method_is_singleton: scope.singleton_dispatch,
+                        arg_types,
+                        keyword_arg_types,
+                        keyword_rest_shape,
+                        block: block.map(Box::new),
+                        caller_context,
+                        open_splat,
+                        self_call: true,
+                    }
+                },
+                Self::fact_span(&call_node.location()),
+            );
             // Emit a hover snapshot for the implicit-self call so non-last positions (`greet` on its own statement) surface the dispatch result just like the last position does.
             // We cannot call infer_node_type here — doing so would run block inference a second time and widen block return types (breaking block forwarding scenarios).
             if let Some(msg_loc) = call_node.message_loc() {

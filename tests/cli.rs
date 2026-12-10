@@ -9430,11 +9430,10 @@ fn known_issue_block_of_a_method_from_another_file_misses_yielded_arguments() {
     assert!(stdout.contains("  def outside: -> Integer\n"), "{stdout}");
 }
 
-// Known issue: a call with arguments on a block value from another file stays unknown,
-// because the reference to the call keeps no arguments. `User#keep` should take
-// `Array[String]`, as it does when both classes are in one file.
+// The body is typed again once the other file's yields are known, so what the block gives
+// to other methods and to ivars takes the type it has when both classes are in one file.
 #[test]
-fn known_issue_block_value_call_with_arguments_from_another_file_is_untyped() {
+fn block_of_a_method_from_another_file_types_what_it_gives_away() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("helper.rb"),
@@ -9444,9 +9443,23 @@ fn known_issue_block_value_call_with_arguments_from_another_file_is_untyped() {
     fs::write(
         dir.path().join("user.rb"),
         concat!(
+            "class Line\n",
+            "  attr_reader :cells\n",
+            "  def initialize(cells)\n",
+            "    @cells = cells\n",
+            "  end\n",
+            "end\n",
             "class User\n",
+            "  attr_reader :parts, :line\n",
             "  def use = Helper.run { |line| keep(line.split(\",\")) }\n",
             "  def keep(parts) = nil\n",
+            "  def load\n",
+            "    Helper.run do |line|\n",
+            "      @parts = line.split(\",\")\n",
+            "      @line = Line.new(line.split(\",\"))\n",
+            "    end\n",
+            "    nil\n",
+            "  end\n",
             "end\n",
         ),
     )
@@ -9457,10 +9470,15 @@ fn known_issue_block_value_call_with_arguments_from_another_file_is_untyped() {
         .expect("failed to run");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        stdout.contains("  def keep: (untyped parts) -> nil\n"),
-        "known issue fixed; drop this check and assert `Array[String] parts`: {stdout}"
-    );
+    for expected in [
+        "  def keep: (Array[String] parts) -> nil\n",
+        "  def parts: -> [\"a\", \"b\"]\n",
+        "  def line: -> Line\n",
+        "  def cells: -> Array[String]\n",
+        "  def initialize: (Array[String] cells) -> void\n",
+    ] {
+        assert!(stdout.contains(expected), "missing `{expected}`: {stdout}");
+    }
 }
 
 // Known issue: a call with a block on a class whose method another file defines returns the

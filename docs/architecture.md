@@ -365,6 +365,15 @@ block 引数に型が付き、block 内の代入や呼び出しの引数にも�
 `untyped` のまま残る。受け手のある呼び出しでは引数の証拠にならない。この読み替えを正確にするため、参照を含む引数の call site は
 要約にまとめない。block の値を返す呼び出し（`def use = Helper.run { ... }`）の戻り値は、定義が別ファイルにある呼び出しとして記録し、
 統合後の本体の再推論（`replay_param_dependent_bodies`）で型を付ける。再推論は workspace から class と一緒に block の契約も読み込む。
+参照は呼び出しの引数を持たないので、block の値への引数付きの呼び出し（`line.split(",")`）は参照のままでは解決できない。
+そこで、block の値を待つ型を call site や ivar 代入に記録したメソッド本体は、その記録をソース上の位置（呼び出しや代入の span）と
+一緒に `ParamDependentBody` に残す（`note_body_fact`、`BodyFact`）。統合後にその block の値が解決できれば本体を再推論し、
+再推論が同じ位置に記録した call site と ivar 代入を受け取って、初回の記録を書き換える（`replace_block_value_facts`）。
+書き換えるのは block の値を待っていた部分（引数、keyword、block の戻り値、ivar の型）だけで、再推論が確定した型
+（`untyped` を含まない具体的な型）を出した場合に限る。再推論は自分のファイルを統合後の registry より少ない情報で読むので、
+待っていなかった部分と、再推論が確定できなかった部分は初回の記録を残す。再推論しない本体の block の契約は、統合後の registry
+から読む（`replay_skipped_body_block_meta`）。ファイル単位の引数解決（`resolve_parameter_references_from_calls`）は、
+そのファイルで答えの出ない block の値を受け取るメソッドの引数参照を確定させず、統合後の解決に任せる。
 `&block` で受けた block を receiver 付きの呼び出しへそのまま渡すメソッド（`File.open(path, &block)`）は、渡した先が block に
 与える値を yield したものとして扱う（本体の事前走査の `forwarded_block_yield_types`）。渡した先の block の型は、literal の
 block と同じ規則（RBS の block シグネチャ、組み込みの反復規則、ソースのメソッドの yield）で求める。渡すだけでは block は

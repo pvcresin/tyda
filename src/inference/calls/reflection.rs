@@ -629,7 +629,7 @@ impl<'a> InferenceEngine<'a> {
             let caller_context = Self::call_site_caller_context(
                 class_name, scope, &arg_types, &kw_types, None, &block,
             );
-            self.record_inferred_call_site(
+            self.record_inferred_call_site_at(
                 target.class_name,
                 CallSite {
                     method_name: target_method.clone().into(),
@@ -645,6 +645,7 @@ impl<'a> InferenceEngine<'a> {
                     open_splat: None,
                     self_call: false,
                 },
+                Self::fact_span(&call_node.location()),
             );
         }
     }
@@ -713,7 +714,7 @@ impl<'a> InferenceEngine<'a> {
         if singleton_context {
             self.record_singleton_ivar(owner, ivar_name, value_type);
         } else {
-            self.registry.add_ivar_type(owner, ivar_name, value_type);
+            self.add_instance_ivar_write(owner, ivar_name, value_type, None);
         }
     }
 

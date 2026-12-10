@@ -13,6 +13,8 @@ struct DeferredMethodReplay {
     /// The replay only reads other files' classes: parameters stay unbound, since the calls
     /// it types do not depend on them.
     reads_references_only: bool,
+    /// The replay keeps what the body gives to other methods and ivars.
+    records_facts: bool,
 }
 
 impl<'a> InferenceEngine<'a> {
@@ -84,6 +86,24 @@ impl<'a> InferenceEngine<'a> {
 
     /// Types the requested bodies again with the given argument types, which come from every
     /// caller in the workspace, and returns their new raw returns.
+    /// The block contract a CLI replay uses for a method body it does not replay. Its walk
+    /// skips that body, so it reads what the merged registry holds.
+    pub(in crate::inference) fn replay_skipped_body_block_meta(
+        &self,
+        class_name: &str,
+        method_name: &str,
+        is_singleton: bool,
+        def_offset: usize,
+    ) -> Option<MethodBlockMeta> {
+        let (offsets, workspace) = self.replay_bodies.as_ref()?;
+        if offsets.contains(&def_offset) {
+            return None;
+        }
+        workspace
+            .lookup_method_block_meta(class_name, method_name, is_singleton)
+            .cloned()
+    }
+
     pub(crate) fn replay_param_dependent_bodies<'b>(
         &mut self,
         program: &ruby_prism::ProgramNode<'b>,
@@ -100,6 +120,7 @@ impl<'a> InferenceEngine<'a> {
                     DeferredMethodReplay {
                         is_singleton: body.is_singleton,
                         reads_references_only: true,
+                        records_facts: request.records_block_value_facts,
                         ..DeferredMethodReplay::default()
                     },
                 );
@@ -128,6 +149,7 @@ impl<'a> InferenceEngine<'a> {
                     source_return_dependency_resolved: false,
                     block_forward_resolved: false,
                     reads_references_only: false,
+                    records_facts: request.records_block_value_facts,
                 },
             );
         }
@@ -151,8 +173,20 @@ impl<'a> InferenceEngine<'a> {
                     body.method.as_str(),
                     body.is_singleton,
                 )?;
+                let block_value_facts = self
+                    .replayed_body_facts
+                    .remove(&body.def_offset)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|fact| {
+                        body.block_value_facts
+                            .iter()
+                            .any(|first_pass| first_pass.is_same_site(fact))
+                    })
+                    .collect();
                 Some(ParamReplayResult {
                     body: body.clone(),
+                    block_value_facts,
                     return_type: method.raw_return_type.clone(),
                     block_meta: self
                         .registry
@@ -248,6 +282,7 @@ impl<'a> InferenceEngine<'a> {
                             source_return_dependency_resolved: block_forward_resolved,
                             block_forward_resolved,
                             reads_references_only: false,
+                            records_facts: false,
                         },
                     ))
                 })
@@ -924,6 +959,7 @@ impl<'a> InferenceEngine<'a> {
             && !replay.receiver_dependency_resolved
             && !replay.case_dispatch_needs_replay
             && !replay.source_return_dependency_resolved
+            && !replay.records_facts
         {
             return;
         }
@@ -1293,8 +1329,21 @@ impl<'a> InferenceEngine<'a> {
         self.undo_first_walk_ivar_mutations(class_name, &method_name);
 
         let saved_replaying = std::mem::replace(&mut self.replaying_method_body, true);
+        let saved_active_method_body = replay.records_facts.then(|| {
+            self.active_method_body.replace(ActiveMethodBody {
+                replayed_facts: Some(Vec::new()),
+                ..ActiveMethodBody::default()
+            })
+        });
         let implicit_return =
             self.infer_body_return_type(class_name, &body, parse_result, &mut scope);
+        if let Some(saved) = saved_active_method_body {
+            let facts = std::mem::replace(&mut self.active_method_body, saved)
+                .and_then(|body| body.replayed_facts)
+                .unwrap_or_default();
+            self.replayed_body_facts
+                .insert(def_node.location().start_offset(), facts);
+        }
         self.replaying_method_body = saved_replaying;
         self.refresh_unresolved_yield_param_types(
             class_name,

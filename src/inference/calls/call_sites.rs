@@ -150,10 +150,42 @@ impl<'a> InferenceEngine<'a> {
             })
     }
 
+    /// Notes a fact the active method body records at a source site. A replay that records
+    /// its facts keeps every one. The first pass keeps a fact that holds a block value
+    /// waiting for a definition.
+    pub(in crate::inference) fn note_body_fact(
+        &mut self,
+        span: Option<(usize, usize)>,
+        record: impl FnOnce() -> BodyFactRecord,
+    ) {
+        let (Some(span), Some(body)) = (span, self.active_method_body.as_mut()) else {
+            return;
+        };
+        let fact = BodyFact {
+            span,
+            record: record(),
+        };
+        if let Some(facts) = body.replayed_facts.as_mut() {
+            facts.push(fact);
+        } else if fact.holds_block_yield_ref() && !body.block_value_facts.contains(&fact) {
+            body.block_value_facts.push(fact);
+        }
+    }
+
     pub(in crate::inference) fn record_inferred_call_site(
         &mut self,
         class_name: &str,
+        call_site: CallSite,
+    ) {
+        self.record_inferred_call_site_at(class_name, call_site, None);
+    }
+
+    /// `record_inferred_call_site` for the call at `span` in the source.
+    pub(in crate::inference) fn record_inferred_call_site_at(
+        &mut self,
+        class_name: &str,
         mut call_site: CallSite,
+        span: Option<(usize, usize)>,
     ) {
         if call_site.caller_context.is_none()
             && call_site
@@ -167,6 +199,10 @@ impl<'a> InferenceEngine<'a> {
         if self.dispatching_typed_receiver_arm {
             return;
         }
+        self.note_body_fact(span, || BodyFactRecord::CallSite {
+            class_name: Sym::new(class_name),
+            site: call_site.clone(),
+        });
         if self.suppress_body_call_sites && Self::call_site_contains_param_ref(&call_site) {
             let is_self_call = call_site.caller_context.as_ref().is_some_and(|ctx| {
                 ctx.class_name.as_ref() == class_name

@@ -24,10 +24,11 @@ use crate::rbs::inline::{
 use crate::rbs::stdlib_loader::LazyRbsLoader;
 use crate::registry::argument_binding::{self, ArgumentRules, ProcKind};
 use crate::registry::{
-    BlockFlowSummary, CallSite, CallSiteCallerContext, ClassData, ConstantAlias, DefineMethodMacro,
-    KeywordArgTypes, LiteralBranchedDef, MacroNamePart, MethodBlockMeta, MethodBodySummary,
-    MethodDef, MixinKind, ParamDependentBody, ParamFlow, ParamInfo, ParamReplayRequest,
-    ParamReplayResult, PendingScopedTypeRef, ReferenceCall, TypeRegistry, Visibility,
+    BlockFlowSummary, BodyFact, BodyFactRecord, CallSite, CallSiteCallerContext, ClassData,
+    ConstantAlias, DefineMethodMacro, KeywordArgTypes, LiteralBranchedDef, MacroNamePart,
+    MethodBlockMeta, MethodBodySummary, MethodDef, MixinKind, ParamDependentBody, ParamFlow,
+    ParamInfo, ParamReplayRequest, ParamReplayResult, PendingScopedTypeRef, ReferenceCall,
+    TypeRegistry, Visibility,
 };
 use crate::sorbet::annotations::{
     extract_sig_source, find_method_annotations, sig_source_return_type, sig_sources_to_rbs_lines,
@@ -642,6 +643,10 @@ struct ActiveMethodBody {
     has_super_call: bool,
     has_source_predicate_call: bool,
     suppressed_call_sites: Vec<(String, CallSite)>,
+    /// The call sites and ivar writes recorded with a block value waiting for a definition.
+    block_value_facts: Vec<BodyFact>,
+    /// The call sites and ivar writes of a replay that records its facts.
+    replayed_facts: Option<Vec<BodyFact>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -760,6 +765,9 @@ pub struct InferenceEngine<'a> {
     regexp_block_captures: Vec<(usize, usize, Option<u64>)>,
     /// Call sites a deferred body held back for its replay, keyed by the def's start offset.
     suppressed_body_call_sites: BTreeMap<usize, Vec<(String, CallSite)>>,
+    /// The call sites and ivar writes of each replayed body that records its facts, keyed by
+    /// the def's start offset.
+    replayed_body_facts: HashMap<usize, Vec<BodyFact>>,
     active_method_body: Option<ActiveMethodBody>,
     active_loop_entry_scopes: Option<HashMap<usize, Scope>>,
     module_function_mirrors: Vec<(String, String)>,
