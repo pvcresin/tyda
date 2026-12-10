@@ -354,3 +354,35 @@ class NilCheckedName
   def initialize: (value: String) -> void
 end
 ```
+
+## A method signed in an RBS file passes argument types to callees
+
+### update
+
+```ruby
+class K
+  def m(x)
+    helper(x)
+  end
+
+  def helper(a)
+    a.to_s
+    1
+  end
+end
+```
+
+```rbs
+class K
+  def m: (Integer x) -> void
+end
+```
+
+### result
+
+```rbs
+class K
+  def m: (Integer x) -> void
+  def helper: (Integer a) -> 1
+end
+```

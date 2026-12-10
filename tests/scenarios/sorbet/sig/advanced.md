@@ -508,6 +508,44 @@ class ContainerUser
 end
 ```
 
+## A type_member return binds through a parameter typed by callers
+
+### update
+
+```ruby
+class Box
+  extend T::Generic
+  Elem = type_member
+
+  sig { params(v: Elem).void }
+  def initialize(v)
+    @v = v
+  end
+
+  sig { returns(Elem) }
+  def get = @v
+end
+
+class BoxUser
+  def value(box) = box.get
+end
+
+BoxUser.new.value(Box.new(1))
+```
+
+### result
+
+```rbs
+class Box[Elem]
+  def initialize: (Elem v) -> void
+  def get: -> Elem
+end
+
+class BoxUser
+  def value: (Box[Integer] box) -> Integer
+end
+```
+
 ## A covariant type_member keeps its variance
 
 ### update
