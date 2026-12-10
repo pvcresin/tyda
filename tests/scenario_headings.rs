@@ -102,12 +102,12 @@ fn scenario_code_blocks_have_only_semantic_comments() {
     for path in files {
         let content = fs::read_to_string(&path).expect("scenario file should be readable");
         let mut in_fence = false;
-        let mut in_rbs_embed = false;
+        let mut in_annotation = false;
 
         for (idx, line) in content.lines().enumerate() {
             if line.starts_with("```") {
                 in_fence = !in_fence;
-                in_rbs_embed = false;
+                in_annotation = false;
                 continue;
             }
             if !in_fence {
@@ -115,13 +115,13 @@ fn scenario_code_blocks_have_only_semantic_comments() {
             }
 
             let trimmed = line.trim_start();
-            // An `# @rbs!` block embeds RBS declarations in the indented and blank comment lines after it.
-            in_rbs_embed = if trimmed.starts_with("# @rbs!") {
+            // An `# @rbs` or `#:` annotation continues on the indented and blank comment lines after it.
+            in_annotation = if trimmed.starts_with("# @rbs") || trimmed.starts_with("#:") {
                 true
             } else {
-                in_rbs_embed && (trimmed.starts_with("#  ") || trimmed == "#")
+                in_annotation && (trimmed.starts_with("#  ") || trimmed == "#")
             };
-            if !trimmed.starts_with('#') || in_rbs_embed || is_semantic_comment(trimmed) {
+            if !trimmed.starts_with('#') || in_annotation || is_semantic_comment(trimmed) {
                 continue;
             }
 
