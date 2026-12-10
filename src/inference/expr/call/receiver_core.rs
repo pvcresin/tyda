@@ -658,12 +658,6 @@ impl<'a> InferenceEngine<'a> {
                     Type::String | Type::LiteralString(_)
                 )
             {
-                // The result does not depend on the arguments, but they are expressions too.
-                if let Some(arguments) = call_node.arguments() {
-                    for argument in arguments.arguments().iter() {
-                        self.infer_node_type(class_name, &argument, parse_result, scope);
-                    }
-                }
                 // These mutate and return self; widen a literal receiver to `String` instead of echoing the stale pre-mutation literal (e.g. `s = ""; s << "x"`).
                 break 'recv wrap(Type::String);
             }

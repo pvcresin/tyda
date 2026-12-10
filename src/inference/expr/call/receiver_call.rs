@@ -71,6 +71,7 @@ impl<'a> InferenceEngine<'a> {
                 .is_some_and(|(owner, _)| owner == "Kernel")
             && self.is_private_kernel_method(&method_name)
         {
+            self.infer_argument_expressions(&call_node, class_name, parse_result, scope);
             return ControlFlow::Break(Type::Untyped);
         }
         if let Some(result) = self.dispatch_receiver_union_with_unknown_arm(
@@ -159,43 +160,56 @@ impl<'a> InferenceEngine<'a> {
         }
         let mut block_break_type: Option<Type> = None;
         let result = 'recv: {
-            if let Some(result) = self.infer_receiver_call_overrides(&call, &method_name) {
-                break 'recv result;
-            }
-            let class_loads_before_args = self.class_loads;
+            let watching_arguments = self.begin_argument_watch(&call_node, parse_result);
+            let mut class_loads_before_args = self.class_loads;
             // Arguments collected for a plugin claim are reused by the dispatch below.
             let mut scoped_call_args = None;
-            if call_node.block().is_none() && plugins::plugin_claims_call_return(&method_name) {
-                let collected = self.collect_call_arg_types_scoped_with_rest_shape(
-                    node,
-                    parse_result,
-                    class_name,
-                    scope,
-                );
-                if collected.keywords.is_empty()
-                    && let Some(call_ty) = self.dsl_plugin_call_return(
-                        &safe_nav_receiver_type,
-                        &method_name,
-                        &collected.positional,
-                    )
-                {
-                    break 'recv wrap(call_ty);
+            let early_result = 'early: {
+                if let Some(result) = self.infer_receiver_call_overrides(&call, &method_name) {
+                    break 'early Some(result);
                 }
-                scoped_call_args = Some(collected);
-            }
-            if let Some(result) = self.infer_static_reflection_receiver_call(&call, &method_name) {
-                break 'recv result;
-            }
+                class_loads_before_args = self.class_loads;
+                if call_node.block().is_none() && plugins::plugin_claims_call_return(&method_name) {
+                    let collected = self.collect_call_arg_types_scoped_with_rest_shape(
+                        node,
+                        parse_result,
+                        class_name,
+                        scope,
+                    );
+                    if collected.keywords.is_empty()
+                        && let Some(call_ty) = self.dsl_plugin_call_return(
+                            &safe_nav_receiver_type,
+                            &method_name,
+                            &collected.positional,
+                        )
+                    {
+                        break 'early Some(wrap(call_ty));
+                    }
+                    scoped_call_args = Some(collected);
+                }
+                if let Some(result) =
+                    self.infer_static_reflection_receiver_call(&call, &method_name)
+                {
+                    break 'early Some(result);
+                }
 
-            // `Struct.new` and `Data.define` classes alias `.[]` to `.new`.
-            if let Type::Singleton(target) = &safe_nav_receiver_type
-                && method_name == "[]"
-                && self.registry.constructor_base_class(target).is_some()
-                && !self.singleton_method_has_source_override(target, "[]")
-            {
-                method_name = "new".to_string();
+                // `Struct.new` and `Data.define` classes alias `.[]` to `.new`.
+                if let Type::Singleton(target) = &safe_nav_receiver_type
+                    && method_name == "[]"
+                    && self.registry.constructor_base_class(target).is_some()
+                    && !self.singleton_method_has_source_override(target, "[]")
+                {
+                    method_name = "new".to_string();
+                }
+                self.infer_core_receiver_call(&call, &method_name)
+            };
+            if watching_arguments {
+                // An early stage may compute its result from some arguments or none. A receiver
+                // that never returns leaves the arguments unevaluated.
+                let infer_missed = early_result.is_some() && safe_nav_receiver_type != Type::Bot;
+                self.end_argument_watch(&call_node, infer_missed, class_name, parse_result, scope);
             }
-            if let Some(result) = self.infer_core_receiver_call(&call, &method_name) {
+            if let Some(result) = early_result {
                 break 'recv result;
             }
 
@@ -345,13 +359,6 @@ impl<'a> InferenceEngine<'a> {
                 && let Some(override_ty) =
                     self.dsl_plugin_method_return_override(safe_nav_receiver_type, method_name)
             {
-                let _ = self.collect_call_arg_types_with_kw_skip(
-                    &call_node,
-                    parse_result,
-                    class_name,
-                    scope,
-                    0,
-                );
                 break 'recv wrap(override_ty);
             }
             return None;

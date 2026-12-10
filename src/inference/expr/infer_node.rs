@@ -14,6 +14,9 @@ impl<'a> InferenceEngine<'a> {
         let Some(_infer_guard) = InferNodeGuard::enter() else {
             return Type::Untyped;
         };
+        if !self.argument_watch_frames.is_empty() {
+            self.mark_argument_inferred(node, parse_result);
+        }
         match node {
             Node::OrNode { .. } => {
                 self.infer_or_node_with_scope(class_name, node, parse_result, scope)
@@ -173,6 +176,9 @@ impl<'a> InferenceEngine<'a> {
         let Some(_infer_guard) = InferNodeGuard::enter() else {
             return Type::Untyped;
         };
+        if !self.argument_watch_frames.is_empty() {
+            self.mark_argument_inferred(node, parse_result);
+        }
         if let Some((start, end, ty)) = &self.receiver_type_override
             && node.location().start_offset() == *start
             && node.location().end_offset() == *end

@@ -515,27 +515,15 @@ impl<'a> InferenceEngine<'a> {
         parse_result: &ParseResult<'_>,
         scope: &Scope,
     ) -> Option<Vec<String>> {
-        let values = match name_node {
-            Node::InterpolatedStringNode { .. } => {
-                let interpolated = name_node.as_interpolated_string_node()?;
-                self.infer_interpolated_literal_values(
-                    class_name,
-                    interpolated.parts(),
-                    parse_result,
-                    scope,
-                )
-            }
-            Node::InterpolatedSymbolNode { .. } => {
-                let interpolated = name_node.as_interpolated_symbol_node()?;
-                self.infer_interpolated_literal_values(
-                    class_name,
-                    interpolated.parts(),
-                    parse_result,
-                    scope,
-                )
-            }
+        let parts = match name_node {
+            Node::InterpolatedStringNode { .. } => name_node.as_interpolated_string_node()?.parts(),
+            Node::InterpolatedSymbolNode { .. } => name_node.as_interpolated_symbol_node()?.parts(),
             _ => return None,
-        }?;
+        };
+        // Walking every part evaluates the whole literal.
+        self.mark_argument_inferred(name_node, parse_result);
+        let values =
+            self.infer_interpolated_literal_values(class_name, parts, parse_result, scope)?;
         let mut names: Vec<String> = values.into_iter().filter(|name| !name.is_empty()).collect();
         if names.is_empty() {
             return None;

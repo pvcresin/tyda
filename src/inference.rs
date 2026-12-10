@@ -820,6 +820,11 @@ pub struct InferenceEngine<'a> {
     receiver_type_override: Option<(usize, usize, Type)>,
     /// The call currently dispatched for observation after a local flow fact decided its type.
     local_fact_dispatch_span: Option<(usize, usize)>,
+    /// Argument expressions (start, end, inferred) of the calls whose early dispatch stages
+    /// are running. Each entry of `argument_watch_frames` is where one call's expressions
+    /// start and the address of its source.
+    argument_watch: Vec<(usize, usize, bool)>,
+    argument_watch_frames: Vec<(usize, usize)>,
     dispatching_typed_receiver_arm: bool,
     /// Enclosing `class`/`module` names that are not part of the current FQN
     /// (`class ::Bar` inside `module Foo`).

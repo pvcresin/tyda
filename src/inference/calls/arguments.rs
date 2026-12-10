@@ -3,6 +3,139 @@
 use crate::inference::*;
 
 impl<'a> InferenceEngine<'a> {
+    /// Starts tracking which argument expressions of `call_node` are inferred. Returns false
+    /// when the call has none.
+    pub(in crate::inference) fn begin_argument_watch(
+        &mut self,
+        call_node: &ruby_prism::CallNode<'_>,
+        parse_result: &ParseResult<'_>,
+    ) -> bool {
+        let first = self.argument_watch.len();
+        Self::for_each_argument_expression(call_node, &mut |expr| {
+            let location = expr.location();
+            self.argument_watch
+                .push((location.start_offset(), location.end_offset(), false));
+        });
+        if self.argument_watch.len() == first {
+            return false;
+        }
+        self.argument_watch_frames
+            .push((first, Self::source_address(parse_result)));
+        true
+    }
+
+    pub(in crate::inference) fn mark_argument_inferred(
+        &mut self,
+        node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+    ) {
+        let Some(&(first, source)) = self.argument_watch_frames.last() else {
+            return;
+        };
+        // Offsets from another source (a re-parsed definition) name other expressions.
+        if source != Self::source_address(parse_result) {
+            return;
+        }
+        let location = node.location();
+        let span = (location.start_offset(), location.end_offset());
+        for entry in &mut self.argument_watch[first..] {
+            if (entry.0, entry.1) == span {
+                entry.2 = true;
+            }
+        }
+    }
+
+    /// Stops the watch `begin_argument_watch` started and, when `infer_missed` is set, infers
+    /// the argument expressions nothing inferred. Ruby evaluates every argument, so a result
+    /// computed without some of them still records their call sites and diagnostics.
+    pub(in crate::inference) fn end_argument_watch(
+        &mut self,
+        call_node: &ruby_prism::CallNode<'_>,
+        infer_missed: bool,
+        class_name: &str,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) {
+        let Some(&(first, _)) = self.argument_watch_frames.last() else {
+            return;
+        };
+        if infer_missed {
+            let mut index = first;
+            Self::for_each_argument_expression(call_node, &mut |expr| {
+                let inferred = self.argument_watch.get(index).is_none_or(|entry| entry.2);
+                index += 1;
+                if !inferred {
+                    self.infer_node_type(class_name, &expr, parse_result, scope);
+                }
+            });
+        }
+        self.argument_watch_frames.pop();
+        self.argument_watch.truncate(first);
+    }
+
+    /// Infers every argument expression of a call whose result needs none of them.
+    pub(in crate::inference) fn infer_argument_expressions(
+        &mut self,
+        call_node: &ruby_prism::CallNode<'_>,
+        class_name: &str,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) {
+        Self::for_each_argument_expression(call_node, &mut |expr| {
+            self.infer_node_type(class_name, &expr, parse_result, scope);
+        });
+    }
+
+    fn source_address(parse_result: &ParseResult<'_>) -> usize {
+        parse_result.source().as_ptr().addr()
+    }
+
+    /// The expressions a call's arguments evaluate, in order: positional values, splatted
+    /// values, the keys and values of a keyword hash, and a block argument.
+    fn for_each_argument_expression<'pr>(
+        call_node: &ruby_prism::CallNode<'pr>,
+        f: &mut impl FnMut(Node<'pr>),
+    ) {
+        if let Some(args) = call_node.arguments() {
+            for arg in args.arguments().iter() {
+                match &arg {
+                    Node::KeywordHashNode { .. } => {
+                        let hash = arg.as_keyword_hash_node().expect("must be KeywordHashNode");
+                        for elem in hash.elements().iter() {
+                            if let Some(assoc) = elem.as_assoc_node() {
+                                let value = assoc.value();
+                                // `key:` without a value shares the key's span.
+                                if !matches!(value, Node::ImplicitNode { .. }) {
+                                    f(assoc.key());
+                                }
+                                f(value);
+                            } else if let Some(value) =
+                                elem.as_assoc_splat_node().and_then(|splat| splat.value())
+                            {
+                                f(value);
+                            }
+                        }
+                    }
+                    Node::SplatNode { .. } => {
+                        if let Some(expr) = arg.as_splat_node().and_then(|splat| splat.expression())
+                        {
+                            f(expr);
+                        }
+                    }
+                    Node::ForwardingArgumentsNode { .. } => {}
+                    _ => f(arg),
+                }
+            }
+        }
+        if let Some(expr) = call_node
+            .block()
+            .and_then(|block| block.as_block_argument_node())
+            .and_then(|block| block.expression())
+        {
+            f(expr);
+        }
+    }
+
     pub(in crate::inference) fn collect_call_arg_types_with_kw(
         &mut self,
         node: &Node<'_>,
