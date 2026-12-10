@@ -1,9 +1,11 @@
 name: Auto merge
 
 on:
+  # GitHub blocks pull_request_target on public repositories by default. Dependabot
+  # PRs get a write token on pull_request when the workflow asks for it.
   # Dependabot adds its label right after it opens a PR, so label events would
   # only start a second run that cancels the first one.
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
   # GitHub auto-merge only acts on events. A PR whose last required check
   # finished while main was moving can stay green but unmerged, so retry it.
@@ -26,7 +28,7 @@ jobs:
   enable:
     name: enable auto merge
     if: >-
-      github.event_name == 'pull_request_target' &&
+      github.event_name == 'pull_request' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.draft == false &&
       github.event.pull_request.user.login == 'dependabot[bot]'
@@ -38,9 +40,11 @@ jobs:
         with:
           github-token: ${{ github.token }}
 
-      # pull_request_target checks out the trusted base branch, not the PR.
+      # Run the policy from the base commit, not from the PR.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Check update policy
         id: policy
@@ -57,7 +61,7 @@ jobs:
 
   retry:
     name: merge ready updates
-    if: github.event_name != 'pull_request_target'
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
