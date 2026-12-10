@@ -149,6 +149,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(_)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::SplatRef(_) => false,
@@ -1017,6 +1018,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)

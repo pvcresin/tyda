@@ -1846,7 +1846,7 @@ foo { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def foo: () ?{ (?) -> untyped } -> [1]
+  def foo: ?{ (Integer) -> untyped } -> [1]
 end
 ```
 

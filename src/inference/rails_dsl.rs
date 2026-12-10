@@ -2093,6 +2093,7 @@ impl<'a> InferenceEngine<'a> {
                     | Type::ParamRef(_)
                     | Type::KeywordParamRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockYieldRef(..)
                     | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
             ) {
@@ -3941,6 +3942,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockYieldRef(..)
             | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => true,
             other => Self::contains_nil(&other),
@@ -3954,6 +3956,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockYieldRef(..)
             | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(_, _) => false,
             Type::Union(parts) => parts.iter().any(|part| self.delegate_target_is_known(part)),

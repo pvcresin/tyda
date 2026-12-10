@@ -687,3 +687,79 @@ class SetupUser
   def run: -> LaterSetup
 end
 ```
+
+## A block passed on to a receiver call takes the block parameters of that call
+
+### update
+
+```ruby
+module Opener
+  def self.open_file(path, flags, &block)
+    File.open(path, flags, &block)
+  end
+end
+
+class Helper
+  def run
+    yield 1.5
+  end
+end
+
+class Reader
+  def first_line(path)
+    Opener.open_file(path, "r") { |file| file.readline }
+  end
+
+  def parts(path)
+    Opener.open_file(path, "r") do |file|
+      file.readline.split("\0")
+    rescue EOFError
+      []
+    end
+  end
+
+  def each_index(&block)
+    [1, 2].each_with_index(&block)
+  end
+
+  def helped(&block)
+    Helper.new.run(&block)
+  end
+
+  def rounded = helped { |value| value.round }
+
+  def tapped(value, &block)
+    text = value.to_s
+    text.tap(&block)
+  end
+
+  def tap_text = tapped(1) { |text| text.upcase }
+
+  def unknown(path, &block)
+    Zip::File.open(path, &block)
+  end
+end
+```
+
+### result
+
+```rbs
+class Helper
+  def run: [R] { (Float) -> R } -> R
+end
+
+module Opener
+  def self.open_file: [R] (untyped path, String flags) ?{ (File) -> R } -> R
+end
+
+class Reader
+  def first_line: (untyped path) -> String
+  def parts: (untyped path) -> Array[String]
+  def each_index: ?{ (Integer, Integer) -> untyped } -> [1, 2]
+  def helped: [R] ?{ (Float) -> R } -> R
+  def rounded: -> Integer
+  def tapped: (Integer value) ?{ (String) -> String } -> String
+  def tap_text: -> String
+  def unknown: (untyped path) ?{ (?) -> untyped } -> untyped
+end
+```

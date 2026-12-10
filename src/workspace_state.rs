@@ -844,6 +844,7 @@ impl BatchProjectionBuilder {
                     );
                 }
                 for result in results {
+                    registry.replace_block_value_facts(&result.body, &result.block_value_facts);
                     let body = &result.body;
                     // The replay reads its file eagerly, with less than the merged registry
                     // knows (`self.class.x` answers from the base class). Its return replaces

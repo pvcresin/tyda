@@ -131,40 +131,6 @@ impl<'a> InferenceEngine<'a> {
         }
     }
 
-    pub(in crate::inference) fn block_has_only_simple_positional_params(
-        params_node: &Node<'_>,
-    ) -> bool {
-        params_node
-            .as_block_parameters_node()
-            .and_then(|bp| bp.parameters())
-            .is_some_and(|inner| {
-                inner.requireds().iter().all(|required| {
-                    matches!(
-                        required,
-                        Node::RequiredParameterNode { .. } | Node::MultiTargetNode { .. }
-                    )
-                }) && inner
-                    .optionals()
-                    .iter()
-                    .all(|optional| matches!(optional, Node::OptionalParameterNode { .. }))
-                    && inner.posts().iter().all(|post| {
-                        matches!(
-                            post,
-                            Node::RequiredParameterNode { .. } | Node::MultiTargetNode { .. }
-                        )
-                    })
-                    && inner.rest().is_none_or(|rest| {
-                        matches!(
-                            rest,
-                            Node::RestParameterNode { .. } | Node::ImplicitRestNode { .. }
-                        )
-                    })
-                    && inner.keywords().is_empty()
-                    && inner.keyword_rest().is_none()
-                    && inner.block().is_none()
-            })
-    }
-
     pub(in crate::inference) fn block_has_only_plain_required_params(
         params_node: &Node<'_>,
     ) -> bool {
@@ -278,14 +244,28 @@ impl<'a> InferenceEngine<'a> {
                 let ty = Self::materialize_destructured_slot(present, may_be_missing, Type::Nil);
                 Self::assign_block_param_target(&post, ty, scope);
             }
+
+            Self::bind_block_proc_param(&inner, scope);
         }
     }
 
-    pub(in crate::inference) fn bind_call_block_param_types(
+    fn bind_block_proc_param(params: &ruby_prism::ParametersNode<'_>, scope: &mut Scope) {
+        if let Some(name) = params
+            .block()
+            .and_then(|block| block.as_block_parameter_node()?.name())
+        {
+            scope.set(&String::from_utf8_lossy(name.as_slice()), Type::Untyped);
+        }
+    }
+
+    /// Binds every parameter of a block to the yielded types. A keyword parameter that
+    /// `keyword_param_types` does not describe takes the type of its default.
+    pub(in crate::inference) fn bind_call_block_params(
         &mut self,
         class_name: &str,
         params_node: &Node<'_>,
         param_types: &[Type],
+        keyword_param_types: Option<&RbsBlockKeywordParamTypes>,
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
     ) {
@@ -301,6 +281,206 @@ impl<'a> InferenceEngine<'a> {
             scope.set("it", ty);
         } else {
             self.bind_block_param_types(class_name, params_node, param_types, parse_result, scope);
+            self.bind_block_keyword_param_types(
+                class_name,
+                params_node,
+                keyword_param_types.unwrap_or(&RbsBlockKeywordParamTypes::default()),
+                parse_result,
+                scope,
+            );
+        }
+    }
+
+    pub(in crate::inference) fn bind_call_block_param_types(
+        &mut self,
+        class_name: &str,
+        params_node: &Node<'_>,
+        param_types: &[Type],
+        parse_result: &ParseResult<'_>,
+        scope: &mut Scope,
+    ) {
+        self.bind_call_block_params(
+            class_name,
+            params_node,
+            param_types,
+            None,
+            parse_result,
+            scope,
+        );
+    }
+
+    /// Binds the parameters of a block whose receiver is not known yet: each one is `untyped`,
+    /// like a plain name, and a `*rest` is an array of any length. A later walk with the known
+    /// receiver binds the real types, so this walk must leave no argument evidence behind.
+    pub(in crate::inference) fn bind_unknown_block_params(
+        &mut self,
+        class_name: &str,
+        params_node: &Node<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &mut Scope,
+    ) {
+        let Some(inner) = params_node
+            .as_block_parameters_node()
+            .and_then(|bp| bp.parameters())
+        else {
+            self.bind_call_block_param_types(class_name, params_node, &[], parse_result, scope);
+            return;
+        };
+        for target in inner
+            .requireds()
+            .iter()
+            .chain(inner.optionals().iter())
+            .chain(inner.rest())
+            .chain(inner.posts().iter())
+        {
+            Self::bind_unknown_block_param_target(&target, scope);
+        }
+        Self::bind_block_proc_param(&inner, scope);
+        let unknown_keywords = RbsBlockKeywordParamTypes {
+            named: HashMap::new(),
+            rest: Some(Type::Untyped),
+        };
+        self.bind_block_keyword_param_types(
+            class_name,
+            params_node,
+            &unknown_keywords,
+            parse_result,
+            scope,
+        );
+    }
+
+    /// Binds the parameters of a block to what `call` gives it. No definition seen so far
+    /// answers that call, so each parameter is a reference that the definition answers once
+    /// it is known. A block with one plain parameter gets the first yielded value; any other
+    /// block destructures the yielded values by the block rules. A `*rest` is an array of
+    /// any length.
+    pub(in crate::inference) fn bind_block_params_to_yield(
+        &mut self,
+        class_name: &str,
+        params_node: &Node<'_>,
+        call: Type,
+        parse_result: &ParseResult<'_>,
+        scope: &mut Scope,
+    ) {
+        if let Some(numbered) = params_node.as_numbered_parameters_node() {
+            let count = numbered.maximum() as usize;
+            let yielded = Type::BlockYieldRef(Box::new(call), count > 1);
+            for index in 0..count {
+                let ty = if count == 1 {
+                    yielded.clone()
+                } else {
+                    Type::PatternIndexRef(Box::new(yielded.clone()), index)
+                };
+                scope.set(&format!("_{}", index + 1), ty);
+            }
+            return;
+        }
+        let takes_one = params_node.as_it_parameters_node().is_some()
+            || params_node
+                .as_block_parameters_node()
+                .and_then(|block_params| block_params.parameters())
+                .is_some_and(|params| {
+                    let mut requireds = params.requireds().iter();
+                    matches!(requireds.next(), Some(Node::RequiredParameterNode { .. }))
+                        && requireds.next().is_none()
+                        && params.optionals().iter().next().is_none()
+                        && params.rest().is_none()
+                        && params.posts().iter().next().is_none()
+                        && params.keywords().iter().next().is_none()
+                        && params.keyword_rest().is_none()
+                });
+        self.bind_call_block_params(
+            class_name,
+            params_node,
+            &[Type::BlockYieldRef(Box::new(call), !takes_one)],
+            Some(&RbsBlockKeywordParamTypes {
+                named: HashMap::new(),
+                rest: Some(Type::Untyped),
+            }),
+            parse_result,
+            scope,
+        );
+        if let Some(rest) = params_node
+            .as_block_parameters_node()
+            .and_then(|block_params| block_params.parameters()?.rest())
+            && !matches!(rest, Node::ImplicitRestNode { .. })
+        {
+            Self::assign_block_param_target(&rest, Type::Array(None), scope);
+        }
+    }
+
+    /// The reference a call without a receiver leaves for its definition, as the call's own
+    /// value does.
+    pub(in crate::inference) fn self_block_call_reference(
+        class_name: &str,
+        method_name: &str,
+        scope: &Scope,
+    ) -> Type {
+        let method = Sym::new(method_name);
+        match &scope.self_override {
+            Some(self_type) => Type::ReceiverMethodRef(Box::new(self_type.clone()), method),
+            None if scope.singleton_dispatch => {
+                Type::ReceiverMethodRef(Box::new(Type::Singleton(Sym::new(class_name))), method)
+            }
+            None => Type::MethodReturnRef(Sym::new(class_name), method),
+        }
+    }
+
+    /// The call whose definition a block's parameters wait on: a method of a class known by
+    /// name that no definition seen so far answers, so another file may define it.
+    pub(in crate::inference) fn block_call_waiting_for_definition(
+        &mut self,
+        class_name: &str,
+        receiver_type: &Type,
+        method_name: &str,
+    ) -> Option<Type> {
+        let receiver = self.try_resolve_receiver_inline(class_name, receiver_type);
+        self.call_waits_for_definition(&receiver, method_name)
+            .then(|| Type::ReceiverMethodRef(Box::new(receiver), Sym::new(method_name)))
+    }
+
+    /// Whether the receiver's class is known by name and no definition seen so far has the
+    /// method.
+    pub(in crate::inference) fn call_waits_for_definition(
+        &mut self,
+        receiver: &Type,
+        method_name: &str,
+    ) -> bool {
+        if !Self::is_concrete(receiver) {
+            return false;
+        }
+        let Some(class_name) = self.type_to_class_name(receiver) else {
+            return false;
+        };
+        self.ensure_class_available(&class_name);
+        self.registry
+            .resolve_method_call_owners(
+                &class_name,
+                method_name,
+                matches!(receiver, Type::Singleton(_)),
+            )
+            .is_empty()
+    }
+
+    fn bind_unknown_block_param_target(target: &Node<'_>, scope: &mut Scope) {
+        match target {
+            Node::MultiTargetNode { .. } => {
+                let multi = target
+                    .as_multi_target_node()
+                    .expect("must be MultiTargetNode");
+                for part in multi
+                    .lefts()
+                    .iter()
+                    .chain(multi.rest())
+                    .chain(multi.rights().iter())
+                {
+                    Self::bind_unknown_block_param_target(&part, scope);
+                }
+            }
+            Node::RestParameterNode { .. } | Node::SplatNode { .. } => {
+                Self::assign_block_param_target(target, Type::Array(None), scope);
+            }
+            _ => Self::assign_block_param_target(target, Type::Untyped, scope),
         }
     }
 
@@ -555,6 +735,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::PatternIndexRef(_, _)
                 | Type::PatternRestRef(_)
                 | Type::PatternTrailingRef(_, _)
+                | Type::BlockYieldRef(_, _)
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternKeyRestRef(_, _)
                 | Type::SplatRef(_)
@@ -739,24 +920,58 @@ impl<'a> InferenceEngine<'a> {
         parse_result: &ParseResult<'_>,
         scope: &Scope,
     ) -> (Type, Option<Type>, Scope) {
-        let param_types = match block.parameters() {
+        self.infer_block_return_in_block_scope(
+            class_name,
+            block,
+            Some(param_types),
+            parse_result,
+            scope,
+        )
+    }
+
+    /// Walks a block whose yielded values are unknown.
+    pub(in crate::inference) fn infer_block_return_with_unknown_params(
+        &mut self,
+        class_name: &str,
+        block: &ruby_prism::BlockNode<'_>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Type, Option<Type>) {
+        let (return_type, control_type, _) =
+            self.infer_block_return_in_block_scope(class_name, block, None, parse_result, scope);
+        (return_type, control_type)
+    }
+
+    /// `param_types` is `None` when the yielded values are unknown.
+    fn infer_block_return_in_block_scope(
+        &mut self,
+        class_name: &str,
+        block: &ruby_prism::BlockNode<'_>,
+        param_types: Option<&[Type]>,
+        parse_result: &ParseResult<'_>,
+        scope: &Scope,
+    ) -> (Type, Option<Type>, Scope) {
+        let param_types = param_types.map(|param_types| match block.parameters() {
             Some(params) => self.separately_yielded_param_types(&params, param_types),
             None => std::borrow::Cow::Borrowed(param_types),
+        });
+        let param_types = param_types.as_deref();
+        let param_type_at = |index: usize| {
+            param_types
+                .and_then(|param_types| param_types.get(index))
+                .cloned()
+                .unwrap_or(Type::Untyped)
         };
-        let param_types = param_types.as_ref();
         let mut block_scope = scope.fork_for_block();
         let named_requireds =
             Self::extract_block_required_param_infos_from_source(block, parse_result);
         let has_only_plain_required_params = block
             .parameters()
             .is_some_and(|params| Self::block_has_only_plain_required_params(&params));
-        let has_only_simple_positional_params = block
-            .parameters()
-            .is_some_and(|params| Self::block_has_only_simple_positional_params(&params));
 
         if has_only_plain_required_params && !named_requireds.is_empty() {
             for (i, (name, _, _)) in named_requireds.iter().enumerate() {
-                block_scope.set(name, param_types.get(i).cloned().unwrap_or(Type::Untyped));
+                block_scope.set(name, param_type_at(i));
             }
             Self::set_named_block_param_definition_locations(
                 &mut block_scope,
@@ -771,27 +986,23 @@ impl<'a> InferenceEngine<'a> {
                 parse_result.source(),
             );
         } else if let Some(params_node) = block.parameters() {
-            if let Some(np) = params_node.as_numbered_parameters_node() {
-                let max = np.maximum() as usize;
-                for i in 0..max {
-                    block_scope.set(
-                        &format!("_{}", i + 1),
-                        param_types.get(i).cloned().unwrap_or(Type::Untyped),
-                    );
-                }
-            } else if params_node.as_it_parameters_node().is_some() {
-                block_scope.set("it", param_types.first().cloned().unwrap_or(Type::Untyped));
-            } else if has_only_simple_positional_params {
-                self.bind_block_param_types(
+            match param_types {
+                Some(param_types) => self.bind_call_block_param_types(
                     class_name,
                     &params_node,
                     param_types,
                     parse_result,
                     &mut block_scope,
-                );
+                ),
+                None => self.bind_unknown_block_params(
+                    class_name,
+                    &params_node,
+                    parse_result,
+                    &mut block_scope,
+                ),
             }
         } else if self.supports_it_parameter() {
-            block_scope.set("it", param_types.first().cloned().unwrap_or(Type::Untyped));
+            block_scope.set("it", param_type_at(0));
         }
 
         let return_type = if let Some(body) = block.body() {

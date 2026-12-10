@@ -454,6 +454,7 @@ impl<'a> InferenceEngine<'a> {
         if matches!(
             forwarded_receiver,
             Type::MethodReturnRef(..)
+                | Type::BlockYieldRef(..)
                 | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(..)
                 | Type::Untyped

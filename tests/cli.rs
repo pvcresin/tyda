@@ -8942,28 +8942,107 @@ fn diagnostics_check_a_block_in_an_argument_on_a_waiting_receiver() {
     }
 }
 
-// Known issue: a parameter of a block on an unknown receiver is `nil` unless it is a plain name
-// (`|item|`), so the call on it is reported. It should be `untyped`, with no diagnostic.
+/// The methods reported missing in `list.<call>`, where `list` is an untyped parameter.
+fn unknown_receiver_block_diagnostics(block: &str) -> Vec<String> {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("viewer.rb"),
+        format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
+    )
+    .expect("failed to write source");
+    diagnostic_method_names(&diagnostics_for_target(dir.path()))
+}
+
+// A parameter of a block on an unknown receiver is `untyped`, not `nil`, whatever its form.
 #[test]
-fn known_issue_block_parameters_on_an_unknown_receiver_are_nil() {
+fn diagnostics_block_parameters_on_an_unknown_receiver_are_not_nil() {
     for block in [
         "select { _1.name }",
+        "select { _2.name }",
         "select { |item,| item.name }",
-        "select { |item, *rest| item.name }",
-        "select { |item, count = 1| item.name }",
-        "map { |item, strict: true| item.name }",
+        "select { |item, *rest| item.name + rest.name }",
+        "select { |*rest| rest[1].name }",
+        "select { |item, (left, right)| item.name + left.name }",
+        "select { |item, count = 1| item.name + count.name }",
+        "map { |*rest| rest[1].name }",
+        "map { |item, strict: true| item.name + strict.name }",
+        "map { |item, **options| options.name }",
+        "map { |item, &callback| callback.name }",
+        "select do |item|\n    item.name\n  rescue StandardError\n    false\n  end",
     ] {
-        let dir = tempfile::tempdir().expect("failed to create tempdir");
-        fs::write(
-            dir.path().join("viewer.rb"),
-            format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
-        )
-        .expect("failed to write source");
-        let stdout = diagnostics_for_target(dir.path());
-        assert!(
-            stdout.contains("Method `name` not found for `NilClass`"),
-            "known issue fixed; expect no diagnostic for `{block}`: {stdout}"
+        let names = unknown_receiver_block_diagnostics(block);
+        assert!(names.is_empty(), "{block}: {names:?}");
+    }
+}
+
+// Known issue: on an unknown receiver, methods named like an iteration (`each`,
+// `each_with_index`, ...) are taken to yield one element and no keyword. The receiver is
+// unknown, so a second value in `*rest` and a keyword should be `untyped`, as they are for
+// `select` and `map`.
+#[test]
+fn known_issue_each_on_an_unknown_receiver_yields_exactly_one_value() {
+    for block in [
+        "each { |*rest| rest[1].name }",
+        "each { |item, limit: nil| limit.name }",
+    ] {
+        let names = unknown_receiver_block_diagnostics(block);
+        assert_eq!(
+            names,
+            ["name"],
+            "known issue fixed; move `{block}` to the test above"
         );
+    }
+}
+
+// A block with a keyword or block parameter still binds the values a method of this file
+// yields, and so do the numbered parameters of a `super` block. A keyword that is not yielded
+// has its default.
+#[test]
+fn diagnostics_block_parameters_beside_a_keyword_take_the_yielded_values() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("pairs.rb"),
+        r#"class Pairs
+  def each_pair = yield(1, "a")
+
+  def show
+    each_pair { |number, label, strict: nil, &callback| number.first_gap; label.second_gap; strict.third_gap }
+    each_pair { |*all, **options| all.first.rest_gap }
+  end
+end
+
+class Labels < Pairs
+  def each_pair
+    super { _2.super_gap }
+  end
+end
+"#,
+    )
+    .expect("failed to write source");
+    let stdout = diagnostics_for_target(dir.path());
+    let mut reported: Vec<(String, String)> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|d| d["code"] == "missing_method")
+        .map(|d| {
+            (
+                d["method_name"].as_str().unwrap_or_default().to_string(),
+                d["message"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    reported.sort();
+    let expected = [
+        ("first_gap", "Integer"),
+        ("rest_gap", "Integer"),
+        ("second_gap", "String"),
+        ("super_gap", "String"),
+        ("third_gap", "NilClass"),
+    ];
+    assert_eq!(reported.len(), expected.len(), "{stdout}");
+    for ((method, message), (expected_method, receiver)) in reported.iter().zip(expected) {
+        assert_eq!(method, expected_method, "{stdout}");
+        assert!(message.ends_with(&format!("for `{receiver}`")), "{stdout}");
     }
 }
 
@@ -9233,6 +9312,359 @@ fn known_issue_coverage_skips_a_block_on_a_waiting_receiver_in_an_assignment() {
         assignment["method_call"]["total"].as_u64().unwrap()
             < statement["method_call"]["total"].as_u64().unwrap(),
         "known issue fixed; expect the statement's count: {assignment}\n{statement}"
+    );
+}
+
+// A numbered parameter is a local, not a constant: only `Viewer` is a constant reference.
+#[test]
+fn coverage_counts_a_numbered_parameter_as_a_value() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("viewer.rb"),
+        "class Viewer\n  def show(list) = list.select { _1 }\nend\n",
+    )
+    .expect("failed to write source");
+    let report = project_coverage_by_kind(dir.path());
+    assert_eq!(
+        report["constant_reference"]["total"].as_u64(),
+        Some(1),
+        "{report}"
+    );
+    assert_eq!(report["value"]["untyped"].as_u64(), Some(2), "{report}");
+}
+
+// Known issue: `extensions` is `untyped`, because one arm of the argument is unknown, and the
+// reader of the ivar it is stored in should be `untyped` too (the scenario path gets this
+// right). The CLI keeps only the known arm, so the reader is the empty array `[ ]`.
+#[test]
+fn known_issue_ivar_from_a_partly_unknown_argument_drops_the_unknown_part() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("line.rb"),
+        concat!(
+            "class Line\n",
+            "  attr_reader :extensions\n",
+            "  def initialize(extensions)\n",
+            "    @extensions = extensions\n",
+            "  end\n",
+            "end\n",
+            "class Spec\n",
+            "  def data(file)\n",
+            "    extensions = file.ready? ? file.parts : []\n",
+            "    Line.new(extensions)\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def initialize: (untyped extensions) -> void\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def extensions: -> [ ]\n"),
+        "known issue fixed; drop this check and assert `def extensions: -> untyped`: {stdout}"
+    );
+}
+
+// Known issue: a required parameter that also receives an unknown value is `untyped`, but an
+// optional one keeps the known part (`?bool flag`). It should be `?untyped flag`.
+#[test]
+fn known_issue_optional_parameter_drops_an_unknown_argument() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("flags.rb"),
+        concat!(
+            "class Flags\n",
+            "  def required(flag) = nil\n",
+            "  def optional(flag = false) = nil\n",
+            "  def run(list)\n",
+            "    list.each do |item|\n",
+            "      required(item.ready?)\n",
+            "      optional(item.ready?)\n",
+            "    end\n",
+            "    required(false)\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def required: (untyped flag) -> nil\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  def optional: (?bool flag) -> nil\n"),
+        "known issue fixed; drop this check and assert `?untyped flag`: {stdout}"
+    );
+}
+
+// The CLI infers each file apart, so a block of a method that another file defines is typed
+// from that definition after the files are merged.
+#[test]
+fn block_of_a_method_from_another_file_takes_its_yields() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        concat!(
+            "class Helper\n",
+            "  def self.run\n    yield 1.5\n  end\n",
+            "  def self.pair\n    yield \"k\", 1\n  end\n",
+            "end\n",
+            "class Base\n",
+            "  def walk\n    yield \"k\", 1\n  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        concat!(
+            "class User\n",
+            "  def use = Helper.run { |value| value.round }\n",
+            "  def pass = Helper.run { |value| sink(value) }\n",
+            "  def sink(x) = nil\n",
+            "  def store = Helper.run { |value| @stored = value }\n",
+            "  def stored = @stored\n",
+            "  def count = Helper.pair { |key, count| note(key); count }\n",
+            "  def note(text) = nil\n",
+            "  def unknown = Helper.missing { |value| drop(value) }\n",
+            "  def drop(x) = nil\n",
+            "  def other = drop(:a)\n",
+            "end\n",
+            "class Child < Base\n",
+            "  def key = walk { |key, _count| label(key) }\n",
+            "  def label(text) = text\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "  def self.run: [R] { (Float) -> R } -> R\n",
+        "  def use: -> Integer\n",
+        "  def sink: (Float x) -> nil\n",
+        "  def store: -> Float\n",
+        "  def stored: -> Float\n",
+        "  def count: -> 1\n",
+        "  def note: (String text) -> nil\n",
+        // No definition answers `Helper.missing`, so its block adds no evidence.
+        "  def unknown: -> untyped\n",
+        "  def drop: (Symbol x) -> nil\n",
+        // A call without a receiver reads the definition its class inherits.
+        "  def key: -> \"k\"\n",
+        "  def label: [T] (T text) -> T\n",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
+}
+
+// Known issue: a block of an inherited method from another file that yields its own argument
+// gets an `untyped` parameter, because the reference to the block value keeps no call
+// arguments. `Child#given` should return `Integer`, as it does when both classes are in one
+// file. A call with a receiver gets its return from the replay of the body.
+#[test]
+fn known_issue_block_of_a_method_from_another_file_misses_yielded_arguments() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("base.rb"),
+        "class Base\n  def with(value)\n    yield value\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("child.rb"),
+        concat!(
+            "class Child < Base\n",
+            "  def given = with(1) { |value| value + 1 }\n",
+            "  def outside = Base.new.with(1) { |value| value + 1 }\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def given: -> untyped\n"),
+        "known issue fixed; drop this check and assert `def given: -> Integer`: {stdout}"
+    );
+    assert!(stdout.contains("  def outside: -> Integer\n"), "{stdout}");
+}
+
+// The body is typed again once the other file's yields are known, so what the block gives
+// to other methods and to ivars takes the type it has when both classes are in one file.
+#[test]
+fn block_of_a_method_from_another_file_types_what_it_gives_away() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        "class Helper\n  def self.run\n    yield \"a,b\"\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        concat!(
+            "class Line\n",
+            "  attr_reader :cells\n",
+            "  def initialize(cells)\n",
+            "    @cells = cells\n",
+            "  end\n",
+            "end\n",
+            "class User\n",
+            "  attr_reader :parts, :line\n",
+            "  def use = Helper.run { |line| keep(line.split(\",\")) }\n",
+            "  def keep(parts) = nil\n",
+            "  def load\n",
+            "    Helper.run do |line|\n",
+            "      @parts = line.split(\",\")\n",
+            "      @line = Line.new(line.split(\",\"))\n",
+            "    end\n",
+            "    nil\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "  def keep: (Array[String] parts) -> nil\n",
+        "  def parts: -> [\"a\", \"b\"]\n",
+        "  def line: -> Line\n",
+        "  def cells: -> Array[String]\n",
+        "  def initialize: (Array[String] cells) -> void\n",
+    ] {
+        assert!(stdout.contains(expected), "missing `{expected}`: {stdout}");
+    }
+}
+
+// A body is read again after `super` types its parameters. A call with a block whose value
+// still waits for a definition is the same site then, and keeps its arguments.
+#[test]
+fn calls_with_a_block_after_super_keep_their_arguments() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("command.rb"),
+        concat!(
+            "class Command\n",
+            "  def initialize(name)\n",
+            "    @options = []\n",
+            "  end\n",
+            "  def add_option(*opts, &handler)\n",
+            "    @options << [opts, handler]\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("contents_command.rb"),
+        concat!(
+            "class ContentsCommand < Command\n",
+            "  def initialize\n",
+            "    super \"contents\"\n",
+            "    add_option(\"--all\", \"All gems\") do |all, options|\n",
+            "      options[:all] = all\n",
+            "    end\n",
+            "    add_option(\"-s\", Array, \"Spec dirs\") do |dirs, options|\n",
+            "      options[:dirs] = dirs\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = "  def add_option: (*(String | singleton(Array)) opts) ?{ (?) -> untyped } -> ";
+    assert!(stdout.contains(expected), "missing `{expected}`: {stdout}");
+}
+
+// A coverage site in such a body counts the type the replay gives it, as it does when both
+// classes are in one file.
+#[test]
+fn coverage_grades_block_value_sites_from_the_replay() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        "class Helper\n  def self.run\n    yield \"a,b\"\n    nil\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        concat!(
+            "class User\n",
+            "  attr_reader :parts\n",
+            "  def load\n",
+            "    Helper.run do |line|\n",
+            "      line.chomp!\n",
+            "      @parts = line.split(\",\")\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let report = project_coverage_by_kind(dir.path());
+    for kind in ["value", "method_call"] {
+        assert_eq!(report[kind]["untyped"].as_u64(), Some(0), "{report}");
+        assert_eq!(report[kind]["unknown"].as_u64(), Some(0), "{report}");
+    }
+}
+
+// Known issue: a call with a block on a class whose method another file defines returns the
+// receiver when the method has the name of an `Enumerable` method. `Reader#run` should
+// return `Integer`, as it does when both classes are in one file.
+#[test]
+fn known_issue_block_call_named_like_enumerable_returns_the_receiver() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("source.rb"),
+        "class Source\n  def each_entry\n    yield 1\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("reader.rb"),
+        "class Reader\n  def run = Source.new.each_entry { |value| value + 1 }\nend\n",
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def run: -> Source\n"),
+        "known issue fixed; drop this check and assert `def run: -> Integer`: {stdout}"
     );
 }
 

@@ -573,34 +573,38 @@ impl<'a> InferenceEngine<'a> {
                         method_is_singleton,
                     ));
                 }
-                self.record_inferred_call_site(&target_class, {
-                    let caller_context =
-                        self.call_site_caller_context_for_target(TargetedCallSite {
-                            target_class: &target_class,
-                            method_name,
+                self.record_inferred_call_site_at(
+                    &target_class,
+                    {
+                        let caller_context =
+                            self.call_site_caller_context_for_target(TargetedCallSite {
+                                target_class: &target_class,
+                                method_name,
+                                method_is_singleton,
+                                caller_class: class_name,
+                                scope,
+                                arg_types: &arg_types,
+                                keyword_arg_types: &kw_types,
+                                block: &block,
+                            });
+                        let keyword_arg_types = kw_types
+                            .into_iter()
+                            .map(|(name, ty)| (name.into(), ty))
+                            .collect();
+                        CallSite {
+                            method_name: method_name.into(),
                             method_is_singleton,
-                            caller_class: class_name,
-                            scope,
-                            arg_types: &arg_types,
-                            keyword_arg_types: &kw_types,
-                            block: &block,
-                        });
-                    let keyword_arg_types = kw_types
-                        .into_iter()
-                        .map(|(name, ty)| (name.into(), ty))
-                        .collect();
-                    CallSite {
-                        method_name: method_name.into(),
-                        method_is_singleton,
-                        arg_types,
-                        keyword_arg_types,
-                        keyword_rest_shape,
-                        block: block.map(Box::new),
-                        caller_context,
-                        open_splat,
-                        self_call: matches!(receiver, Node::SelfNode { .. }),
-                    }
-                });
+                            arg_types,
+                            keyword_arg_types,
+                            keyword_rest_shape,
+                            block: block.map(Box::new),
+                            caller_context,
+                            open_splat,
+                            self_call: matches!(receiver, Node::SelfNode { .. }),
+                        }
+                    },
+                    Self::fact_span(&call_node.location()),
+                );
             } else if scoped_call_args.is_none()
                 // A call that waits for the classes mixing a module in still reads its
                 // arguments, which report on their own.

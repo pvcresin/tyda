@@ -247,9 +247,6 @@ impl<'a> InferenceEngine<'a> {
         let mut block_self_type = None;
         let named_requireds =
             Self::extract_block_required_param_infos_from_source(&block, parse_result);
-        let has_only_simple_positional_params = block
-            .parameters()
-            .is_some_and(|params| Self::block_has_only_simple_positional_params(&params));
         let has_only_plain_required_params = block
             .parameters()
             .is_some_and(|params| Self::block_has_only_plain_required_params(&params));
@@ -397,6 +394,20 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
                     }
+                } else if let Some(params_node) = block.parameters()
+                    && let Some(call) = self.block_call_waiting_for_definition(
+                        class_name,
+                        &receiver_type,
+                        method_name.as_ref(),
+                    )
+                {
+                    self.bind_block_params_to_yield(
+                        class_name,
+                        &params_node,
+                        call,
+                        parse_result,
+                        &mut block_scope,
+                    );
                 } else {
                     for (name, _, _) in &named_requireds {
                         block_scope.set(name, Type::Untyped);
@@ -405,22 +416,16 @@ impl<'a> InferenceEngine<'a> {
             } else if let Some(params_node) = block.parameters()
                 && let Some(param_types) = side_effect_param_types
             {
-                self.bind_call_block_param_types(
+                self.bind_call_block_params(
                     class_name,
                     &params_node,
                     &param_types,
+                    rbs_block_seed
+                        .as_ref()
+                        .map(|seed| &seed.keyword_param_types),
                     parse_result,
                     &mut block_scope,
                 );
-                if let Some(seed) = &rbs_block_seed {
-                    self.bind_block_keyword_param_types(
-                        class_name,
-                        &params_node,
-                        &seed.keyword_param_types,
-                        parse_result,
-                        &mut block_scope,
-                    );
-                }
                 if Self::is_each_with_object_like(method_name.as_ref())
                     && let Some(name) = Self::simple_required_block_param_name_at(&params_node, 1)
                 {
@@ -436,16 +441,26 @@ impl<'a> InferenceEngine<'a> {
                         init_arg_alias,
                     );
                 }
-            } else if let Some(params_node) = block.parameters()
-                && !has_only_simple_positional_params
-            {
-                self.bind_block_param_types(
+            } else if let Some(params_node) = block.parameters() {
+                match self.block_call_waiting_for_definition(
                     class_name,
-                    &params_node,
-                    &[Type::Untyped],
-                    parse_result,
-                    &mut block_scope,
-                );
+                    &receiver_type,
+                    method_name.as_ref(),
+                ) {
+                    Some(call) => self.bind_block_params_to_yield(
+                        class_name,
+                        &params_node,
+                        call,
+                        parse_result,
+                        &mut block_scope,
+                    ),
+                    None => self.bind_unknown_block_params(
+                        class_name,
+                        &params_node,
+                        parse_result,
+                        &mut block_scope,
+                    ),
+                }
             }
         } else if let Some(params_node) = block.parameters()
             && let Some((owner_class, method_is_singleton)) =
@@ -468,33 +483,10 @@ impl<'a> InferenceEngine<'a> {
                 method_is_singleton,
                 0,
             );
-            self.bind_block_param_types(
+            self.bind_call_block_param_types(
                 class_name,
                 &params_node,
                 &param_types,
-                parse_result,
-                &mut block_scope,
-            );
-        } else if let Some(params_node) = block.parameters()
-            && !has_only_simple_positional_params
-            && let Some((owner_class, method_is_singleton)) =
-                if let Some(self_type) = &scope.self_override {
-                    self.type_to_class_name(self_type)
-                        .map(|owner| (owner, matches!(self_type, Type::Singleton(_))))
-                } else {
-                    Some((class_name.to_string(), scope.singleton_dispatch))
-                }
-        {
-            block_self_type = self.resolve_user_defined_block_self_type(
-                &owner_class,
-                method_name.as_ref(),
-                method_is_singleton,
-                0,
-            );
-            self.bind_block_param_types(
-                class_name,
-                &params_node,
-                &[Type::Untyped],
                 parse_result,
                 &mut block_scope,
             );
@@ -517,10 +509,11 @@ impl<'a> InferenceEngine<'a> {
                 )
             };
             if let Some(params_node) = block.parameters() {
-                self.bind_block_param_types(
+                let call = Self::self_block_call_reference(class_name, &method_name, scope);
+                self.bind_block_params_to_yield(
                     class_name,
                     &params_node,
-                    &[Type::Untyped],
+                    call,
                     parse_result,
                     &mut block_scope,
                 );

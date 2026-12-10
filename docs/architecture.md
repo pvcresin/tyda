@@ -369,6 +369,41 @@ snapshot に置き換える（block 内の `n.to_s` や `n * 2` も型あり走�
 snapshot は `first_walk_call_snapshots` に残し、`missing_method` 診断はそちらで判定する。block 内の推論には
 `reduce` の累積値などまだ粗い部分があり、hover の改善で診断を変えない（誤検出を増やさない）ためである。
 `proc` / `lambda` の block 引数は、型なし走査でも `untyped` として束縛する（未束縛のまま `nil` にしない）。
+block 引数は形によらず必ず束縛する（`bind_call_block_params`）。位置引数（番号付き引数 `_1`、`it`、分解、省略可能、`*rest` を含む）は
+yield された型を受け取り、yield に現れない keyword 引数は既定値の型、`**opts` は `Hash[Symbol, untyped]`、`&blk` は `untyped` になる。
+yield の内容が不明な block は 2 通りに分ける。受け手がまだ分からない block では、すべての引数を `untyped`、`*rest` を
+`Array[untyped]` とする（`bind_unknown_block_params`）。受け手が分かった後の walk が本当の型を束縛するので、この walk は引数の
+証拠を残さない。定義を待つ block（受け手のない呼び出しで yield が分からないもの、受け手の class 名は分かるがそのメソッドの定義が
+まだ見えないもの）では、引数を「その呼び出しが block に与える値」への遅延参照 `Type::BlockYieldRef` として束縛する
+（`bind_block_params_to_yield`）。引数が 1 つなら最初の yield 値、それ以外は yield 値を block の規則で分解した各位置への参照になる。
+`*rest` は値の数も分からないので `Array[untyped]` とする。この参照は統合後の registry が定義側の yield
+（`source_method_yield_types`。block を渡す先の yield も辿る）から解決するので、CLI のファイル単位推論でも別ファイルのメソッドの
+block 引数に型が付き、block 内の代入や呼び出しの引数にも届く。答える定義がない参照は、走査が `untyped` を束縛した場合と同じに読む
+（`without_unanswered_block_yields`）。受け手のない呼び出しでは各位置への参照が残り、渡した先の引数は他の呼び出しの型に狭まらず
+`untyped` のまま残る。受け手のある呼び出しでは引数の証拠にならない。この読み替えを正確にするため、参照を含む引数の call site は
+要約にまとめない。block の値を待つ型を key にした record の添字（`PLACEHOLDERS[arg]`）は、どの field も指しうるので、
+全 field の値と `nil` の union を返す。block の戻り値に参照が残る call site は、メソッドの block の戻り型を作るときに
+registry が確定した型へ読み替え、確定できない部分は `untyped` として読む（`block_return_evidence`）。本体を読み直して同じ
+call site を記録するとき、block の値をまだ待つ記録は前の記録を置き換えない（`drop_superseded_block_call_sites`）。
+block の値を返す呼び出し（`def use = Helper.run { ... }`）の戻り値は、定義が別ファイルにある呼び出しとして記録し、
+統合後の本体の再推論（`replay_param_dependent_bodies`）で型を付ける。再推論は workspace から class と一緒に block の契約も読み込む。
+参照は呼び出しの引数を持たないので、block の値への引数付きの呼び出し（`line.split(",")`）は参照のままでは解決できない。
+そこで、block の値を待つ型を call site や ivar 代入に記録したメソッド本体は、その記録をソース上の位置（呼び出しや代入の span）と
+一緒に `ParamDependentBody` に残す（`note_body_fact`、`BodyFact`）。統合後にその block の値が解決できれば本体を再推論し、
+再推論が同じ位置に記録した call site と ivar 代入を受け取って、初回の記録を書き換える（`replace_block_value_facts`）。
+書き換えるのは block の値を待っていた部分（引数、keyword、block の戻り値、ivar の型）だけで、再推論が確定した型
+（`untyped` を含まない具体的な型）を出した場合に限る。再推論は自分のファイルを統合後の registry より少ない情報で読むので、
+待っていなかった部分と、再推論が確定できなかった部分は初回の記録を残す。再推論しない本体の block の契約は、統合後の registry
+から読む（`replay_skipped_body_block_meta`）。ファイル単位の引数解決（`resolve_parameter_references_from_calls`）は、
+そのファイルで答えの出ない block の値を受け取るメソッドの引数参照を確定させず、統合後の解決に任せる。
+`--coverage` の参照箇所も同じ規則で判定し直す。初回の走査は block の値を待つ参照箇所を span 付きで残し
+（`CoverageFile::waiting_sites`）、再推論は本体の参照箇所を記録し直す（`ReplayedSites`）。同じ span の箇所に再推論が
+型を付けた場合だけ `typed` に数え、それ以外の箇所は統合後の registry で遅延参照を解決する通常の判定のままにする。
+`&block` で受けた block を receiver 付きの呼び出しへそのまま渡すメソッド（`File.open(path, &block)`）は、渡した先が block に
+与える値を yield したものとして扱う（本体の事前走査の `forwarded_block_yield_types`）。渡した先の block の型は、literal の
+block と同じ規則（RBS の block シグネチャ、組み込みの反復規則、ソースのメソッドの yield）で求める。渡すだけでは block は
+必須にならない。名前しか分からない class（宣言のない gem の定数）はそのメソッドを自分で定義しているかもしれないので、
+block の型を決めない。receiver のない呼び出しへ渡す場合は、従来どおり渡した先のメソッドを名前で記録して後で解決する。
 受け手が `untyped` や遅延参照（`Marshal.load(s)` のように後で解決する呼び出し）の block 付き呼び出しは、
 値の推論で block に入らない。それが文になっている呼び出しの連鎖の途中（`x.then { }.tap { |a| a.y }.tap { }`）や
 引数の中（`update(names: x.reject { |a| a.y })`）にある場合は、文の走査がその呼び出しを文と同じように 1 回走査する。

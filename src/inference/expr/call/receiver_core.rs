@@ -360,26 +360,30 @@ impl<'a> InferenceEngine<'a> {
                         parse_result,
                         scope,
                     );
-                    self.record_inferred_call_site(&target_class, {
-                        let caller_context = Self::call_site_caller_context(
-                            class_name, scope, &arg_types, &kw_types, None, &block,
-                        );
-                        let keyword_arg_types = kw_types
-                            .into_iter()
-                            .map(|(name, ty)| (name.into(), ty))
-                            .collect();
-                        CallSite {
-                            method_name: "initialize".into(),
-                            method_is_singleton: false,
-                            arg_types,
-                            keyword_arg_types,
-                            keyword_rest_shape: None,
-                            block: block.map(Box::new),
-                            caller_context,
-                            open_splat: None,
-                            self_call: false,
-                        }
-                    });
+                    self.record_inferred_call_site_at(
+                        &target_class,
+                        {
+                            let caller_context = Self::call_site_caller_context(
+                                class_name, scope, &arg_types, &kw_types, None, &block,
+                            );
+                            let keyword_arg_types = kw_types
+                                .into_iter()
+                                .map(|(name, ty)| (name.into(), ty))
+                                .collect();
+                            CallSite {
+                                method_name: "initialize".into(),
+                                method_is_singleton: false,
+                                arg_types,
+                                keyword_arg_types,
+                                keyword_rest_shape: None,
+                                block: block.map(Box::new),
+                                caller_context,
+                                open_splat: None,
+                                self_call: false,
+                            }
+                        },
+                        Self::fact_span(&call_node.location()),
+                    );
                     Some(
                         generic_new_args
                             .and_then(|(arg_types, kw_types)| {

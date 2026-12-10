@@ -148,6 +148,27 @@ pub(crate) struct CoverageFile {
     by_kind: BTreeMap<CoverageSiteKind, CoverageCounts>,
     unresolved_constants: Vec<ConstantName>,
     deferred_sites: Vec<DeferredSpan>,
+    waiting_sites: Vec<SiteAt>,
+}
+
+/// A deferred site with its source span.
+#[derive(Clone)]
+struct SiteAt {
+    span: (usize, usize),
+    site: DeferredSpan,
+}
+
+/// The reference sites of a method body that a CLI replay walked again once a block value
+/// the body waited for was known.
+#[derive(Clone, Default)]
+pub struct ReplayedSites {
+    sites: Vec<SiteAt>,
+}
+
+impl std::fmt::Debug for ReplayedSites {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplayedSites({})", self.sites.len())
+    }
 }
 
 /// A site counted below `typed` whose walks still hold deferred references. Hover resolves
@@ -174,6 +195,16 @@ enum DeferredTarget {
 }
 
 impl DeferredWalk {
+    /// The walk holds a block value that waits for a definition.
+    fn waits_for_block_value(&self) -> bool {
+        match &self.target {
+            DeferredTarget::Value(ty) => ty.contains_block_yield_ref(),
+            DeferredTarget::MethodCall { receiver, result } => {
+                receiver.contains_block_yield_ref() || result.contains_block_yield_ref()
+            }
+        }
+    }
+
     fn level(&self, registry: &TypeRegistry) -> CoverageLevel {
         let class_context = self.class_context.as_str();
         let resolve = |ty: &Type| {
@@ -321,11 +352,17 @@ impl CoverageRecorder {
                 && !candidate.mixed_kinds
                 && let Some(walks) = self.deferred_walks.remove(span)
             {
-                file.deferred_sites.push(DeferredSpan {
+                let waits = walks.iter().any(DeferredWalk::waits_for_block_value);
+                let site = DeferredSpan {
                     kind: candidate.kind,
                     level: candidate.level,
                     walks,
-                });
+                };
+                if waits {
+                    file.waiting_sites.push(SiteAt { span: *span, site });
+                } else {
+                    file.deferred_sites.push(site);
+                }
             }
             file.references.add(candidate.level);
             file.by_kind
@@ -334,6 +371,25 @@ impl CoverageRecorder {
                 .add(candidate.level);
         }
         file
+    }
+
+    /// The sites of a replayed method body, each with the walks the merged workspace can
+    /// still resolve.
+    pub(crate) fn finish_replayed(mut self) -> ReplayedSites {
+        let sites = self
+            .candidates
+            .iter()
+            .filter(|(_, candidate)| !candidate.explicit_unknown && !candidate.mixed_kinds)
+            .map(|(span, candidate)| SiteAt {
+                span: *span,
+                site: DeferredSpan {
+                    kind: candidate.kind,
+                    level: candidate.level,
+                    walks: self.deferred_walks.remove(span).unwrap_or_default(),
+                },
+            })
+            .collect();
+        ReplayedSites { sites }
     }
 
     fn record_candidate(
@@ -415,11 +471,19 @@ impl DeferredSites {
     }
 }
 
+struct WaitingSite {
+    first_pass: SiteAt,
+    /// The same site in a replay of its method body.
+    replayed: Vec<DeferredSpan>,
+}
+
 #[derive(Default)]
 pub struct CoverageAccumulator {
     analyzed_files: usize,
     unresolved_constants: Vec<ConstantName>,
     deferred_sites: DeferredSites,
+    /// The sites of each file that hold a block value waiting for a definition.
+    waiting_sites: FxHashMap<String, Vec<WaitingSite>>,
     declarations: CoverageCounts,
     references: CoverageCounts,
     by_kind: BTreeMap<CoverageSiteKind, CoverageCounts>,
@@ -433,10 +497,23 @@ impl CoverageAccumulator {
     /// Consume the compact per-file coverage counters. This deliberately takes
     /// them out of the regular analysis snapshot before the registry merge so
     /// a coverage scan does not retain a second copy of every source site.
-    pub fn add_file(&mut self, snapshot: &mut FileAnalysisSnapshot) {
+    pub fn add_file(&mut self, file_path: &str, snapshot: &mut FileAnalysisSnapshot) {
         let Some(file) = snapshot.coverage.take() else {
             return;
         };
+        if !file.waiting_sites.is_empty() {
+            let waiting = file
+                .waiting_sites
+                .into_iter()
+                .map(|first_pass| WaitingSite {
+                    first_pass,
+                    replayed: Vec::new(),
+                });
+            self.waiting_sites
+                .entry(file_path.to_string())
+                .or_default()
+                .extend(waiting);
+        }
         self.analyzed_files = self.analyzed_files.saturating_add(1);
         self.references.merge(&file.references);
         for (kind, counts) in file.by_kind {
@@ -448,6 +525,22 @@ impl CoverageAccumulator {
         }
     }
 
+    /// Keeps what a replay of a method body in `file_path` found at the sites that waited for
+    /// a block value. The other sites of the body stay as the first pass graded them: there
+    /// the replay reads its file with less than the merged workspace knows.
+    pub fn add_replayed_sites(&mut self, file_path: &str, replayed: ReplayedSites) {
+        let Some(waiting) = self.waiting_sites.get_mut(file_path) else {
+            return;
+        };
+        for SiteAt { span, site } in replayed.sites {
+            if let Some(waiting) = waiting.iter_mut().find(|waiting| {
+                waiting.first_pass.span == span && waiting.first_pass.site.kind == site.kind
+            }) {
+                waiting.replayed.push(site);
+            }
+        }
+    }
+
     /// Grade the sites a file could not settle on its own against the merged workspace, so
     /// each counts the type hover shows there. A site only moves up.
     pub fn resolve_references(
@@ -456,7 +549,40 @@ impl CoverageAccumulator {
         pool: Option<&rayon::ThreadPool>,
     ) {
         self.resolve_constant_references(registry);
+        self.resolve_waiting_references(registry);
         self.resolve_deferred_references(registry, pool);
+    }
+
+    /// A site that waited for a block value counts as typed when a replay of its body typed
+    /// it. Otherwise it is graded like any deferred site.
+    fn resolve_waiting_references(&mut self, registry: &TypeRegistry) {
+        let _memos = crate::registry::ResolutionMemoGuard::enter();
+        for (_, sites) in std::mem::take(&mut self.waiting_sites) {
+            for WaitingSite {
+                first_pass,
+                replayed,
+            } in sites
+            {
+                let typed = replayed.iter().any(|site| {
+                    site.level == CoverageLevel::Typed
+                        || site
+                            .walks
+                            .iter()
+                            .any(|walk| walk.level(registry) == CoverageLevel::Typed)
+                });
+                let site = first_pass.site;
+                if !typed {
+                    self.deferred_sites.add(site);
+                    continue;
+                }
+                self.references.promote(site.level, CoverageLevel::Typed, 1);
+                self.by_kind.entry(site.kind).or_default().promote(
+                    site.level,
+                    CoverageLevel::Typed,
+                    1,
+                );
+            }
+        }
     }
 
     fn resolve_deferred_references(
@@ -703,6 +829,7 @@ fn type_level(ty: &Type, class_context: &str, in_method: bool) -> CoverageLevel 
         Type::PatternIndexRef(subject, _)
         | Type::PatternRestRef(subject)
         | Type::PatternTrailingRef(subject, _)
+        | Type::BlockYieldRef(subject, _)
         | Type::PatternKeyRef(subject, _)
         | Type::PatternKeyRestRef(subject, _)
         | Type::SplatRef(subject) => match type_level(subject, class_context, in_method) {
@@ -756,7 +883,7 @@ fn looks_like_constant_reference(name: &str) -> bool {
     name.rsplit("::")
         .next()
         .and_then(|segment| segment.chars().next())
-        .is_some_and(|ch| ch == '_' || ch.is_ascii_uppercase())
+        .is_some_and(char::is_uppercase)
 }
 
 #[cfg(test)]
@@ -901,7 +1028,7 @@ mod tests {
         snapshot.coverage = Some(file);
 
         let mut accumulator = CoverageAccumulator::new();
-        accumulator.add_file(&mut snapshot);
+        accumulator.add_file("a.rb", &mut snapshot);
         let report = accumulator.report(1);
         assert_eq!(
             report.references.counts,
@@ -954,7 +1081,7 @@ mod tests {
     ) -> CoverageReport {
         let mut file = snapshot_file(snapshots);
         let mut accumulator = CoverageAccumulator::new();
-        accumulator.add_file(&mut file);
+        accumulator.add_file("a.rb", &mut file);
         accumulator.resolve_references(registry, None);
         accumulator.report(1)
     }
@@ -1006,6 +1133,36 @@ mod tests {
         assert_eq!(report.references.counts.typed, 0);
         assert_eq!(report.references.counts.untyped, 1);
         assert_eq!(report.references.counts.unknown, 1);
+    }
+
+    #[test]
+    fn replayed_sites_type_only_the_sites_that_waited_for_a_block_value() {
+        let block_value = || {
+            Type::BlockYieldRef(
+                Box::new(Type::MethodReturnRef("Worker".into(), "missing".into())),
+                false,
+            )
+        };
+        let split = || Type::ReceiverMethodRef(Box::new(block_value()), "split".into());
+        let missing = || Type::MethodReturnRef("Worker".into(), "missing".into());
+        let mut file = snapshot_file([
+            make_snapshot(0, 1, HoverTarget::Value(split())),
+            make_snapshot(2, 3, HoverTarget::Value(split())),
+            make_snapshot(4, 5, HoverTarget::Value(missing())),
+        ]);
+        let mut replay = CoverageRecorder::default();
+        replay.record_hover_snapshot(make_snapshot(0, 1, HoverTarget::Value(Type::String)));
+        replay.record_hover_snapshot(make_snapshot(2, 3, HoverTarget::Value(Type::Untyped)));
+        replay.record_hover_snapshot(make_snapshot(4, 5, HoverTarget::Value(Type::String)));
+
+        let mut accumulator = CoverageAccumulator::new();
+        accumulator.add_file("a.rb", &mut file);
+        accumulator.add_replayed_sites("a.rb", replay.finish_replayed());
+        accumulator.resolve_references(&worker_registry(), None);
+        let report = accumulator.report(1);
+        // Only the first site both waited for a block value and got a type from the replay.
+        assert_eq!(report.references.counts.typed, 1);
+        assert_eq!(report.references.counts.untyped, 2);
     }
 
     #[test]

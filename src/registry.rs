@@ -414,6 +414,77 @@ pub struct ParamDependentBody {
     pub keywords: Vec<Sym>,
     /// The calls on method references that lost their arguments or block.
     pub reference_calls: Vec<ReferenceCall>,
+    /// The call sites and ivar writes the body recorded with a block value that waits for a
+    /// definition.
+    pub block_value_facts: Vec<BodyFact>,
+}
+
+/// A call site or an ivar write that a method body recorded, with the source span of the call
+/// or the write.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyFact {
+    pub span: (usize, usize),
+    pub record: BodyFactRecord,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BodyFactRecord {
+    CallSite {
+        class_name: Sym,
+        site: CallSite,
+    },
+    IvarWrite {
+        class_name: Sym,
+        ivar: Sym,
+        value: Type,
+    },
+}
+
+impl BodyFact {
+    /// Both facts come from the same source site and are about the same method or ivar.
+    pub(crate) fn is_same_site(&self, other: &BodyFact) -> bool {
+        if self.span != other.span {
+            return false;
+        }
+        match (&self.record, &other.record) {
+            (
+                BodyFactRecord::CallSite { class_name, site },
+                BodyFactRecord::CallSite {
+                    class_name: other_class,
+                    site: other_site,
+                },
+            ) => {
+                class_name == other_class
+                    && site.method_name == other_site.method_name
+                    && site.method_is_singleton == other_site.method_is_singleton
+            }
+            (
+                BodyFactRecord::IvarWrite {
+                    class_name, ivar, ..
+                },
+                BodyFactRecord::IvarWrite {
+                    class_name: other_class,
+                    ivar: other_ivar,
+                    ..
+                },
+            ) => class_name == other_class && ivar == other_ivar,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn for_each_type(&self, f: &mut impl FnMut(&Type)) {
+        match &self.record {
+            BodyFactRecord::CallSite { site, .. } => site.for_each_type(f),
+            BodyFactRecord::IvarWrite { value, .. } => f(value),
+        }
+    }
+
+    /// The fact holds a block value that waits for a definition.
+    pub(crate) fn holds_block_yield_ref(&self) -> bool {
+        let mut found = false;
+        self.for_each_type(&mut |ty| found = found || ty.contains_block_yield_ref());
+        found
+    }
 }
 
 /// A call on a method reference that kept no arguments or block.
@@ -433,6 +504,17 @@ pub struct ParamReplayRequest {
     pub keywords: Vec<(SharedName, Type)>,
     /// A call on a reference the merged files type, so the replay reads them.
     pub reads_other_files: bool,
+    /// A block value the body waited for is known now, so the replay records again the sites
+    /// of `body.block_value_facts`.
+    pub records_block_value_facts: bool,
+}
+
+/// The values a source method gives its block, and the definition that yields them.
+#[derive(Clone, Debug)]
+pub(crate) struct SourceMethodYields {
+    pub owner: String,
+    pub is_singleton: bool,
+    pub types: Vec<Type>,
 }
 
 /// The new return and block contract of a replayed parameter-dependent body.
@@ -441,6 +523,10 @@ pub struct ParamReplayResult {
     pub body: ParamDependentBody,
     pub return_type: Type,
     pub block_meta: Option<MethodBlockMeta>,
+    /// What the replay recorded at the sites of `body.block_value_facts`.
+    pub block_value_facts: Vec<BodyFact>,
+    /// The reference sites of the body as the replay graded them, for a coverage report.
+    pub reference_sites: crate::coverage::ReplayedSites,
 }
 
 /// Prints each CLI resolution step's time under `TYDA_RESOLUTION_TIMING`.
@@ -566,6 +652,17 @@ impl GroupedCallSites {
     }
 
     fn push(&mut self, key: CallSiteSummaryKey, call_site: CallSite) {
+        // Whether an argument that waits for a block's definition adds evidence is known only
+        // once the definition is, so its site stays apart from the sites it would merge with.
+        if call_site
+            .arg_types
+            .iter()
+            .chain(call_site.keyword_arg_types.iter().map(|(_, ty)| ty))
+            .any(Type::contains_block_yield_ref)
+        {
+            self.groups.push(CallSiteSummaryAccumulator::new(call_site));
+            return;
+        }
         match self.index.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 self.groups[*entry.get()].fold(call_site);
@@ -1577,6 +1674,19 @@ impl MethodDef {
 }
 
 impl CallSite {
+    /// Every type the site records: arguments, keywords, and the block's parameters and return.
+    pub(crate) fn for_each_type(&self, f: &mut impl FnMut(&Type)) {
+        self.arg_types.iter().for_each(&mut *f);
+        self.keyword_arg_types.iter().for_each(|(_, ty)| f(ty));
+        if let Some(shape) = self.keyword_rest_shape.as_deref() {
+            f(shape);
+        }
+        if let Some(block) = self.block.as_deref() {
+            block.params.iter().for_each(|param| f(&param.param_type));
+            f(&block.return_type);
+        }
+    }
+
     pub fn deep_bytes(&self) -> usize {
         let mut bytes = std::mem::size_of::<CallSite>();
         bytes += self.arg_types.len() * std::mem::size_of::<Type>();
@@ -4061,12 +4171,37 @@ impl TypeRegistry {
         arg_types
     }
 
+    /// The positional arguments of a call site as evidence for the parameters.
+    fn call_site_argument_evidence(
+        &self,
+        call_site: &CallSite,
+        param_infos: &[ParamInfo],
+    ) -> Vec<Type> {
+        let mut arg_types = Self::synthesize_keyword_hash_arg(call_site, param_infos);
+        for arg_type in &mut arg_types {
+            if arg_type.contains_block_yield_ref() {
+                *arg_type = self.without_unanswered_block_yields(arg_type);
+            }
+        }
+        arg_types
+    }
+
+    /// A keyword argument of a call site as evidence for the parameter.
+    fn keyword_argument_evidence<'t>(&self, ty: &'t Type) -> std::borrow::Cow<'t, Type> {
+        if ty.contains_block_yield_ref() {
+            std::borrow::Cow::Owned(self.without_unanswered_block_yields(ty))
+        } else {
+            std::borrow::Cow::Borrowed(ty)
+        }
+    }
+
     pub(crate) fn merge_call_site_positional_types(
+        &self,
         param_types: &mut [Vec<Type>],
         call_site: &CallSite,
         param_infos: &[ParamInfo],
     ) {
-        let arg_types = Self::synthesize_keyword_hash_arg(call_site, param_infos);
+        let arg_types = self.call_site_argument_evidence(call_site, param_infos);
         Self::merge_resolved_positional_arg_types(
             param_types,
             &arg_types,
@@ -5194,6 +5329,19 @@ impl TypeRegistry {
             .insert(method_name, is_singleton, meta);
     }
 
+    /// Copies what the methods of `class_name` give their blocks from `other`, for a class
+    /// that was copied from it without them.
+    pub(crate) fn copy_class_block_meta_from(&mut self, other: &TypeRegistry, class_name: &str) {
+        let Some(meta) = other.tail().method_block_meta.get(class_name) else {
+            return;
+        };
+        let class_name = self.intern_name(class_name);
+        self.tail_mut()
+            .method_block_meta
+            .entry(class_name)
+            .or_insert_with(|| meta.clone());
+    }
+
     pub fn set_initialize_param_passthroughs(
         &mut self,
         class_name: &str,
@@ -5215,6 +5363,45 @@ impl TypeRegistry {
             .method_block_meta
             .get(class_name)
             .and_then(|meta| meta.get(method_name, is_singleton))
+    }
+
+    /// What a source method gives its block: its own yields, or those of the method it passes
+    /// its block on to. Also names the definition that yields, whose context the types read.
+    pub(crate) fn source_method_yield_types(
+        &self,
+        owner_class: &str,
+        method_name: &str,
+        method_is_singleton: bool,
+        depth: usize,
+    ) -> Option<SourceMethodYields> {
+        if depth > 8 {
+            crate::guard_stats::hit(crate::guard_stats::Guard::BlockParamDepth);
+            return None;
+        }
+        let (owner, is_singleton) = self
+            .resolve_method_call_owner_ref(owner_class, method_name, method_is_singleton)
+            .filter(|(owner, is_singleton)| {
+                self.lookup_method_block_meta(owner, method_name, *is_singleton)
+                    .is_some()
+            })
+            .unwrap_or((owner_class, method_is_singleton));
+        self.lookup_method_def(owner, method_name, is_singleton)?;
+        let meta = self.lookup_method_block_meta(owner, method_name, is_singleton)?;
+        if meta.yield_param_types.is_empty()
+            && let Some((forwarded_name, forwarded_singleton)) = &meta.forwarded_block
+        {
+            return self.source_method_yield_types(
+                owner,
+                forwarded_name,
+                *forwarded_singleton,
+                depth + 1,
+            );
+        }
+        (meta.yields || !meta.yield_param_types.is_empty()).then(|| SourceMethodYields {
+            owner: owner.to_string(),
+            is_singleton,
+            types: meta.yield_param_types.clone(),
+        })
     }
 
     pub fn set_type_alias(&mut self, alias_name: &str, ty: Type) {
@@ -5381,7 +5568,8 @@ impl TypeRegistry {
         }
     }
 
-    /// A body replay knows more about a block than the first pass that recorded it as unknown.
+    /// A body replay knows more about a block than the first pass that recorded it as unknown
+    /// or as waiting for a block value. A site that still waits knows no more than the other.
     pub(crate) fn drop_superseded_block_call_sites(&mut self, class_name: &str, site: &CallSite) {
         let Some(block) = site.block.as_deref() else {
             return;
@@ -5389,6 +5577,7 @@ impl TypeRegistry {
         if block.return_type.is_unknown_call_result() {
             return;
         }
+        let still_waits = block.return_type.contains_block_yield_ref();
         let Some(data) = self.class_data.get_mut(class_name) else {
             return;
         };
@@ -5397,10 +5586,10 @@ impl TypeRegistry {
                 && existing.method_is_singleton == site.method_is_singleton
                 && existing.arg_types == site.arg_types
                 && existing.keyword_arg_types == site.keyword_arg_types
-                && existing
-                    .block
-                    .as_deref()
-                    .is_some_and(|existing| existing.return_type.is_unknown_call_result())
+                && existing.block.as_deref().is_some_and(|existing| {
+                    existing.return_type.is_unknown_call_result()
+                        || (!still_waits && existing.return_type.contains_block_yield_ref())
+                })
         };
         if !data.call_sites.iter().any(superseded) {
             return;
@@ -5415,6 +5604,181 @@ impl TypeRegistry {
             data.call_sites.push(site);
         }
         data.call_sites_revision = data.call_sites_revision.wrapping_add(1);
+    }
+
+    /// Gives the facts a body recorded with a block value that waited for a definition the
+    /// types a replay of the body found at the same source sites. Only a part that waited
+    /// takes the replay's type, and only when the replay settled it: for the rest the replay
+    /// reads its file with less than the merged registry knows.
+    pub(crate) fn replace_block_value_facts(
+        &mut self,
+        body: &ParamDependentBody,
+        replayed: &[BodyFact],
+    ) {
+        let settled = |ty: &Type| {
+            Self::is_concrete_for_global_resolve(ty) && !Self::type_contains_untyped_member(ty)
+        };
+        let take = |first_pass: &Type, replayed: &Type| {
+            (first_pass.contains_block_yield_ref() && settled(replayed)).then(|| replayed.clone())
+        };
+        for fact in &body.block_value_facts {
+            let Some(found) = replayed.iter().rfind(|other| other.is_same_site(fact)) else {
+                continue;
+            };
+            match (&fact.record, &found.record) {
+                (
+                    BodyFactRecord::CallSite { class_name, site },
+                    BodyFactRecord::CallSite { site: found, .. },
+                ) => {
+                    let Some(settled_site) = Self::call_site_with_settled_parts(site, found, &take)
+                    else {
+                        continue;
+                    };
+                    let owner = self
+                        .resolve_method_call_owner_ref(
+                            class_name.as_str(),
+                            site.method_name.as_ref(),
+                            site.method_is_singleton,
+                        )
+                        .map(|(owner, owner_is_singleton)| (Sym::new(owner), owner_is_singleton))
+                        .filter(|owner| *owner != (*class_name, site.method_is_singleton));
+                    let recorders =
+                        std::iter::once((*class_name, site.method_is_singleton)).chain(owner);
+                    for (recorder, is_singleton) in recorders {
+                        let mut first_pass = site.clone();
+                        first_pass.method_is_singleton = is_singleton;
+                        if !self.drop_call_site(recorder, &first_pass) {
+                            continue;
+                        }
+                        let mut settled_site = settled_site.clone();
+                        settled_site.method_is_singleton = is_singleton;
+                        self.add_call_site(recorder.as_str(), settled_site);
+                    }
+                }
+                (
+                    BodyFactRecord::IvarWrite {
+                        class_name,
+                        ivar,
+                        value,
+                    },
+                    BodyFactRecord::IvarWrite { value: found, .. },
+                ) => {
+                    let Some(settled_value) = take(value, found) else {
+                        continue;
+                    };
+                    if self.drop_block_value_ivar_types(*class_name, *ivar, value) {
+                        self.add_ivar_type(class_name.as_str(), ivar.as_str(), settled_value);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `first_pass` with each part `take` gives a type for, read from the same part of
+    /// `replayed`. `None` when the two sites differ in shape or no part changes.
+    fn call_site_with_settled_parts(
+        first_pass: &CallSite,
+        replayed: &CallSite,
+        take: &impl Fn(&Type, &Type) -> Option<Type>,
+    ) -> Option<CallSite> {
+        if first_pass.arg_types.len() != replayed.arg_types.len()
+            || first_pass.open_splat != replayed.open_splat
+        {
+            return None;
+        }
+        let mut site = first_pass.clone();
+        let mut changed = false;
+        let mut settle = |part: &mut Type, replayed: &Type| {
+            if let Some(ty) = take(part, replayed) {
+                *part = ty;
+                changed = true;
+            }
+        };
+        for (part, replayed) in site.arg_types.iter_mut().zip(&replayed.arg_types) {
+            settle(part, replayed);
+        }
+        site.keyword_arg_types = site
+            .keyword_arg_types
+            .drain()
+            .map(|(name, mut part)| {
+                if let Some(replayed) = replayed.keyword_arg_types.get(name.as_ref()) {
+                    settle(&mut part, replayed);
+                }
+                (name, part)
+            })
+            .collect();
+        if let (Some(part), Some(replayed)) = (
+            site.keyword_rest_shape.as_deref_mut(),
+            replayed.keyword_rest_shape.as_deref(),
+        ) {
+            settle(part, replayed);
+        }
+        if let (Some(block), Some(replayed)) =
+            (site.block.as_deref_mut(), replayed.block.as_deref())
+        {
+            if block.params.len() == replayed.params.len() {
+                for (param, replayed) in block.params.iter_mut().zip(&replayed.params) {
+                    settle(&mut param.param_type, &replayed.param_type);
+                }
+            }
+            settle(&mut block.return_type, &replayed.return_type);
+        }
+        if !changed {
+            return None;
+        }
+        // A part read from the replay may name an ivar of the caller.
+        if site.caller_context.is_none() {
+            site.caller_context = replayed.caller_context.clone();
+        }
+        Some(site)
+    }
+
+    /// Drops the call site equal to `site`. `false` when the class holds none.
+    fn drop_call_site(&mut self, class_name: Sym, site: &CallSite) -> bool {
+        let Some(data) = self.class_data.get_mut(&class_name) else {
+            return false;
+        };
+        if !data.call_sites.iter().any(|existing| existing == site) {
+            return false;
+        }
+        let kept: Vec<CallSite> = data
+            .call_sites
+            .take_all()
+            .into_iter()
+            .filter(|existing| existing != site)
+            .collect();
+        if let Some(fingerprints) = data.call_site_fingerprints.as_mut() {
+            fingerprints.remove(&call_site_fingerprint(site));
+        }
+        for site in kept {
+            data.call_sites.push(site);
+        }
+        data.call_sites_revision = data.call_sites_revision.wrapping_add(1);
+        true
+    }
+
+    /// Drops the types an ivar holds from the write of `value` that hold a block value
+    /// waiting for a definition. `false` when the ivar holds none of them.
+    fn drop_block_value_ivar_types(&mut self, class_name: Sym, ivar: Sym, value: &Type) -> bool {
+        let Some(value) = Self::without_ivar_back_edges(value.clone(), ivar.as_str()) else {
+            return false;
+        };
+        let waited: Vec<&Type> = value
+            .union_member_slice()
+            .iter()
+            .filter(|member| member.contains_block_yield_ref())
+            .collect();
+        let Some(types) = self
+            .class_data
+            .get_mut(&class_name)
+            .and_then(|data| data.ivars.get_mut(&ivar))
+        else {
+            return false;
+        };
+        let before = types.len();
+        types.retain(|ty| *ty != value && !waited.contains(&ty));
+        types.len() != before
     }
 
     /// Makes `call_site` the only call site of its method.
@@ -6122,6 +6486,7 @@ impl TypeRegistry {
                     | Type::KeywordParamRef(_)
                     | Type::IvarRef(_)
                     | Type::MethodReturnRef(..)
+                    | Type::BlockYieldRef(..)
                     | Type::BlockCallRef(..)
                     | Type::ReceiverMethodRef(..)
             ) {
@@ -6450,14 +6815,33 @@ impl TypeRegistry {
         if method.origin.is_synthetic_dsl() {
             return None;
         }
-        // Only an unsettled return or yield can take the replay's result.
         let settled = |ty: &Type| {
             Self::is_concrete_for_global_resolve(ty) && !Self::type_contains_untyped_member(ty)
         };
+        // A block value the merged files answer lets the replay type what the body gave to
+        // other methods and ivars.
+        let mut block_values_resolve = false;
+        for fact in &body.block_value_facts {
+            fact.for_each_type(&mut |ty| {
+                ty.for_each_block_yield_ref(&mut |block_value| {
+                    if block_values_resolve {
+                        return;
+                    }
+                    let resolved = self.resolve_deferred_refs_for_context(
+                        &body.owner,
+                        body.is_singleton,
+                        block_value,
+                    );
+                    block_values_resolve =
+                        resolved != Type::Untyped && !resolved.contains_block_yield_ref();
+                });
+            });
+        }
+        // Apart from that, only an unsettled return or yield can take the replay's result.
         let yields_settled = self
             .lookup_method_block_meta(body.owner.as_str(), body.method.as_str(), body.is_singleton)
             .is_none_or(|meta| meta.yield_param_types.iter().all(settled));
-        if settled(&method.raw_return_type) && yields_settled {
+        if settled(&method.raw_return_type) && yields_settled && !block_values_resolve {
             return None;
         }
         let mut sites: Vec<&CallSite> = data
@@ -6507,11 +6891,12 @@ impl TypeRegistry {
             }
         });
         if sites.is_empty() {
-            return references_resolve.then(|| ParamReplayRequest {
+            return (references_resolve || block_values_resolve).then(|| ParamReplayRequest {
                 body: body.clone(),
                 positional: Vec::new(),
                 keywords: Vec::new(),
                 reads_other_files: true,
+                records_block_value_facts: block_values_resolve,
             });
         }
         let (positional, keywords) = self.merged_call_site_param_types(method, &sites);
@@ -6519,7 +6904,7 @@ impl TypeRegistry {
         // reference, so the replay types that part as the first pass did. Resolving those
         // references here, before returns resolve, would repeat that work for every body.
         // The replay helps only when a parameter whose call lost its shape gets a type.
-        let mut known = references_resolve;
+        let mut known = references_resolve || block_values_resolve;
         let mut settle = |ty: Type, unsettled: Type, lost_shape: bool| {
             if ty != Type::Untyped && Self::is_concrete_for_global_resolve(&ty) {
                 known |= lost_shape;
@@ -6546,7 +6931,8 @@ impl TypeRegistry {
             body: body.clone(),
             positional,
             keywords,
-            reads_other_files: references_resolve,
+            reads_other_files: references_resolve || block_values_resolve,
+            records_block_value_facts: block_values_resolve,
         })
     }
 
@@ -6879,7 +7265,7 @@ impl TypeRegistry {
     }
 
     /// A call on a constant not seen yet leaves a `class_data` entry that holds only the call.
-    pub(super) fn has_class_declaration(&self, name: &str) -> bool {
+    pub(crate) fn has_class_declaration(&self, name: &str) -> bool {
         self.class_data.get(name).is_some_and(|data| {
             data.user_defined
                 || data.loc.is_some()
@@ -9111,7 +9497,7 @@ impl TypeRegistry {
         let mut param_types: Vec<Vec<Type>> = vec![Vec::new(); positional_count];
         for site in sites {
             let forwarded = self.call_site_with_forwarded_args(site);
-            Self::merge_call_site_positional_types(
+            self.merge_call_site_positional_types(
                 &mut param_types,
                 forwarded.as_ref().unwrap_or(site),
                 &method.param_infos,
@@ -9143,7 +9529,7 @@ impl TypeRegistry {
                 keyword_merged
                     .entry(name.as_ref().to_string())
                     .or_default()
-                    .push(ty.clone());
+                    .push(self.keyword_argument_evidence(ty).into_owned());
             }
         }
         let keyword_types: HashMap<String, Type> = keyword_merged
@@ -9508,6 +9894,7 @@ impl TypeRegistry {
             | Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
@@ -9652,6 +10039,7 @@ impl TypeRegistry {
             Type::Proc(proc_type) => {
                 self.collect_deferred_receiver_classes(&proc_type.return_type, classes);
             }
+            Type::BlockYieldRef(call, _) => self.collect_deferred_receiver_classes(call, classes),
             Type::BlockCallRef(call, block) => {
                 self.collect_deferred_receiver_classes(call, classes);
                 self.collect_deferred_receiver_classes(block, classes);
@@ -9690,6 +10078,14 @@ impl TypeRegistry {
         if let Type::Union(parts) = receiver {
             for part in parts {
                 self.collect_receiver_owner_classes(part, method_name, classes);
+            }
+            return;
+        }
+        // What a block gets names its class once the definition of the call answers.
+        if let Type::BlockYieldRef(..) = receiver {
+            let resolved = self.resolve_block_yield_with_known_receiver(receiver.clone());
+            if !resolved.contains_block_yield_ref() {
+                self.collect_receiver_owner_classes(&resolved, method_name, classes);
             }
             return;
         }
@@ -9812,7 +10208,7 @@ impl TypeRegistry {
                             }
                             resolved
                         });
-                    Self::merge_call_site_positional_types(
+                    self.merge_call_site_positional_types(
                         &mut param_types,
                         caller_resolved.as_ref().unwrap_or(site),
                         &init_method.param_infos,
@@ -9829,13 +10225,13 @@ impl TypeRegistry {
                     }
                 })
                 .collect();
+            // An ivar keeps the type of a block value, not the reference to it.
             let widened_params: Vec<Type> = resolved_params
                 .iter()
-                .cloned()
                 .enumerate()
                 .map(|(index, ty)| {
                     Self::replace_forwarded_markers(
-                        ty.widen_arg_for_param(),
+                        self.with_settled_block_yields(ty).widen_arg_for_param(),
                         &Type::ParamRef(index),
                     )
                 })
@@ -9984,6 +10380,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::ReceiverMethodRef(subject, _)
@@ -10198,6 +10595,7 @@ impl TypeRegistry {
             Type::Array(Some(inner))
             | Type::PatternRestRef(inner)
             | Type::PatternTrailingRef(inner, _)
+            | Type::BlockYieldRef(inner, _)
             | Type::PatternIndexRef(inner, _)
             | Type::PatternKeyRef(inner, _)
             | Type::PatternKeyRestRef(inner, _)
@@ -10370,6 +10768,11 @@ impl TypeRegistry {
                 } else {
                     self.resolve_splat_parts(&resolved_subject)
                 }
+            }
+            Type::BlockYieldRef(call, spread) => {
+                Type::block_yield_with_receiver(call, *spread, |receiver| {
+                    self.resolve_subclass_refs_in_type(receiver)
+                })
             }
             Type::PatternTrailingRef(subject, from_end) => {
                 let resolved_subject = self.resolve_subclass_refs_in_type(subject);
@@ -11127,6 +11530,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::TruthyProjection(subject)
@@ -11209,6 +11613,7 @@ impl TypeRegistry {
             | Type::MethodReturnRef(..)
             | Type::BlockCallRef(..)
             | Type::ReceiverMethodRef(..)
+            | Type::BlockYieldRef(..)
             | Type::DeferredSafeNavigation(..) => true,
             Type::Union(parts) => parts.iter().any(Self::holds_deferred_ivar_value),
             _ => false,
@@ -11329,6 +11734,7 @@ impl TypeRegistry {
             | Type::PatternIndexRef(inner, _)
             | Type::PatternRestRef(inner)
             | Type::PatternTrailingRef(inner, _)
+            | Type::BlockYieldRef(inner, _)
             | Type::PatternKeyRef(inner, _)
             | Type::PatternKeyRestRef(inner, _)
             | Type::TruthyProjection(inner)
@@ -12053,6 +12459,22 @@ impl TypeRegistry {
                     self.resolve_splat_parts(&resolved_subject)
                 }
             }
+            Type::BlockYieldRef(call, spread) => {
+                let resolved = Type::block_yield_with_receiver(call, *spread, |receiver| {
+                    self.resolve_global_refs(
+                        context_class,
+                        receiver,
+                        visiting,
+                        memo,
+                        depth + 1,
+                        budget,
+                    )
+                });
+                if budget.is_exhausted() {
+                    return Type::Untyped;
+                }
+                self.resolve_block_yield_with_known_receiver(resolved)
+            }
             Type::PatternTrailingRef(subject, from_end) => {
                 let resolved_subject = self.resolve_global_refs(
                     context_class,
@@ -12207,6 +12629,11 @@ impl TypeRegistry {
                 let resolved_subject = self.resolve_param_refs_from_resolved(subject, params);
                 Self::resolve_pattern_key_rest_ref(&resolved_subject, matched_keys)
             }
+            Type::BlockYieldRef(call, spread) => {
+                Type::block_yield_with_receiver(call, *spread, |receiver| {
+                    self.resolve_param_refs_from_resolved(receiver, params)
+                })
+            }
             Type::Union(parts) => {
                 let resolved: Vec<Type> = parts
                     .iter()
@@ -12319,6 +12746,7 @@ impl TypeRegistry {
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(..)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::TruthyProjection(..)
@@ -12443,6 +12871,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::SplatRef(subject) => Self::type_is_memo_small(subject, budget),
@@ -12930,6 +13359,52 @@ impl TypeRegistry {
                     )
                 }
             }
+            Type::BlockYieldRef(call, spread) => match &**call {
+                Type::ReceiverMethodRef(receiver_type, method_name) => {
+                    let resolved_receiver = self.resolve_deferred_refs_depth(
+                        class_name,
+                        singleton_context,
+                        receiver_type,
+                        depth + 1,
+                        memo,
+                        visiting,
+                    );
+                    if Self::type_contains_param_ref(&resolved_receiver) {
+                        Type::BlockYieldRef(
+                            Box::new(Type::ReceiverMethodRef(
+                                Box::new(resolved_receiver),
+                                *method_name,
+                            )),
+                            *spread,
+                        )
+                    } else {
+                        self.resolve_block_yield_on_resolved_receiver(
+                            &resolved_receiver,
+                            method_name,
+                            *spread,
+                            depth,
+                            memo,
+                            visiting,
+                        )
+                    }
+                }
+                // A call without a receiver runs on an instance or on the class itself.
+                Type::MethodReturnRef(ref_class, method_name) => {
+                    let receiver = match self.self_call_block_receiver(*ref_class, method_name) {
+                        Some(receiver) => receiver,
+                        None => return Type::Untyped,
+                    };
+                    self.resolve_block_yield_on_resolved_receiver(
+                        &receiver,
+                        method_name,
+                        *spread,
+                        depth,
+                        memo,
+                        visiting,
+                    )
+                }
+                _ => Type::Untyped,
+            },
             Type::DeferredSafeNavigation(receiver_type, result_type) => {
                 Type::resolve_safe_navigation(receiver_type, result_type, |part| {
                     self.resolve_deferred_refs_depth(
@@ -13255,6 +13730,248 @@ impl TypeRegistry {
             resolved if is_self(&resolved) => Type::Untyped,
             resolved => resolved,
         }
+    }
+
+    /// The receiver whose definition tells what a call without a receiver in `class_name`
+    /// gives its block.
+    fn self_call_block_receiver(&self, class_name: Sym, method_name: &str) -> Option<Type> {
+        [false, true].into_iter().find_map(|is_singleton| {
+            self.source_method_yield_types(class_name.as_str(), method_name, is_singleton, 0)
+                .map(|_| {
+                    if is_singleton {
+                        Type::Singleton(class_name)
+                    } else {
+                        Type::Class(class_name)
+                    }
+                })
+        })
+    }
+
+    /// Whether `subject`, a block value that waited for a definition, resolved to a known
+    /// value, so a part of it can be read now.
+    fn is_answered_block_yield(subject: &Type, resolved: &Type) -> bool {
+        matches!(subject, Type::BlockYieldRef(..))
+            && !matches!(resolved, Type::BlockYieldRef(..) | Type::Untyped)
+    }
+
+    /// Resolves a reference to what a call gives its block once the receiver of the call is
+    /// known; with a receiver that still waits, the reference stays.
+    fn resolve_block_yield_with_known_receiver(&self, block_yield: Type) -> Type {
+        let receiver_waits = matches!(
+            &block_yield,
+            Type::BlockYieldRef(call, _)
+                if matches!(&**call, Type::ReceiverMethodRef(receiver, _)
+                    if !Self::is_concrete_for_global_resolve(receiver))
+        );
+        if receiver_waits {
+            block_yield
+        } else {
+            // The call names its class, so the context does not matter.
+            self.resolve_deferred_refs_for_context("Object", false, &block_yield)
+        }
+    }
+
+    /// Whether a definition tells what `call` gives its block. A call whose receiver still
+    /// waits counts as answered: it is asked again once the receiver is known.
+    fn block_yield_call_is_answered(&self, call: &Type) -> bool {
+        match call {
+            Type::ReceiverMethodRef(receiver, method_name) => {
+                if !Self::is_concrete_for_global_resolve(receiver) {
+                    return true;
+                }
+                Self::type_to_class_name(receiver).is_some_and(|class_name| {
+                    self.source_method_yield_types(
+                        &class_name,
+                        method_name,
+                        matches!(**receiver, Type::Singleton(_)),
+                        0,
+                    )
+                    .is_some()
+                })
+            }
+            Type::MethodReturnRef(class_name, method_name) => self
+                .self_call_block_receiver(*class_name, method_name)
+                .is_some(),
+            _ => false,
+        }
+    }
+
+    /// The type as its walk would have built it had it known the block values that turn out
+    /// unknown. A block parameter with an unknown value is `untyped`, which is no evidence
+    /// for the parameter or the block value the type flows into. A call with a receiver and
+    /// no definition tells nothing about any of its block parameters, so a part of its
+    /// block value is `untyped` too.
+    pub(crate) fn without_unanswered_block_yields(&self, ty: &Type) -> Type {
+        match ty {
+            Type::BlockYieldRef(call, spread) => {
+                let call = self.without_unanswered_block_yields(call);
+                if self.block_yield_is_unknown(&call, *spread) {
+                    Type::Untyped
+                } else {
+                    Type::BlockYieldRef(Box::new(call), *spread)
+                }
+            }
+            Type::PatternIndexRef(subject, _)
+            | Type::PatternRestRef(subject)
+            | Type::PatternTrailingRef(subject, _)
+                if self.is_part_of_undefined_receiver_call_block(subject) =>
+            {
+                Type::Untyped
+            }
+            _ => ty.map_parts(&mut |part| self.without_unanswered_block_yields(part)),
+        }
+    }
+
+    /// `ty` with the type of each block value the registry settles in place of its
+    /// reference. A block value it cannot settle stays a reference. A destructured part of
+    /// a block value settles on its own, whatever the other parts are.
+    pub(crate) fn with_settled_block_yields(&self, ty: &Type) -> Type {
+        if !ty.contains_block_yield_ref() {
+            return ty.clone();
+        }
+        if let Some(call) = Self::block_value_call(ty) {
+            let receiver_waits = matches!(call, Type::ReceiverMethodRef(receiver, _)
+                if !Self::is_concrete_for_global_resolve(receiver));
+            if receiver_waits {
+                return ty.clone();
+            }
+            // The call names its class, so the context does not matter.
+            let resolved = self.resolve_deferred_refs_for_context("Object", false, ty);
+            let settled = Self::is_concrete_for_global_resolve(&resolved)
+                && !Self::type_contains_untyped_member(&resolved);
+            return if settled { resolved } else { ty.clone() };
+        }
+        ty.map_parts(&mut |part| self.with_settled_block_yields(part))
+    }
+
+    /// The call whose block value `ty` is, or is a destructured part of.
+    fn block_value_call(ty: &Type) -> Option<&Type> {
+        match ty {
+            Type::BlockYieldRef(call, _) => Some(call),
+            Type::PatternIndexRef(subject, _)
+            | Type::PatternRestRef(subject)
+            | Type::PatternTrailingRef(subject, _) => Self::block_value_call(subject),
+            _ => None,
+        }
+    }
+
+    /// What the block of a call site returns, as evidence for the block's return type. A
+    /// block value reads as the type the registry settles for it, and one it cannot settle
+    /// as `untyped`.
+    pub(crate) fn block_return_evidence(&self, block_return: &Type) -> Type {
+        if !block_return.contains_block_yield_ref() {
+            return block_return.clone();
+        }
+        Self::with_untyped_block_values(&self.with_settled_block_yields(block_return))
+    }
+
+    /// `ty` with `untyped` in place of each block value it still refers to.
+    fn with_untyped_block_values(ty: &Type) -> Type {
+        if !ty.contains_block_yield_ref() {
+            return ty.clone();
+        }
+        if Self::block_value_call(ty).is_some() {
+            return Type::Untyped;
+        }
+        ty.map_parts(&mut |part| Self::with_untyped_block_values(part))
+    }
+
+    fn is_part_of_undefined_receiver_call_block(&self, subject: &Type) -> bool {
+        Self::block_value_call(subject).is_some_and(|call| {
+            matches!(call, Type::ReceiverMethodRef(..)) && !self.block_yield_call_is_answered(call)
+        })
+    }
+
+    /// Whether the block value of `call` resolves to plain `untyped`. A call whose receiver
+    /// still waits is not unknown yet.
+    fn block_yield_is_unknown(&self, call: &Type, spread: bool) -> bool {
+        if !self.block_yield_call_is_answered(call) {
+            return true;
+        }
+        if matches!(call, Type::ReceiverMethodRef(receiver, _)
+            if !Self::is_concrete_for_global_resolve(receiver))
+        {
+            return false;
+        }
+        thread_local! {
+            static SETTLING_CALLS: std::cell::RefCell<Vec<Type>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        // A yielded type that reads this block value again does not make it unknown.
+        if SETTLING_CALLS.with(|stack| stack.borrow().contains(call)) {
+            return false;
+        }
+        SETTLING_CALLS.with(|stack| stack.borrow_mut().push(call.clone()));
+        let block_yield = Type::BlockYieldRef(Box::new(call.clone()), spread);
+        // The call names its class, so the context does not matter.
+        let resolved = self.resolve_deferred_refs_for_context("Object", false, &block_yield);
+        SETTLING_CALLS.with(|stack| stack.borrow_mut().pop());
+        resolved == Type::Untyped
+    }
+
+    /// What the method gives its block on a receiver with a known class, from the yields of
+    /// its source definition. With `spread` this is the value a block with several
+    /// parameters destructures; otherwise it is the first value. A method that tells nothing
+    /// about its block gives `untyped`.
+    fn resolve_block_yield_on_resolved_receiver(
+        &self,
+        resolved_receiver: &Type,
+        method_name: &str,
+        spread: bool,
+        depth: usize,
+        memo: &mut DeferredMemo,
+        visiting: &mut DeferredVisiting,
+    ) -> Type {
+        let Some(cls) = Self::type_to_class_name(resolved_receiver) else {
+            return Type::Untyped;
+        };
+        let prefer_singleton = matches!(resolved_receiver, Type::Singleton(_));
+        let Some(yields) = self.source_method_yield_types(&cls, method_name, prefer_singleton, 0)
+        else {
+            return Type::Untyped;
+        };
+        let mut values: Vec<Type> = yields
+            .types
+            .iter()
+            .map(|ty| {
+                let ty = Self::deferred_self_return(ty, resolved_receiver);
+                // The yielded types read the definition's own class and parameters.
+                let resolved = self.resolve_deferred_refs_depth(
+                    &yields.owner,
+                    yields.is_singleton,
+                    &ty,
+                    depth + 1,
+                    memo,
+                    visiting,
+                );
+                // A yielded parameter is what this call passed, which the reference does not
+                // keep.
+                if Self::type_contains_param_ref(&resolved) {
+                    Type::Untyped
+                } else {
+                    resolved
+                }
+            })
+            .collect();
+        if !spread {
+            return if values.is_empty() {
+                Type::Nil
+            } else {
+                values.swap_remove(0)
+            };
+        }
+        // One yielded array spreads over the parameters; any other value is the first one.
+        if values.len() == 1 {
+            let spread_arm = |arm: &Type| match arm {
+                Type::Tuple(_) | Type::Array(_) | Type::Untyped => arm.clone(),
+                other => Type::Tuple(vec![other.clone()]),
+            };
+            return match &values[0] {
+                Type::Union(arms) => Type::from_type_vec(arms.iter().map(spread_arm).collect()),
+                single => spread_arm(single),
+            };
+        }
+        Type::Tuple(values)
     }
 
     fn resolve_method_on_resolved_receiver(
@@ -13823,6 +14540,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::SplatRef(subject) => {
@@ -13864,6 +14582,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(inner, _)
             | Type::PatternRestRef(inner)
             | Type::PatternTrailingRef(inner, _)
+            | Type::BlockYieldRef(inner, _)
             | Type::PatternKeyRef(inner, _)
             | Type::PatternKeyRestRef(inner, _)
             | Type::TruthyProjection(inner)
@@ -14061,24 +14780,41 @@ impl TypeRegistry {
                     })
                     .collect(),
             ),
-            Type::PatternIndexRef(subject, index) => Type::PatternIndexRef(
-                Box::new(
-                    self.resolve_call_site_type_from_caller_context(call_site, subject, visiting),
-                ),
-                *index,
-            ),
-            Type::PatternRestRef(subject) => Type::PatternRestRef(Box::new(
-                self.resolve_call_site_type_from_caller_context(call_site, subject, visiting),
-            )),
+            Type::PatternIndexRef(subject, index) => {
+                let resolved =
+                    self.resolve_call_site_type_from_caller_context(call_site, subject, visiting);
+                if Self::is_answered_block_yield(subject, &resolved) {
+                    Self::resolve_pattern_index_ref(&resolved, *index)
+                } else {
+                    Type::PatternIndexRef(Box::new(resolved), *index)
+                }
+            }
+            Type::PatternRestRef(subject) => {
+                let resolved =
+                    self.resolve_call_site_type_from_caller_context(call_site, subject, visiting);
+                if Self::is_answered_block_yield(subject, &resolved) {
+                    Self::resolve_pattern_rest_ref(&resolved)
+                } else {
+                    Type::PatternRestRef(Box::new(resolved))
+                }
+            }
             Type::SplatRef(subject) => self.resolve_splat_parts(
                 &self.resolve_call_site_type_from_caller_context(call_site, subject, visiting),
             ),
-            Type::PatternTrailingRef(subject, from_end) => Type::PatternTrailingRef(
-                Box::new(
-                    self.resolve_call_site_type_from_caller_context(call_site, subject, visiting),
-                ),
-                *from_end,
+            Type::BlockYieldRef(call, spread) => self.resolve_block_yield_with_known_receiver(
+                Type::block_yield_with_receiver(call, *spread, |receiver| {
+                    self.resolve_call_site_type_from_caller_context(call_site, receiver, visiting)
+                }),
             ),
+            Type::PatternTrailingRef(subject, from_end) => {
+                let resolved =
+                    self.resolve_call_site_type_from_caller_context(call_site, subject, visiting);
+                if Self::is_answered_block_yield(subject, &resolved) {
+                    Self::resolve_pattern_trailing_ref(&resolved, *from_end)
+                } else {
+                    Type::PatternTrailingRef(Box::new(resolved), *from_end)
+                }
+            }
             Type::PatternKeyRef(subject, key) => Type::PatternKeyRef(
                 Box::new(
                     self.resolve_call_site_type_from_caller_context(call_site, subject, visiting),
@@ -14662,21 +15398,19 @@ impl TypeRegistry {
                 {
                     continue;
                 }
-                let resolved_arg_types =
-                    Self::synthesize_keyword_hash_arg(call_site, &method.param_infos)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, ty)| {
-                            if self.reads_back_initialize_param(
-                                class_name, method, index, &ty, call_site, visiting,
-                            ) {
-                                return Type::Bot;
-                            }
-                            self.resolve_call_site_type_from_caller_context(
-                                call_site, &ty, visiting,
-                            )
-                        })
-                        .collect::<Vec<_>>();
+                let resolved_arg_types = self
+                    .call_site_argument_evidence(call_site, &method.param_infos)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, ty)| {
+                        if self.reads_back_initialize_param(
+                            class_name, method, index, &ty, call_site, visiting,
+                        ) {
+                            return Type::Bot;
+                        }
+                        self.resolve_call_site_type_from_caller_context(call_site, &ty, visiting)
+                    })
+                    .collect::<Vec<_>>();
                 let mut resolved_arg_types = resolved_arg_types;
                 let mut open_splat = call_site.open_splat;
                 // An open splat of a value known only later spreads once the value is a tuple.
@@ -14966,7 +15700,7 @@ impl TypeRegistry {
                                 if named.contains(name.as_ref()) {
                                     continue;
                                 }
-                                values.push(ty.clone());
+                                values.push(self.keyword_argument_evidence(ty).into_owned());
                             }
                             if let Some(shape) = site.keyword_rest_shape.as_deref() {
                                 let resolved_shape = self
@@ -15067,8 +15801,9 @@ impl TypeRegistry {
                 && call_site.method_is_singleton == method_is_singleton
                 && let Some(ty) = call_site.keyword_arg_types.get(kw_name)
             {
+                let ty = self.keyword_argument_evidence(ty);
                 let resolved =
-                    self.resolve_call_site_type_from_caller_context(call_site, ty, visiting);
+                    self.resolve_call_site_type_from_caller_context(call_site, &ty, visiting);
                 Type::append_argument_parts(&mut types, resolved);
             }
         }
@@ -15346,6 +16081,9 @@ impl TypeRegistry {
             }
             Type::BlockCallRef(call, block) => {
                 Type::BlockCallRef(Box::new(recurse(call)), Box::new(recurse(block)))
+            }
+            Type::BlockYieldRef(call, spread) => {
+                Type::BlockYieldRef(Box::new(recurse(call)), *spread)
             }
             Type::TruthyProjection(inner) => Type::TruthyProjection(Box::new(recurse(inner))),
             Type::FalsyProjection(inner) => Type::FalsyProjection(Box::new(recurse(inner))),
@@ -16601,6 +17339,7 @@ impl TypeRegistry {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::SplatRef(subject) => Self::type_contains_param_ref(subject),
             Type::PatternKeyRef(subject, _) | Type::PatternKeyRestRef(subject, _) => {
                 Self::type_contains_param_ref(subject)
@@ -16936,7 +17675,9 @@ impl TypeRegistry {
             // don't eagerly resolve while a param marker remains (`_ => Untyped` would destroy the marker -> leave it for call-site substitution).
             Type::PatternIndexRef(subject, index) => {
                 let resolved_subject = recur(subject);
-                if Self::type_contains_param_ref_static(&resolved_subject) {
+                if Self::type_contains_param_ref_static(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternIndexRef(Box::new(resolved_subject), *index)
                 } else {
                     Self::resolve_pattern_index_ref(&resolved_subject, *index)
@@ -16944,7 +17685,9 @@ impl TypeRegistry {
             }
             Type::PatternRestRef(subject) => {
                 let resolved_subject = recur(subject);
-                if Self::type_contains_param_ref_static(&resolved_subject) {
+                if Self::type_contains_param_ref_static(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternRestRef(Box::new(resolved_subject))
                 } else {
                     Self::resolve_pattern_rest_ref(&resolved_subject)
@@ -16971,9 +17714,14 @@ impl TypeRegistry {
                     _ => Type::project_non_nil(&resolved),
                 }
             }
+            Type::BlockYieldRef(call, spread) => {
+                Type::block_yield_with_receiver(call, *spread, |receiver| recur(receiver))
+            }
             Type::PatternTrailingRef(subject, from_end) => {
                 let resolved_subject = recur(subject);
-                if Self::type_contains_param_ref_static(&resolved_subject) {
+                if Self::type_contains_param_ref_static(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternTrailingRef(Box::new(resolved_subject), *from_end)
                 } else {
                     Self::resolve_pattern_trailing_ref(&resolved_subject, *from_end)
@@ -16981,7 +17729,9 @@ impl TypeRegistry {
             }
             Type::PatternKeyRef(subject, key) => {
                 let resolved_subject = recur(subject);
-                if Self::type_contains_param_ref_static(&resolved_subject) {
+                if Self::type_contains_param_ref_static(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternKeyRef(Box::new(resolved_subject), key.clone())
                 } else {
                     Self::resolve_pattern_key_ref(&resolved_subject, key)
@@ -16989,7 +17739,9 @@ impl TypeRegistry {
             }
             Type::PatternKeyRestRef(subject, matched_keys) => {
                 let resolved_subject = recur(subject);
-                if Self::type_contains_param_ref_static(&resolved_subject) {
+                if Self::type_contains_param_ref_static(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternKeyRestRef(Box::new(resolved_subject), matched_keys.clone())
                 } else {
                     Self::resolve_pattern_key_rest_ref(&resolved_subject, matched_keys)

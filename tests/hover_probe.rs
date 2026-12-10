@@ -866,3 +866,19 @@ fn block_param_hover_follows_caller_types() {
         assert_hover(source, 1, column, name, ty);
     }
 }
+
+// Known issue: a block parameter in a block with a `rescue` or `ensure` clause shows `untyped`.
+// The scan of the block header for parameter names finds nothing there, so the hover of the
+// typed walk is not recorded. Without the clause the same parameter shows `1 | 2`.
+#[test]
+fn known_issue_block_param_hover_in_a_block_with_rescue_is_untyped() {
+    let plain = "[1, 2].map do |n|\n  n.to_s\nend\n";
+    assert_hover(plain, 1, 15, "n", "1 | 2");
+    let rescued = "[1, 2].map do |n|\n  n.to_s\nrescue StandardError\n  \"x\"\nend\n";
+    let (name, ty) = hover(rescued, 1, 15).expect("hover on the block parameter");
+    assert_eq!(name, "n");
+    assert_eq!(
+        ty, "untyped",
+        "known issue fixed; drop this check and assert `1 | 2`"
+    );
+}

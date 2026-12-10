@@ -678,6 +678,7 @@ impl<'a> InferenceEngine<'a> {
             has_super_call,
             has_source_predicate_call,
             suppressed_call_sites,
+            block_value_facts,
         ) = self
             .active_method_body
             .take()
@@ -693,6 +694,7 @@ impl<'a> InferenceEngine<'a> {
                     body.has_super_call,
                     body.has_source_predicate_call,
                     body.suppressed_call_sites,
+                    body.block_value_facts,
                 )
             })
             .unwrap_or_default();
@@ -701,7 +703,8 @@ impl<'a> InferenceEngine<'a> {
             Self::reference_calls_reaching_return(shape_lost_on_references, &return_type);
         if (!shape_lost_params.is_empty()
             || !shape_lost_keywords.is_empty()
-            || !shape_lost_on_references.is_empty())
+            || !shape_lost_on_references.is_empty()
+            || !block_value_facts.is_empty())
             && self.track_deferred_block_receiver_bodies
         {
             self.param_dependent_bodies.push(ParamDependentBody {
@@ -712,6 +715,7 @@ impl<'a> InferenceEngine<'a> {
                 positional: shape_lost_params,
                 keywords: shape_lost_keywords,
                 reference_calls: shape_lost_on_references,
+                block_value_facts,
             });
         }
         if let Some(summary) = &body_scan_summary {
@@ -1033,6 +1037,12 @@ impl<'a> InferenceEngine<'a> {
                     is_singleton,
                 )
             })
+        } else if body_scan_summary
+            .as_ref()
+            .is_some_and(|summary| summary.forwards_block)
+        {
+            // Passing no block on is valid, so only the callee can require one.
+            Some(false)
         } else {
             None
         };
@@ -1045,29 +1055,34 @@ impl<'a> InferenceEngine<'a> {
                     scope.current_block_param_name.as_deref(),
                 )
             });
-        self.registry.set_method_block_meta(
-            class_name,
-            &method_name,
-            is_singleton,
-            MethodBlockMeta {
-                yield_param_types,
-                return_type: block_return_type,
-                forwarded_block,
-                yields: rbs_block_meta.as_ref().is_some_and(|meta| meta.yields)
-                    || body_scan_summary
-                        .as_ref()
-                        .is_some_and(|summary| summary.yields)
-                    || existing_block_meta.yields,
-                yields_at_least_once,
-                yield_requires_block,
-                block_flow: block_flow::summarize_block_flow(
-                    &def_node,
-                    scope.current_block_param_name.as_deref(),
-                ),
-                blockless_return: blockless_return
-                    .filter(|_| self.block_given_guard_is_trusted(class_name, is_singleton)),
-            },
-        );
+        let block_meta = MethodBlockMeta {
+            yield_param_types,
+            return_type: block_return_type,
+            forwarded_block,
+            yields: rbs_block_meta.as_ref().is_some_and(|meta| meta.yields)
+                || body_scan_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.yields)
+                || existing_block_meta.yields,
+            yields_at_least_once,
+            yield_requires_block,
+            block_flow: block_flow::summarize_block_flow(
+                &def_node,
+                scope.current_block_param_name.as_deref(),
+            ),
+            blockless_return: blockless_return
+                .filter(|_| self.block_given_guard_is_trusted(class_name, is_singleton)),
+        };
+        let block_meta = self
+            .replay_skipped_body_block_meta(
+                class_name,
+                &method_name,
+                is_singleton,
+                def_node.location().start_offset(),
+            )
+            .unwrap_or(block_meta);
+        self.registry
+            .set_method_block_meta(class_name, &method_name, is_singleton, block_meta);
         self.record_method_definition_hover_snapshot(
             class_name,
             &method_name,

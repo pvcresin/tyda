@@ -133,7 +133,8 @@ impl<'a> InferenceEngine<'a> {
                     .expect("must be InstanceVariableTargetNode");
                 let name = String::from_utf8_lossy(target_node.name().as_slice()).to_string();
                 let ty = Self::ivar_value_outside_initialize(scope, ty);
-                self.registry.add_ivar_type(class_name, &name, ty);
+                let span = Self::fact_span(&target_node.location());
+                self.add_instance_ivar_write(class_name, &name, ty, span);
                 // A multiple/destructuring assignment changes the value, so in addition to this
                 // ivar's fact, conservatively discard the fact for any method name whose backing ivar is statically unknown.
                 scope.invalidate_self_facts_for_ivar_write(&name);

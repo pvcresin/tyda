@@ -84,6 +84,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternRestRef(_)
                 | Type::PatternTrailingRef(_, _)
+                | Type::BlockYieldRef(_, _)
                 | Type::PatternKeyRestRef(_, _)
                 | Type::SplatRef(_)
                 | Type::TruthyProjection(_)
@@ -225,6 +226,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::PatternRestRef(inner)
                 | Type::PatternIndexRef(inner, _)
                 | Type::PatternTrailingRef(inner, _)
+                | Type::BlockYieldRef(inner, _)
                 | Type::PatternKeyRef(inner, _)
                 | Type::PatternKeyRestRef(inner, _)
                 | Type::ReceiverMethodRef(inner, _)
@@ -310,9 +312,15 @@ impl<'a> InferenceEngine<'a> {
         if self.replaying_method_body
             || self.active_method_body.is_none()
             || (Self::is_concrete(result) && !Self::type_contains_untyped(result))
-            || !Self::type_contains_method_reference(receiver_type)
             // A replay reads the class of a module's `self` no better than the first pass.
             || TypeRegistry::type_waits_on_module_self_class(receiver_type)
+        {
+            return;
+        }
+        let method_name = String::from_utf8_lossy(call_node.name().as_slice());
+        // Another file may type the receiver, or define the method on a receiver known here.
+        if !Self::type_contains_method_reference(receiver_type)
+            && !self.call_waits_for_definition(receiver_type, &method_name)
         {
             return;
         }
@@ -327,7 +335,6 @@ impl<'a> InferenceEngine<'a> {
         }
         // A relation query (`where(user: user)`) returns the same shape whatever plain reads it
         // takes, so a replay with the merged files can type it.
-        let method_name = String::from_utf8_lossy(call_node.name().as_slice());
         let relation_query = self.rails_feature_enabled()
             && crate::rails::relation_api::result_ignores_arguments(&method_name);
         let informative = has_block
@@ -342,7 +349,7 @@ impl<'a> InferenceEngine<'a> {
         }
         let call = ReferenceCall {
             receiver: receiver_type.clone(),
-            method: Sym::new(String::from_utf8_lossy(call_node.name().as_slice())),
+            method: Sym::new(&method_name),
             untyped: Self::type_contains_untyped(result),
         };
         let Some(body) = self.active_method_body.as_mut() else {
@@ -433,7 +440,7 @@ impl<'a> InferenceEngine<'a> {
     /// parameter waits for the callers instead, so it does not count.
     pub(in crate::inference) fn type_waits_on_method_return(ty: &Type) -> bool {
         match ty {
-            Type::Untyped | Type::MethodReturnRef(..) => true,
+            Type::Untyped | Type::MethodReturnRef(..) | Type::BlockYieldRef(..) => true,
             Type::ReceiverMethodRef(receiver, _) => match receiver.as_ref() {
                 Type::ParamRef(_) | Type::KeywordParamRef(_) | Type::IvarRef(_) => false,
                 Type::ReceiverMethodRef(..) | Type::Union(_) => {
@@ -633,10 +640,9 @@ impl<'a> InferenceEngine<'a> {
                         0,
                     )))));
                 }
-                let (block_return, control_type) = self.infer_block_return_with_param_types(
+                let (block_return, control_type) = self.infer_block_return_with_unknown_params(
                     class_name,
                     &block,
-                    std::slice::from_ref(&Type::Untyped),
                     parse_result,
                     scope,
                 );

@@ -527,6 +527,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::PatternIndexRef(_, _)
             | Type::PatternRestRef(_)
             | Type::PatternTrailingRef(_, _)
+            | Type::BlockYieldRef(_, _)
             | Type::PatternKeyRef(_, _)
             | Type::PatternKeyRestRef(_, _)
             | Type::ReceiverMethodRef(_, _)

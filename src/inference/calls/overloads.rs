@@ -793,6 +793,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::ReceiverMethodRef(_, _)
             | Type::DeferredSafeNavigation(_, _)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockYieldRef(..)
             | Type::BlockCallRef(..)
             | Type::SplatRef(_) => true,
             // A flow projection of a deferred value is still unknown until the call site.

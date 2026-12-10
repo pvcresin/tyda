@@ -163,6 +163,9 @@ pub enum Type {
     PatternRestRef(Box<Type>),
     // Trailing destructure slot: index 0 is the last element.
     PatternTrailingRef(Box<Type>, usize),
+    // What the call (a reference to a method not known yet) gives its block. `true` is the
+    // value a block with several parameters destructures; `false` is the first value.
+    BlockYieldRef(Box<Type>, bool),
     // `RecordKey` is 32B inline, so the key is boxed.
     PatternKeyRef(Box<Type>, Box<RecordKey>),
     PatternKeyRestRef(Box<Type>, Box<[RecordKey]>),
@@ -245,6 +248,40 @@ impl Type {
         }))
     }
 
+    /// Whether a block parameter still waiting for its definition is part of the type.
+    pub(crate) fn contains_block_yield_ref(&self) -> bool {
+        if matches!(self, Type::BlockYieldRef(..)) {
+            return true;
+        }
+        let mut found = false;
+        self.for_each_part(&mut |part| found = found || part.contains_block_yield_ref());
+        found
+    }
+
+    /// Calls `f` with each reference to a block value in the type, outermost first.
+    pub(crate) fn for_each_block_yield_ref(&self, f: &mut impl FnMut(&Type)) {
+        if matches!(self, Type::BlockYieldRef(..)) {
+            f(self);
+        }
+        self.for_each_part(&mut |part| part.for_each_block_yield_ref(f));
+    }
+
+    /// A reference to what `call` gives its block, with `f` applied to the receiver of the
+    /// call.
+    pub(crate) fn block_yield_with_receiver(
+        call: &Type,
+        spread: bool,
+        f: impl FnOnce(&Type) -> Type,
+    ) -> Type {
+        let call = match call {
+            Type::ReceiverMethodRef(receiver, method) => {
+                Type::ReceiverMethodRef(Box::new(f(receiver)), *method)
+            }
+            other => other.clone(),
+        };
+        Type::BlockYieldRef(Box::new(call), spread)
+    }
+
     /// The type with `f` applied to each direct part of a tuple, intersection, generic,
     /// hash or record; other types stay as they are.
     pub fn map_children(&self, mut f: impl FnMut(&Type) -> Type) -> Type {
@@ -324,7 +361,8 @@ impl Type {
             }
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
-            | Type::PatternTrailingRef(subject, _) => SLOT + subject.deep_extra_bytes(),
+            | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _) => SLOT + subject.deep_extra_bytes(),
             Type::PatternKeyRef(subject, key) => {
                 SLOT + subject.deep_extra_bytes()
                     + std::mem::size_of::<RecordKey>()
@@ -378,6 +416,7 @@ impl Type {
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(..)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::IvarRef(..)
@@ -445,6 +484,7 @@ impl Type {
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(..)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::IvarRef(..)
@@ -641,6 +681,7 @@ impl Type {
             | Type::PatternIndexRef(inner, _)
             | Type::PatternRestRef(inner)
             | Type::PatternTrailingRef(inner, _)
+            | Type::BlockYieldRef(inner, _)
             | Type::PatternKeyRef(inner, _)
             | Type::PatternKeyRestRef(inner, _)
             | Type::ReceiverMethodRef(inner, _)
@@ -673,7 +714,7 @@ impl Type {
     }
 
     /// The type rebuilt with `f` applied to each direct part.
-    fn map_parts(&self, f: &mut dyn FnMut(&Type) -> Type) -> Type {
+    pub(crate) fn map_parts(&self, f: &mut dyn FnMut(&Type) -> Type) -> Type {
         let mut boxed = |inner: &Type| Box::new(f(inner));
         match self {
             Type::Array(Some(inner)) => Type::Array(Some(boxed(inner))),
@@ -682,6 +723,7 @@ impl Type {
             Type::PatternTrailingRef(inner, index) => {
                 Type::PatternTrailingRef(boxed(inner), *index)
             }
+            Type::BlockYieldRef(inner, spread) => Type::BlockYieldRef(boxed(inner), *spread),
             Type::PatternKeyRef(inner, key) => Type::PatternKeyRef(boxed(inner), key.clone()),
             Type::PatternKeyRestRef(inner, keys) => {
                 Type::PatternKeyRestRef(boxed(inner), keys.clone())
@@ -753,6 +795,7 @@ impl PartialEq for Type {
             (Type::PatternTrailingRef(t1, i1), Type::PatternTrailingRef(t2, i2)) => {
                 t1 == t2 && i1 == i2
             }
+            (Type::BlockYieldRef(t1, s1), Type::BlockYieldRef(t2, s2)) => t1 == t2 && s1 == s2,
             (Type::PatternKeyRef(t1, k1), Type::PatternKeyRef(t2, k2)) => t1 == t2 && k1 == k2,
             (Type::PatternKeyRestRef(t1, k1), Type::PatternKeyRestRef(t2, k2)) => {
                 t1 == t2 && k1 == k2
@@ -811,6 +854,10 @@ impl std::hash::Hash for Type {
             Type::PatternTrailingRef(ty, idx) => {
                 ty.hash(state);
                 idx.hash(state);
+            }
+            Type::BlockYieldRef(ty, spread) => {
+                ty.hash(state);
+                spread.hash(state);
             }
             Type::PatternKeyRef(ty, key) => {
                 ty.hash(state);
@@ -894,6 +941,7 @@ impl Type {
             Type::PatternIndexRef(_, _) => 26,
             Type::PatternRestRef(_) => 27,
             Type::PatternTrailingRef(_, _) => 39,
+            Type::BlockYieldRef(_, _) => 48,
             Type::PatternKeyRef(_, _) => 28,
             Type::PatternKeyRestRef(_, _) => 29,
             Type::ReceiverMethodRef(_, _) => 30,
@@ -951,6 +999,9 @@ impl Type {
             (Type::PatternRestRef(t1), Type::PatternRestRef(t2)) => t1.cmp(t2),
             (Type::PatternTrailingRef(t1, i1), Type::PatternTrailingRef(t2, i2)) => {
                 t1.cmp(t2).then(i1.cmp(i2))
+            }
+            (Type::BlockYieldRef(t1, s1), Type::BlockYieldRef(t2, s2)) => {
+                t1.cmp(t2).then(s1.cmp(s2))
             }
             (Type::PatternKeyRef(t1, k1), Type::PatternKeyRef(t2, k2)) => {
                 t1.cmp(t2).then(k1.cmp(k2))
@@ -1916,6 +1967,7 @@ impl Type {
                 | Type::PatternIndexRef(_, _)
                 | Type::PatternRestRef(_)
                 | Type::PatternTrailingRef(_, _)
+                | Type::BlockYieldRef(_, _)
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternKeyRestRef(_, _)
                 | Type::ReceiverMethodRef(_, _)
@@ -2040,6 +2092,7 @@ impl fmt::Display for Type {
             Type::PatternIndexRef(_, _) => write!(f, "untyped"),
             Type::PatternRestRef(_) => write!(f, "untyped"),
             Type::PatternTrailingRef(_, _) => write!(f, "untyped"),
+            Type::BlockYieldRef(_, _) => write!(f, "untyped"),
             Type::PatternKeyRef(_, _) => write!(f, "untyped"),
             Type::PatternKeyRestRef(_, _) => write!(f, "untyped"),
             Type::ReceiverMethodRef(_, _) => write!(f, "untyped"),

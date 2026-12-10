@@ -264,33 +264,38 @@ impl<'a> InferenceEngine<'a> {
             } else {
                 None
             };
-            self.record_inferred_call_site(class_name, {
-                let caller_context = self.call_site_caller_context_for_target(TargetedCallSite {
-                    target_class: class_name,
-                    method_name: &method_name,
-                    method_is_singleton: scope.singleton_dispatch,
-                    caller_class: class_name,
-                    scope,
-                    arg_types: &arg_types,
-                    keyword_arg_types: &kw_types,
-                    block: &block,
-                });
-                let keyword_arg_types = kw_types
-                    .into_iter()
-                    .map(|(name, ty)| (name.into(), ty))
-                    .collect();
-                CallSite {
-                    method_name: method_name.clone().into(),
-                    method_is_singleton: scope.singleton_dispatch,
-                    arg_types,
-                    keyword_arg_types,
-                    keyword_rest_shape,
-                    block: block.map(Box::new),
-                    caller_context,
-                    open_splat,
-                    self_call: true,
-                }
-            });
+            self.record_inferred_call_site_at(
+                class_name,
+                {
+                    let caller_context =
+                        self.call_site_caller_context_for_target(TargetedCallSite {
+                            target_class: class_name,
+                            method_name: &method_name,
+                            method_is_singleton: scope.singleton_dispatch,
+                            caller_class: class_name,
+                            scope,
+                            arg_types: &arg_types,
+                            keyword_arg_types: &kw_types,
+                            block: &block,
+                        });
+                    let keyword_arg_types = kw_types
+                        .into_iter()
+                        .map(|(name, ty)| (name.into(), ty))
+                        .collect();
+                    CallSite {
+                        method_name: method_name.clone().into(),
+                        method_is_singleton: scope.singleton_dispatch,
+                        arg_types,
+                        keyword_arg_types,
+                        keyword_rest_shape,
+                        block: block.map(Box::new),
+                        caller_context,
+                        open_splat,
+                        self_call: true,
+                    }
+                },
+                Self::fact_span(&call_node.location()),
+            );
 
             let identity_call = method_tables::IDENTITY_METHODS.contains(&method_name.as_str())
                 || method_name == "freeze";
@@ -606,26 +611,30 @@ impl<'a> InferenceEngine<'a> {
                     parse_result,
                     scope,
                 );
-                self.record_inferred_call_site(class_name, {
-                    let caller_context = Self::call_site_caller_context(
-                        class_name, scope, &arg_types, &kw_types, None, &block,
-                    );
-                    let keyword_arg_types = kw_types
-                        .into_iter()
-                        .map(|(name, ty)| (name.into(), ty))
-                        .collect();
-                    CallSite {
-                        method_name: "initialize".into(),
-                        method_is_singleton: false,
-                        arg_types,
-                        keyword_arg_types,
-                        keyword_rest_shape: None,
-                        block: block.map(Box::new),
-                        caller_context,
-                        open_splat: None,
-                        self_call: false,
-                    }
-                });
+                self.record_inferred_call_site_at(
+                    class_name,
+                    {
+                        let caller_context = Self::call_site_caller_context(
+                            class_name, scope, &arg_types, &kw_types, None, &block,
+                        );
+                        let keyword_arg_types = kw_types
+                            .into_iter()
+                            .map(|(name, ty)| (name.into(), ty))
+                            .collect();
+                        CallSite {
+                            method_name: "initialize".into(),
+                            method_is_singleton: false,
+                            arg_types,
+                            keyword_arg_types,
+                            keyword_rest_shape: None,
+                            block: block.map(Box::new),
+                            caller_context,
+                            open_splat: None,
+                            self_call: false,
+                        }
+                    },
+                    Self::fact_span(&call_node.location()),
+                );
                 break 'no_recv Type::Class(Sym::new(class_name));
             }
             return None;

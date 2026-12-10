@@ -30,39 +30,9 @@ impl<'a> InferenceEngine<'a> {
         method_is_singleton: bool,
         depth: usize,
     ) -> Option<Vec<Type>> {
-        if depth > 8 {
-            crate::guard_stats::hit(crate::guard_stats::Guard::BlockParamDepth);
-            return None;
-        }
-        let (dispatch_owner, method_is_singleton) =
-            self.block_dispatch_owner(owner_class, method_name, method_is_singleton);
-        let owner_class = dispatch_owner.as_str();
-        let method =
-            self.registry
-                .lookup_method_def(owner_class, method_name, method_is_singleton)?;
-        if let Some(meta) =
-            self.registry
-                .lookup_method_block_meta(owner_class, method_name, method_is_singleton)
-        {
-            if !meta.yield_param_types.is_empty() {
-                return Some(meta.yield_param_types.clone());
-            }
-            if let Some((forwarded_name, forwarded_singleton)) = &meta.forwarded_block {
-                return self.resolve_user_defined_block_param_types(
-                    owner_class,
-                    forwarded_name,
-                    *forwarded_singleton,
-                    depth + 1,
-                );
-            }
-            if meta.yields {
-                return Some(meta.yield_param_types.clone());
-            }
-        }
-        if !method.rbs_method_types.is_empty() {
-            return None;
-        }
-        None
+        self.registry
+            .source_method_yield_types(owner_class, method_name, method_is_singleton, depth)
+            .map(|yields| yields.types)
     }
 
     pub(in crate::inference) fn substitute_user_defined_block_param_types(
@@ -523,6 +493,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::PatternIndexRef(receiver_type, _)
             | Type::PatternRestRef(receiver_type)
             | Type::PatternTrailingRef(receiver_type, _)
+            | Type::BlockYieldRef(receiver_type, _)
             | Type::PatternKeyRef(receiver_type, _)
             | Type::PatternKeyRestRef(receiver_type, _)
             | Type::SplatRef(receiver_type) => Self::type_contains_block_return_ref(receiver_type),

@@ -80,6 +80,218 @@ class Object < BasicObject
 end
 ```
 
+## Block parameters are `untyped` when the receiver is unknown
+
+### update
+
+```ruby
+class Pairs
+  def labels(list)
+    out = []
+    list.select { out << _1.to_s }
+    out
+  end
+
+  def picked(list)
+    last = 0
+    list.map { last = _1 }
+    last
+  end
+
+  def names(list)
+    out = []
+    list.select { |name,| out << name }
+    out
+  end
+
+  def rest(list)
+    out = nil
+    list.select { |*rest| out = rest }
+    out
+  end
+
+  def options(list)
+    out = nil
+    list.select { |item, strict: true, **options, &callback| out = [item, strict, options, callback] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Pairs
+  def labels: (untyped list) -> Array[untyped]
+  def picked: (untyped list) -> untyped
+  def names: (untyped list) -> Array[untyped]
+  def rest: (untyped list) -> Array[untyped]?
+  def options: (untyped list) -> [untyped, untyped, Hash[Symbol, untyped], untyped]?
+end
+```
+
+## A block of a method defined later takes what that method yields
+
+### update
+
+```ruby
+class User
+  def use = Helper.run { |value| value.round }
+  def pass = Helper.run { |value| sink(value) }
+  def sink(x) = nil
+  def store = Helper.run { |value| @stored = value }
+  def stored = @stored
+  def count = Helper.pair { |key, count| note(key); count }
+  def note(text) = nil
+  def unknown = Helper.missing { |value| drop(value) }
+  def drop(x) = nil
+  def other = drop(:a)
+end
+
+class Helper
+  def self.run
+    yield 1.5
+  end
+
+  def self.pair
+    yield "k", 1
+  end
+end
+```
+
+### result
+
+```rbs
+class Helper
+  def self.run: [R] { (Float) -> R } -> R
+  def self.pair: [R] { (String, Integer) -> R } -> R
+end
+
+class User
+  def use: -> Integer
+  def pass: -> nil
+  def sink: (Float x) -> nil
+  def store: -> Float
+  def stored: -> Float
+  def count: -> 1
+  def note: (String text) -> nil
+  def unknown: -> untyped
+  def drop: (Symbol x) -> nil
+  def other: -> nil
+end
+```
+
+## A block parameter of an unknown method keeps the parameter it is passed to `untyped`
+
+### update
+
+```ruby
+class Target
+  attr_reader :path
+
+  def initialize(path)
+    @path = path
+  end
+end
+
+class Label
+  def initialize(text)
+    @text = text
+  end
+end
+
+class Options
+  def setup
+    add_option("--target") { |value, _name| Target.new(value) }
+    Target.new(nil)
+  end
+
+  def labels
+    add_option("--label") { Label.new(_2) }
+    Label.new("none")
+  end
+end
+```
+
+### result
+
+```rbs
+class Label
+  def initialize: (untyped text) -> void
+end
+
+class Options
+  def setup: -> Target
+  def labels: -> Label
+end
+
+class Target
+  def path: -> untyped
+  def initialize: (untyped path) -> void
+end
+```
+
+## Block parameters beside a keyword or block parameter take the yielded values
+
+### update
+
+```ruby
+class Pairs
+  def each_pair = yield(1, "a")
+
+  def firsts
+    found = []
+    each_pair { found << _1 }
+    found
+  end
+
+  def all
+    out = nil
+    each_pair { |*all, strict: true| out = [all, strict] }
+    out
+  end
+
+  def labeled
+    out = nil
+    each_pair { |number, label = "z", strict: true, &callback| out = [number, label, strict, callback] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Pairs
+  def each_pair: [R] { (Integer, String) -> R } -> R
+  def firsts: -> Array[1]
+  def all: -> [[1, "a"], true]
+  def labeled: -> [1, "a", true, untyped]
+end
+```
+
+## Numbered parameters in an `instance_exec` block take the arguments
+
+### update
+
+```ruby
+class Runner
+  def run(target)
+    out = nil
+    target.instance_exec(1, "a") { out = [_1, _2] }
+    out
+  end
+end
+```
+
+### result
+
+```rbs
+class Runner
+  def run: (untyped target) -> [1, "a"]?
+end
+```
+
 ## block local variable (`;`)
 
 ### update
@@ -1022,5 +1234,75 @@ class EnumeratorEach
   def indexed: -> ["a"]
   def plain: -> ["a"]
   def counted: -> 3
+end
+```
+
+## A block parameter that waits for a definition as a record key
+
+### update
+
+```ruby
+class Badge
+  PLACEHOLDERS = { "path" => :full_path, "sha" => ->(project) { project } }.freeze
+
+  def build(url, project)
+    Unknown::Replacer.replace(url) do |arg|
+      action(PLACEHOLDERS[arg], project)
+      label(PLACEHOLDERS[arg.to_s])
+    end
+  end
+
+  def action(action, project) = nil
+  def label(action) = nil
+end
+```
+
+### result
+
+```rbs
+class Badge
+  PLACEHOLDERS: { "path" => :full_path, "sha" => Proc }
+
+  def build: (untyped url, untyped project) -> untyped
+  def action: ((Symbol | Proc)? action, untyped project) -> nil
+  def label: ((Symbol | Proc)? action) -> nil
+end
+```
+
+## A block that returns a parameter of a method defined below
+
+### update
+
+```ruby
+class Import
+  def parse_file
+    count = 0
+    read_items { |row, i| count = i }
+    count
+  end
+
+  def run
+    read_items do |row, position|
+      1
+    end
+  end
+
+  def read_items
+    i = 0
+    read_rows do |row|
+      i += 1
+      yield row, i if block_given?
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class Import
+  def parse_file: -> Integer
+  def run: -> untyped
+  def read_items: ?{ (untyped, Integer) -> Integer } -> untyped
 end
 ```
