@@ -41,6 +41,16 @@ impl<'a> InferenceEngine<'a> {
         } else {
             receiver_type
         };
+        // The class of a module's `self` answers now where every class that mixes the module
+        // in answers alike: a class method the module brings along answers on the module, and
+        // a method `Class` itself declares on `Class`. Any other call waits for those classes.
+        let receiver_type = match receiver_type.module_self_class_owner() {
+            Some(module) if self.module_brings_class_method(module, &method_name) => {
+                Type::Singleton(module)
+            }
+            Some(_) if self.class_object_answers(&method_name) => Type::Class(Sym::new("Class")),
+            _ => receiver_type,
+        };
         // In a module, `self.name` reaches whatever the includer defines; a private
         // `Kernel` function such as `open` is only one guess.
         if matches!(receiver, Node::SelfNode { .. })
@@ -598,7 +608,12 @@ impl<'a> InferenceEngine<'a> {
                         self_call: matches!(receiver, Node::SelfNode { .. }),
                     }
                 });
-            } else if self.coverage_recorder.is_some() && scoped_call_args.is_none() {
+            } else if scoped_call_args.is_none()
+                // A call that waits for the classes mixing a module in still reads its
+                // arguments, which report on their own.
+                && (self.coverage_recorder.is_some()
+                    || TypeRegistry::type_waits_on_module_self_class(safe_nav_receiver_type))
+            {
                 let _ = self.collect_call_arg_types_scoped(node, parse_result, class_name, scope);
             }
             return None;

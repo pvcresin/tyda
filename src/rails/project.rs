@@ -42,6 +42,7 @@ pub fn load_project_types_with_activation(
     // Registries derived from this one resolve version-gated Rails APIs after the engines finish.
     registry.set_rails_version(crate::project::detect_rails_version(root));
     registry.set_rails_string_inflections(true);
+    registry.set_rails_view_helpers(true);
     // Registers declared-gem / framework constants as known, so they don't trigger `unresolved_constant`.
     let t = std::time::Instant::now();
     registry

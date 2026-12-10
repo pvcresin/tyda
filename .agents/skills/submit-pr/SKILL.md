@@ -23,6 +23,13 @@ change per commit.
 - Body: English, following `.github/PULL_REQUEST_TEMPLATE.md` — keep its
   `## Background`, `## Implementation`, and `## Test` sections concise. Include
   scenario and all-subject benchmark results when relevant.
+- Keep the body short (about 20 lines). Reviewers read the diff for details.
+  - Background: the problem in 1-2 sentences, with one small example if it helps.
+  - Implementation: 3-5 bullets on what changed and why. Name directories or file
+    patterns, not every file. Do not list every case, test name, or count.
+  - Add only what a reviewer must decide or check (an output change, a pinned
+    scenario that conflicts). Skip process notes and research history.
+  - Test: the template checkboxes plus any extra gate you ran.
 - Base branch: `main`.
 
 ```bash

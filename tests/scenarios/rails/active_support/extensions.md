@@ -362,3 +362,35 @@ class Probe
   def ordinal: -> untyped
 end
 ```
+
+## A String inflection on another file's return is a String
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/models/label.rb
+
+```ruby
+class Label
+  def text = "x"
+end
+```
+
+```ruby
+class Badge
+  def name = Label.new.text
+  def key = name.underscore
+end
+```
+
+### result
+
+```rbs
+class Badge
+  def name: -> "x"
+  def key: -> String
+end
+```

@@ -703,6 +703,185 @@ fn known_issue_append_to_an_initialize_array_ivar_from_another_file_is_lost() {
 }
 
 #[test]
+fn known_issue_push_to_an_annotated_array_ivar_drops_its_element_type() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("foo.rb"),
+        r#"class Foo
+  def initialize
+    @list = [] #: Array[Integer]
+  end
+
+  def add(thing) = @list << thing
+  def get = @list
+end
+
+Foo.new.add("s")
+"#,
+    )
+    .expect("failed to write");
+    let sorbet = tempfile::tempdir().expect("failed to create tempdir");
+    fs::create_dir_all(sorbet.path().join("sorbet")).expect("failed to create sorbet dir");
+    fs::write(sorbet.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        sorbet.path().join("bag.rb"),
+        r#"class Bag
+  def initialize
+    @list = T.let([], T::Array[Integer])
+  end
+
+  def add(thing) = @list << thing
+  def get = @list
+end
+
+Bag.new.add("s")
+"#,
+    )
+    .expect("failed to write");
+
+    for (dir, class_name) in [(&dir, "Foo"), (&sorbet, "Bag")] {
+        let output = tyda_bin()
+            .arg(dir.path().to_str().unwrap())
+            .output()
+            .expect("failed to run");
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // Known issue: the declared `Array[Integer]` should stay as it is after `<<`. The CLI
+        // drops the element type to `untyped`; the scenario runner widens it to
+        // `Array[Integer | String]` (`known-issues/declared_type_widening.md`).
+        assert!(
+            stdout.contains("  def add: (String thing) -> Array[untyped]\n")
+                && stdout.contains("  def get: -> Array[untyped]\n"),
+            "known issue fixed ({class_name}); drop this check and expect Array[Integer]: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn known_issue_generic_method_called_from_another_file_returns_the_type_parameter() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("box.rb"),
+        r#"# @rbs generic E
+class Box
+  #: (E) -> void
+  def initialize(v)
+    @v = v
+  end
+
+  #: -> E
+  def get = @v
+end
+"#,
+    )
+    .expect("failed to write");
+    fs::write(
+        dir.path().join("use.rb"),
+        "class Use\n  def a = Box.new(1).get\nend\n",
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `Box.new(1)` is a `Box[Integer]`, so `get` returns `Integer`. When `Box` is
+    // in another file the CLI leaves the class type parameter `E`, which is not defined in
+    // `Use`. The scenario runner and a single file give `Integer`.
+    assert!(
+        stdout.contains("  def a: -> E\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_generic_method_on_a_parameter_returns_the_type_parameter() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::create_dir_all(dir.path().join("sorbet")).expect("failed to create sorbet dir");
+    fs::write(dir.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        dir.path().join("box.rb"),
+        r#"class Box
+  extend T::Generic
+  Elem = type_member
+
+  sig { params(v: Elem).void }
+  def initialize(v)
+    @v = v
+  end
+
+  sig { returns(Elem) }
+  def get = @v
+end
+
+class Use
+  def a(b) = b.get
+end
+
+Use.new.a(Box.new(1))
+"#,
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: `b` is a `Box[Integer]` from the caller, so `b.get` returns `Integer`. The
+    // CLI leaves the class type parameter `Elem`, which is not defined in `Use`. The scenario
+    // runner gives `Integer`. `#: [E]` with `#: -> E` behaves the same.
+    assert!(
+        stdout.contains("  def a: (Box[Integer] b) -> Elem\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_rbi_sig_does_not_type_a_source_method() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    let rbi_dir = dir.path().join("sorbet").join("rbi");
+    fs::create_dir_all(&rbi_dir).expect("failed to create rbi dir");
+    fs::write(dir.path().join("sorbet").join("config"), "--dir=.\n").expect("write config");
+    fs::write(
+        rbi_dir.join("a.rbi"),
+        r#"class A
+  sig { returns(Integer) }
+  def count; end
+
+  class << self
+    sig { returns(Integer) }
+    def make; end
+  end
+end
+"#,
+    )
+    .expect("failed to write rbi");
+    fs::write(
+        dir.path().join("a.rb"),
+        "class A\n  def initialize = @count = 0\n  attr_reader :count\n  def self.make = new\nend\n",
+    )
+    .expect("failed to write");
+
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: the RBI `sig` declares both methods as `Integer`. Callers read it, but the CLI
+    // prints the source inference for the methods themselves. The scenario runner gives
+    // `Integer` for both.
+    assert!(
+        stdout.contains("  def count: -> 0\n") && stdout.contains("  def self.make: -> A\n"),
+        "known issue fixed; drop this check and expect Integer: {stdout}"
+    );
+}
+
+#[test]
 fn reopened_core_class_header_ignores_a_stdlib_declaration_extending_it() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
@@ -1129,6 +1308,34 @@ fn coverage_counts_cross_file_calls_with_their_resolved_return() {
     ]);
     assert_eq!(by_kind["method_call"]["total"], 2);
     assert_eq!(by_kind["method_call"]["typed"], 2, "{by_kind}");
+}
+
+/// A module method that calls `super` is read again with its defaults. A default of
+/// `self.class` is the class of whichever class includes the module, here in another file.
+#[test]
+fn coverage_counts_a_module_default_of_self_class_with_the_including_class() {
+    let by_kind = coverage_by_kind_of_files(&[
+        (
+            "linear.rb",
+            concat!(
+                "module Linear\n",
+                "  def ancestors(skope: self.class)\n",
+                "    return super if frozen?\n",
+                "\n",
+                "    skope.none\n",
+                "  end\n",
+                "end\n",
+            ),
+        ),
+        (
+            "namespace.rb",
+            "class Namespace\n  include Linear\n\n  def self.none = [:none]\nend\n",
+        ),
+    ]);
+    assert_eq!(by_kind["method_call"]["total"], 3);
+    assert_eq!(by_kind["method_call"]["typed"], 3, "{by_kind}");
+    // The parameter's own name in the signature stays untyped.
+    assert_eq!(by_kind["value"]["typed"], 2, "{by_kind}");
 }
 
 /// A class method's self call reaches the inherited scope `active`, not the instance reader of
@@ -2174,6 +2381,59 @@ fn known_issue_method_reading_a_column_a_concern_macro_replaced_keeps_the_schema
     assert!(
         stdout.contains("  def a: -> String?\n"),
         "known issue fixed: drop this check and assert `def a: -> untyped`: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_method_defined_after_helper_method_loses_its_return() {
+    let stdout = render_rails_project(&[(
+        "app/controllers/users_controller.rb",
+        concat!(
+            "class UsersController < ActionController::Base\n",
+            "  helper_method :current_count\n",
+            "\n",
+            "  def current_count = 1\n",
+            "end\n",
+        ),
+    )]);
+    // Known issue: the method `helper_method` declares stands in for the definition that
+    // follows it. The scenario runner gives `def current_count: -> 1`.
+    assert!(
+        stdout.contains("  def current_count: -> untyped\n"),
+        "known issue fixed: drop this check and assert `def current_count: -> 1`: {stdout}"
+    );
+}
+
+#[test]
+fn known_issue_string_inflection_without_a_rails_gemfile_is_untyped() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    for (path, content) in [
+        (
+            "Gemfile.lock",
+            "GEM\n  specs:\n    rails (7.1.0)\n\nDEPENDENCIES\n  rails\n",
+        ),
+        ("label.rb", "class Label\n  def text = \"x\"\nend\n"),
+        (
+            "badge.rb",
+            concat!(
+                "class Badge\n",
+                "  def name = Label.new.text\n",
+                "  def key = name.underscore\n",
+                "end\n",
+            ),
+        ),
+    ] {
+        fs::write(dir.path().join(path), content).expect("failed to write");
+    }
+    let output = tyda_bin().arg(dir.path()).output().expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Known issue: only `Gemfile.lock` names Rails (a gem that depends on it through its
+    // gemspec), so the registry that resolves the call after the merge does not know the
+    // project runs Rails. With `gem "rails"` in the Gemfile this is `def key: -> String`.
+    assert!(
+        stdout.contains("  def key: -> untyped\n"),
+        "known issue fixed: drop this check and assert `def key: -> String`: {stdout}"
     );
 }
 
@@ -8694,6 +8954,93 @@ fn read_in_another_file_keeps_columns_a_macro_does_not_replace() {
     assert_eq!(added("typed"), added("total"), "{with}\n{without}");
 }
 
+/// A project where `Viewer#show` runs `body`; `Catalog#items` is defined in another file, so a
+/// call on it waits for the merge.
+fn waiting_block_viewer(body: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("a_catalog.rb"),
+        concat!(
+            "class Catalog\n",
+            "  def items = load_items.map(&:to_s)\n",
+            "  def load_items = [1, 2]\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("b_viewer.rb"),
+        format!("class Viewer\n  def keep(list) = list\n  def show\n    {body}\n  end\nend\n"),
+    )
+    .expect("failed to write source");
+    dir
+}
+
+// A block call whose receiver waits for another file is walked once when it is an argument,
+// as when it is a statement. The argument form adds only the `keep` call.
+#[test]
+fn coverage_walks_a_block_in_an_argument_on_a_waiting_receiver() {
+    let in_argument = waiting_block_viewer("keep(Catalog.new.items.reject { |item| item.empty? })");
+    let as_statement = waiting_block_viewer("Catalog.new.items.reject { |item| item.empty? }");
+    let (argument, statement) = (
+        project_coverage_by_kind(in_argument.path()),
+        project_coverage_by_kind(as_statement.path()),
+    );
+    let total = |report: &serde_json::Value, kind: &str| report[kind]["total"].as_u64().unwrap();
+    assert_eq!(
+        total(&argument, "method_call"),
+        total(&statement, "method_call") + 1,
+        "{argument}\n{statement}"
+    );
+    assert_eq!(
+        total(&argument, "value"),
+        total(&statement, "value"),
+        "{argument}\n{statement}"
+    );
+}
+
+// A call inside such a block is checked like a call in a statement's block.
+#[test]
+fn diagnostics_check_a_block_in_an_argument_on_a_waiting_receiver() {
+    for body in [
+        "Catalog.new.items.reject { |item| 1.nope }",
+        "keep(Catalog.new.items.reject { |item| 1.nope })",
+        "keep(keep(Catalog.new.items.select { |item| item }.reject { |item| 1.nope }))",
+    ] {
+        let stdout = diagnostics_for_target(waiting_block_viewer(body).path());
+        assert_eq!(
+            diagnostic_method_names(&stdout),
+            ["nope"],
+            "{body}: {stdout}"
+        );
+    }
+}
+
+// Known issue: a parameter of a block on an unknown receiver is `nil` unless it is a plain name
+// (`|item|`), so the call on it is reported. It should be `untyped`, with no diagnostic.
+#[test]
+fn known_issue_block_parameters_on_an_unknown_receiver_are_nil() {
+    for block in [
+        "select { _1.name }",
+        "select { |item,| item.name }",
+        "select { |item, *rest| item.name }",
+        "select { |item, count = 1| item.name }",
+        "map { |item, strict: true| item.name }",
+    ] {
+        let dir = tempfile::tempdir().expect("failed to create tempdir");
+        fs::write(
+            dir.path().join("viewer.rb"),
+            format!("class Viewer\n  def show(list) = list.{block}\nend\n"),
+        )
+        .expect("failed to write source");
+        let stdout = diagnostics_for_target(dir.path());
+        assert!(
+            stdout.contains("Method `name` not found for `NilClass`"),
+            "known issue fixed; expect no diagnostic for `{block}`: {stdout}"
+        );
+    }
+}
+
 // `Stat.new.prefs || {}` reads a column that the model serializes. A self call to that method
 // waits for the read to resolve instead of taking `untyped`.
 #[test]
@@ -8945,37 +9292,21 @@ fn known_issue_inherited_query_read_from_another_file_returns_the_base_class() {
     );
 }
 
-// Known issue: a block in an argument of a call whose receiver waits for another file is not
-// walked, so its calls are not reference sites. The argument form should add only the `keep`
-// call to what the statement form counts.
+// Known issue: a block call whose receiver waits for another file gets no walk outside the
+// receiver chain and arguments of a statement call, so its calls are not reference sites. An
+// assignment of the call should count the calls the statement form counts.
 #[test]
-fn known_issue_coverage_skips_a_block_in_an_argument_on_a_waiting_receiver() {
-    let catalog = concat!(
-        "class Catalog\n",
-        "  def items = load_items.map(&:to_s)\n",
-        "  def load_items = [1, 2]\n",
-        "end\n",
-    );
-    let viewer = |body: &str| {
-        let dir = tempfile::tempdir().expect("failed to create tempdir");
-        fs::write(dir.path().join("a_catalog.rb"), catalog).expect("failed to write source");
-        fs::write(
-            dir.path().join("b_viewer.rb"),
-            format!("class Viewer\n  def keep(list) = list\n  def show\n    {body}\n  end\nend\n"),
-        )
-        .expect("failed to write source");
-        dir
-    };
-    let in_argument = viewer("keep(Catalog.new.items.reject { |item| item.empty? })");
-    let as_statement = viewer("Catalog.new.items.reject { |item| item.empty? }");
-    let (argument, statement) = (
-        project_coverage_by_kind(in_argument.path()),
+fn known_issue_coverage_skips_a_block_on_a_waiting_receiver_in_an_assignment() {
+    let assigned = waiting_block_viewer("x = Catalog.new.items.reject { |item| item.empty? }");
+    let as_statement = waiting_block_viewer("Catalog.new.items.reject { |item| item.empty? }");
+    let (assignment, statement) = (
+        project_coverage_by_kind(assigned.path()),
         project_coverage_by_kind(as_statement.path()),
     );
     assert!(
-        argument["method_call"]["total"].as_u64().unwrap()
-            < statement["method_call"]["total"].as_u64().unwrap() + 1,
-        "known issue fixed; expect the statement's count plus one: {argument}\n{statement}"
+        assignment["method_call"]["total"].as_u64().unwrap()
+            < statement["method_call"]["total"].as_u64().unwrap(),
+        "known issue fixed; expect the statement's count: {assignment}\n{statement}"
     );
 }
 

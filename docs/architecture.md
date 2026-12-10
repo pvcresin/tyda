@@ -169,6 +169,24 @@ includer より先に定義されていても、本体を再推論して解決�
 は caller の位置・keyword に展開し、bare `super` の既定値には束縛済みの値、自身と後続の optional には
 `nil`、後続 keyword には caller が渡した値だけを渡す。別ファイルの includer は対象外。
 
+module の instance method の `self.class` も受け手で変わる。推論は module 名を持つ遅延参照
+（`Type::module_self_class`）を残し、解決する文脈の class で読む（`registry/module_self_class.rs`）。
+module を祖先に持つ class の文脈では `singleton(その class)`、module 自身の文脈では mixin する class の
+union（module が include する側なら、その module を mixin する class だけ）、mixin する class がなければ
+`Class` になる。mixin する class は includer index から読むため、index がない推論の途中では束縛しない。
+全体解決は module の method の戻り値を参照のまま保ち、表示と receiver 経由の解決が受け手の class で
+本体を読み直す。module の receiver なしの呼び出しは、module だけで答えが決まらないときに受け手の class
+から解決し直す。遅延参照は引数を持たないので、どの class でも同じ答えになる呼び出しは推論の時点で
+答える。module が include 先に持ち込む class method（concern の `class_methods`）は receiver を module の
+class object として、`Class` 自体が宣言する method（`self.class.name`）は receiver を `Class` として推論する。
+引数に渡した `self.class` は、call site の引数型を解決するときに mixin する class の union として読む。既定値が
+`self.class` の parameter は、既定値で本体を読み直す replay でもその参照のまま束縛する。
+
+module の self call を include する class から解決するのは、その class だけが本体を実行すると言える場合に限る。
+Rails は view helper module（`rails/view_helpers.rs`）をプログラムに現れない view に mixin するので、view 自身が
+答える method（`render`）は include する class から解決しない。registry はこの規則を Rails mode の flag で持ち、
+engine が動かない遅延解決でも同じ答えにする。
+
 呼び出し引数と source parameter の束縛は `registry/argument_binding.rs` に集約する。method
 （`super` / local singleton method / refinement）と Proc / lambda リテラルの呼び出しは同じ規則で
 required → optional → rest → post の順に位置引数を割り当て、未指定の optional / keyword は既定値、
@@ -356,8 +374,10 @@ snapshot は `first_walk_call_snapshots` に残し、`missing_method` 診断は�
 `reduce` の累積値などまだ粗い部分があり、hover の改善で診断を変えない（誤検出を増やさない）ためである。
 `proc` / `lambda` の block 引数は、型なし走査でも `untyped` として束縛する（未束縛のまま `nil` にしない）。
 受け手が `untyped` や遅延参照（`Marshal.load(s)` のように後で解決する呼び出し）の block 付き呼び出しは、
-値の推論で block に入らない。それが呼び出しの連鎖の途中にある場合（`x.then { }.tap { |a| a.y }.tap { }`）は、
-文の走査がその呼び出しを文と同じように 1 回走査する。受け手が後で決まると呼び出し元の型で再走査するが、
+値の推論で block に入らない。それが文になっている呼び出しの連鎖の途中（`x.then { }.tap { |a| a.y }.tap { }`）や
+引数の中（`update(names: x.reject { |a| a.y })`）にある場合は、文の走査がその呼び出しを文と同じように 1 回走査する。
+外側の呼び出しから順に入り、内側の block や lambda はそれぞれの走査に任せる。代入の右辺や条件など、
+文になっている呼び出しの外にあるものはまだ走査しない（`docs/roadmap.md`）。受け手が後で決まると呼び出し元の型で再走査するが、
 coverage は hover と同じく型の付いた走査の結果を数えるので、重なっても悪いほうにならない。
 引数なしの self 呼び出しへの nil ガードは、後続の文が self facts を無効化するまで同じ呼び出しに効く。定義が後方にある
 メソッドも遅延参照のまま絞り込む。`x` と `self.x` は同じ subject で、片方のガードはもう片方の読み出しにも効き、

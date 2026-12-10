@@ -36,3 +36,27 @@ class BaseController
   def admin?: -> untyped
 end
 ```
+
+## A method defined after helper_method names it keeps its return
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+```ruby
+class UsersController < ActionController::Base
+  helper_method :current_count
+
+  def current_count = 1
+end
+```
+
+### result
+
+```rbs
+class UsersController < ActionController::Base
+  def current_count: -> 1
+end
+```

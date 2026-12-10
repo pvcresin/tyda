@@ -75,3 +75,58 @@ class Slots
   def fill: (untyped index) -> Array[untyped]
 end
 ```
+
+## An array ivar pushed in another method is not a tuple
+
+### update
+
+```ruby
+class Bag
+  def initialize
+    @items = []
+  end
+
+  def add = @items << "s"
+  def get = @items
+end
+```
+
+### result
+
+```rbs
+class Bag
+  def initialize: -> void
+  def add: -> Array["s"]
+  def get: -> Array["s"]
+end
+```
+
+## A seeded array ivar pushed in another method is not a tuple
+
+### update
+
+```ruby
+class Seeded
+  def initialize
+    @items = [0]
+  end
+
+  def add
+    @items << 1
+  end
+
+  def items
+    @items
+  end
+end
+```
+
+### result
+
+```rbs
+class Seeded
+  def initialize: -> void
+  def add: -> Array[0 | 1]
+  def items: -> Array[0 | 1]
+end
+```
