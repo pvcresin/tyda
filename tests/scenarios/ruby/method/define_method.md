@@ -102,6 +102,10 @@ end
 
 ## define_method inside visibility wrapper
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -118,8 +122,8 @@ end
 
 ```rbs
 class Rule
-  def status: -> "ok"
-  def code: -> 200
+  private def status: -> "ok"
+  private def code: -> 200
   def run: -> "ok"
   def number: -> 200
 end

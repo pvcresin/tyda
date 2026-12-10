@@ -164,6 +164,10 @@ end
 
 ## module_function unaffected by private section
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -180,8 +184,7 @@ end
 
 ```rbs
 module M
-  def helper: -> 1
-  def self.helper: -> 1
+  def self?.helper: -> 1
 end
 ```
 

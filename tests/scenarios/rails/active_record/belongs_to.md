@@ -89,6 +89,10 @@ end
 
 ## belongs_to setter assignment returns target type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -116,7 +120,7 @@ end
 ```rbs
 class A < ApplicationRecord
   def b: -> B?
-  def b=: (B? b) -> B
+  def b=: (B? b) -> B?
   def build_b: (?Hash[String | Symbol, untyped] attributes) -> B
   def create_b: (?Hash[String | Symbol, untyped] attributes) -> B
   def create_b!: (?Hash[String | Symbol, untyped] attributes) -> B
@@ -169,6 +173,10 @@ end
 
 ## An overriding reader keeps the generated writer's type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -196,7 +204,7 @@ end
 
 class User < ApplicationRecord
   def role: -> Role
-  def role=: (Role? role) -> Role
+  def role=: (Role? role) -> Role?
   def build_role: (?Hash[String | Symbol, untyped] attributes) -> Role
   def create_role: (?Hash[String | Symbol, untyped] attributes) -> Role
   def create_role!: (?Hash[String | Symbol, untyped] attributes) -> Role

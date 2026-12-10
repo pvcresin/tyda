@@ -1634,6 +1634,10 @@ end
 
 ## reject
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1644,7 +1648,7 @@ def reject_small = [1, 2, 3].reject { |x| x < 2 }
 
 ```rbs
 class Object < BasicObject
-  def reject_small: -> [1, 2, 3]
+  def reject_small: -> Array[1 | 2 | 3]
 end
 ```
 

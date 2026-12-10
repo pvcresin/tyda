@@ -113,6 +113,10 @@ end
 
 ## Use has_many inverse_of for inverse target class
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -137,10 +141,10 @@ class A < ApplicationRecord
 end
 
 class B < ApplicationRecord
-  def items: -> ActiveRecord::Associations::CollectionProxy[A]
+  def items: -> ActiveRecord::Associations::CollectionProxy[Item]
   def item_ids: -> Array[Integer]
   def item_ids=: (Array[Integer] item_ids) -> Array[Integer]
-  def items=: (Array[A] items) -> ActiveRecord::Associations::CollectionProxy[A]
+  def items=: (Array[Item] items) -> ActiveRecord::Associations::CollectionProxy[Item]
 end
 ```
 

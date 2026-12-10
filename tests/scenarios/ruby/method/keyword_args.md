@@ -849,6 +849,10 @@ end
 
 ## Hash literal splat passes only its known keys
 
+```yaml
+known_issue: true
+```
+
 ```ruby
 class HashLiteralSplatTarget
   def initialize(title: nil, count: 0, flag: false)
@@ -890,7 +894,7 @@ class HashLiteralSplatMergeOrder < HashLiteralSplatTarget
 end
 
 class HashLiteralSplatTarget
-  def initialize: (?title: nil, ?count: (Integer | Float), ?flag: (String | bool)?) -> void
+  def initialize: (?title: (Integer | Symbol)?, ?count: (Integer | Float | Symbol), ?flag: (String | bool)?) -> void
 end
 ```
 

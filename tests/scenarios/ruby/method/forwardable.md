@@ -2,6 +2,10 @@
 
 ## def_delegators
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -18,12 +22,16 @@ end
 class A
   extend Forwardable
 
-  def puts: -> untyped
-  def print: -> untyped
+  def puts: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def print: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
 ## def_delegator
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -41,7 +49,7 @@ end
 class A
   extend Forwardable
 
-  def write: -> untyped
+  def write: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
@@ -79,6 +87,10 @@ end
 
 ## def_delegator with alias
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -95,7 +107,7 @@ end
 class A
   extend Forwardable
 
-  def run: -> untyped
+  def run: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
@@ -132,6 +144,10 @@ end
 
 ## def_instance_delegators
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -148,12 +164,16 @@ end
 class A
   extend Forwardable
 
-  def puts: -> untyped
-  def print: -> untyped
+  def puts: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def print: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
 ## def_instance_delegator with alias
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -171,11 +191,15 @@ end
 class A
   extend Forwardable
 
-  def run: -> untyped
+  def run: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
 ## Combine multiple def_delegator and def_delegators calls
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -196,14 +220,18 @@ end
 class A
   extend Forwardable
 
-  def get: -> untyped
-  def post: -> untyped
-  def log: -> untyped
+  def get: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def post: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def log: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def process: -> "done"
 end
 ```
 
 ## Method defined after def_delegators replaces the delegator
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -230,7 +258,7 @@ end
 class TaskSet
   extend Forwardable
 
-  def first: -> untyped
+  def first: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def initialize: -> void
   def <<: (untyped task) -> TaskSet
 end

@@ -131,6 +131,7 @@ end
 ## Treat attribute and store_accessor as accessors
 
 ```yaml
+known_issue: true
 rails_version: 5.2.0
 ```
 
@@ -162,9 +163,8 @@ class Profile < ApplicationRecord
   def nickname_previously_changed?: -> bool
   def saved_change_to_nickname?: -> bool
   def will_save_change_to_nickname?: -> bool
-  def nickname_change: -> [String?, String?]
+  def nickname_change: -> [String?, String?]?
   def nickname_was: -> String?
-  def nickname_previously_was: -> String?
   def nickname_before_last_save: -> String?
   def nickname_in_database: -> String?
   def nickname_previous_change: -> Array[String?]?

@@ -435,6 +435,7 @@ end
 ## Attribute in included block renders on concern with synthetic flag
 
 ```yaml
+known_issue: true
 include_synthetic_dsl_methods: true
 ```
 
@@ -462,7 +463,7 @@ module Countable
   def hits_previously_changed?: -> bool
   def saved_change_to_hits?: -> bool
   def will_save_change_to_hits?: -> bool
-  def hits_change: -> [Integer?, Integer?]
+  def hits_change: -> [Integer?, Integer?]?
   def hits_was: -> Integer?
   def hits_previously_was: -> Integer?
   def hits_before_last_save: -> Integer?

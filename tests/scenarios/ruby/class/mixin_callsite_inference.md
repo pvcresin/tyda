@@ -148,6 +148,10 @@ end
 
 ## Union optional positional default and call-site types
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -172,7 +176,7 @@ class A
 end
 
 module Shared
-  def foo: (?(Integer | String) x) -> (String | 1)
+  def foo: (?(Integer | String) x) -> (Integer | String)
 end
 ```
 

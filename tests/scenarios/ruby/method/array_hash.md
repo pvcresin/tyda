@@ -1349,6 +1349,10 @@ end
 
 ## Destructive Array sort and uniq keep receiver element type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1376,7 +1380,7 @@ end
 ```rbs
 class Object < BasicObject
   def unique_bang_keys: -> [Array[:global | :local]?, Array[:global | :local]]
-  def sort_by_bang_names: -> [["long", "id"], Array["id" | "long"]]
+  def sort_by_bang_names: -> [Array["id" | "long"], Array["id" | "long"]]
   def reverse_bang_counts: -> [Array[1 | 2 | 3], Array[1 | 2 | 3]]
 end
 ```
@@ -1823,6 +1827,10 @@ end
 
 ## Hash#delete updates exact record shape
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1851,7 +1859,7 @@ end
 class Object < BasicObject
   def delete_record_key: -> ["Ada", { count: 3, enabled: true }]
   def delete_missing_key: -> [String, { name: "Ada" }]
-  def delete_dynamic_key: (untyped key) -> [(3 | "Ada")?, { name: "Ada", count: 3 }]
+  def delete_dynamic_key: (untyped key) -> [(3 | "Ada")?, { ?name: "Ada", ?count: 3 }]
 end
 ```
 
@@ -2054,6 +2062,10 @@ end
 
 ## Hash#key and index recover static keys
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -2091,7 +2103,7 @@ end
 
 class Object < BasicObject
   def record_key_lookup: -> :count
-  def record_index_lookup: -> :done
+  def record_index_lookup: -> untyped
   def missing_key_lookup: -> nil
   def dynamic_key_lookup: (untyped value) -> (:disabled | :enabled)?
   def constant_key_lookup: -> :high

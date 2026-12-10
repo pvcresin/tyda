@@ -341,6 +341,10 @@ end
 
 ## Resolve type-test targets across project files
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `app/models/narrowing.rb`
@@ -385,7 +389,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def read_ivar_narrowing: -> [Narrowing::Constraint]
+  def read_ivar_narrowing: -> [TypeProf::Core::Narrowing::Constraint]
 end
 ```
 

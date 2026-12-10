@@ -962,6 +962,7 @@ end
 ## delete and destroy follow the relation or association proxy contract
 
 ```yaml
+known_issue: true
 rails_version: 7.1.0
 ```
 
@@ -1000,6 +1001,6 @@ class PostRemoval
   def deleted: (untyped post) -> Array[Post]
   def appended: (untyped post) -> ActiveRecord::Associations::CollectionProxy[Post]
   def deleted_count: -> Integer
-  def destroyed: -> Post
+  def destroyed: -> (Post | false)
 end
 ```

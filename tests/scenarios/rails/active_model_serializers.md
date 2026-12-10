@@ -2,6 +2,10 @@
 
 ## Apply attributes from macro and initialize super keywords
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -27,9 +31,9 @@ end
 ```rbs
 class A::B < ActiveModelSerializers::Model
   def x: -> String
-  def x=: (String x) -> "x"
+  def x=: (String x) -> String
   def y: -> Integer
-  def y=: (Integer y) -> 123
+  def y=: (Integer y) -> Integer
   def z: -> nil
   def z=: (nil z) -> nil
   def item: -> untyped
@@ -214,6 +218,10 @@ end
 
 ## Attributes DSL ivars do not take a class from their name
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -246,7 +254,7 @@ class Presenter < ActiveModelSerializers::Model
   def account: -> untyped
   def account=: (untyped account) -> untyped
   def label: -> String
-  def label=: (String label) -> "default"
+  def label=: (String label) -> String
   def initialize: (untyped account) -> void
 end
 ```

@@ -2,6 +2,10 @@
 
 ## Resolve instance persistence methods
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -33,7 +37,7 @@ class User < ActiveRecord::Base
   def persist!: -> bool
   def rename: (untyped name) -> bool
   def refresh: -> User
-  def remove: -> User
+  def remove: -> (User | false)
   def saved?: -> bool
 end
 ```

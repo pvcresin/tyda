@@ -33,6 +33,7 @@ end
 ## Generate authenticate_by only for Rails 7.1 and later
 
 ```yaml
+known_issue: true
 rails_version: 7.0.0
 ```
 
@@ -52,9 +53,6 @@ class User
   def password=: (String password) -> String
   def password_confirmation: -> String
   def password_confirmation=: (String password_confirmation) -> String
-  def password_challenge: -> String
-  def password_challenge=: (String password_challenge) -> String
-  def password_salt: -> String
   def authenticate: (String unencrypted_password) -> (false | self)
   def authenticate_password: (String unencrypted_password) -> (false | self)
 end

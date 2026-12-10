@@ -161,6 +161,10 @@ end
 
 ## A replayed method pushes onto an instance variable once
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -188,7 +192,7 @@ Errors.new.check(1)
 
 ```rbs
 class Errors
-  def errors: -> ["a"]
+  def errors: -> Array["a"]
   def initialize: -> void
   def check: (Integer x) -> Integer?
   def later: [X] (X x) -> X

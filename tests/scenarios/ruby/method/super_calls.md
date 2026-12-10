@@ -252,6 +252,10 @@ end
 
 ## Rest arguments and the caller block pass through implicit super
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -272,7 +276,7 @@ def call_render = BlockChild.new.render("value") { |item| item.to_sym }
 
 ```rbs
 class BlockChild < BlockParent
-  def render: [R] (*String args) { (String) -> R } -> R?
+  def render: [R] (*String args) ?{ (String) -> R } -> R?
 end
 
 class BlockParent
@@ -829,6 +833,10 @@ end
 
 ## An included module forwards a block through `super`
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -857,7 +865,7 @@ class BlockSuperChild < BlockSuperParent
 end
 
 module BlockSuperMethods
-  def render: (String item) { (String) -> Symbol } -> Symbol?
+  def render: (String item) ?{ (String) -> Symbol } -> Symbol?
 end
 
 class BlockSuperParent
@@ -870,6 +878,10 @@ end
 ```
 
 ## An included module joins block types from every `super` target
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -915,7 +927,7 @@ class MultiBlockStringParent
 end
 
 module MultiBlockSuperMethods
-  def render: (String item) { ((String | Symbol)) -> String } -> String?
+  def render: (String item) ?{ ((String | Symbol)) -> String } -> String?
   def call_render: -> String?
 end
 

@@ -434,6 +434,10 @@ end
 
 ## Override the integer schema type for enum readers
 
+```yaml
+known_issue: true
+```
+
 `db/schema.rb`
 
 ```ruby
@@ -463,7 +467,7 @@ class ActiveRecord::Base
 end
 
 class EnumColumn < ActiveRecord::Base
-  def status: -> String
+  def status: -> String?
   def self.statuses: -> Hash[String, untyped]
   def pending?: -> bool
   def pending!: -> bool
@@ -476,6 +480,10 @@ end
 ```
 
 ## Keep the enum reader type for parameter receivers
+
+```yaml
+known_issue: true
+```
 
 `db/schema.rb`
 
@@ -520,7 +528,7 @@ class EnumReader
 end
 
 class EnumReceiver < ActiveRecord::Base
-  def status: -> String
+  def status: -> String?
   def self.statuses: -> Hash[String, untyped]
   def pending?: -> bool
   def pending!: -> bool

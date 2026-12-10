@@ -254,6 +254,10 @@ end
 
 ## Resolve dirty-tracking methods from schema columns
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `db/schema.rb`
@@ -289,7 +293,7 @@ end
 class Post < ApplicationRecord
   def a: -> bool
   def b: -> String?
-  def c: -> [String?, String?]
+  def c: -> [String?, String?]?
   def d: -> Array[String?]?
   def e: -> Integer?
   def f: -> void

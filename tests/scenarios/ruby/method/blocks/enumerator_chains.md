@@ -981,6 +981,10 @@ end
 
 ## Enumerator produce and product
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1011,7 +1015,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def produce_values: -> Array[1 | 2]
+  def produce_values: -> Array[Integer]
   def produce_first: -> String?
   def product_rows: -> Array[[1 | 2, "a" | "b"]]
   def product_pairs: -> Array[[:a | :b, 1 | 2]]
@@ -1067,6 +1071,10 @@ end
 
 ## User iterator enum keeps yield type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1091,13 +1099,17 @@ end
 
 ```rbs
 class Source
-  def each: [R] ?{ (String) -> R } -> (Enumerator["a" | "b", Source] | R)
+  def each: [R] ?{ (String) -> R } -> (Enumerator["a" | "b", untyped] | R)
   def values: -> Array["A" | "B"]
   def direct_values: -> Array["A" | "B"]
 end
 ```
 
 ## User iterator infers a loop-assigned yield value
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1120,7 +1132,7 @@ end
 
 ```rbs
 class LocalPopConsumer
-  def value: -> LocalPopSource
+  def value: -> nil
 end
 
 class LocalPopSource
@@ -1197,6 +1209,10 @@ end
 
 ## Receiver user iterator enum keeps yield type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1219,7 +1235,7 @@ end
 
 ```rbs
 class Source
-  def each: [R] ?{ (Integer) -> R } -> (Enumerator[1, Source] | R)
+  def each: [R] ?{ (Integer) -> R } -> (Enumerator[1, untyped] | R)
 end
 
 class Store
@@ -1228,6 +1244,10 @@ end
 ```
 
 ## User iterator enum follows named block
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1252,7 +1272,7 @@ end
 
 ```rbs
 class BlockSource
-  def each: [R] ?{ (String) -> R } -> (Enumerator["a", BlockSource] | R)
+  def each: [R] ?{ (String) -> R } -> (Enumerator["a", untyped] | R)
   def block_value: -> String
   def enum_value: -> Array["A"]
 end

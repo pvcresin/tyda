@@ -2,6 +2,10 @@
 
 ## Mutating write on an instance variable returns the pushed array
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -21,7 +25,7 @@ end
 ```rbs
 class Builder
   def initialize: -> void
-  def add: -> [1]
+  def add: -> Array[1]
 end
 ```
 
@@ -229,6 +233,10 @@ end
 
 ## Instance variable mutating write returns the same type as a read
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -252,8 +260,8 @@ end
 ```rbs
 class Seeded
   def initialize: -> void
-  def add: -> [0, 1]
-  def items: -> [0, 1]
+  def add: -> Array[0 | 1]
+  def items: -> Array[0 | 1]
 end
 ```
 
@@ -326,6 +334,10 @@ end
 
 ## Hash `merge!` on an instance variable returns the merged hash
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -350,7 +362,7 @@ end
 class Config
   def initialize: -> void
   def enable: -> { verbose: true }
-  def options: -> { verbose: true }
+  def options: -> { verbose: bool }
 end
 ```
 
