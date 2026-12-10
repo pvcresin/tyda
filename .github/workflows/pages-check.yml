@@ -64,7 +64,7 @@ jobs:
       # which runs even for the wasm target build (build-wasm.sh points it at
       # the wasi sysroot). This is the only tool mise does not provide.
       - name: Install system dependencies
-        uses: awalsh128/cache-apt-pkgs-action@009d70260b0f2e115cfa77447f8bd04c8e797064 # v2.0.0
+        uses: awalsh128/cache-apt-pkgs-action@e229f87d784465340debff6031d8a0debd72b2ee # v2.0.3
         with:
           packages: clang libclang-dev
 
