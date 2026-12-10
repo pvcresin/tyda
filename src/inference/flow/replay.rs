@@ -57,8 +57,10 @@ impl<'a> InferenceEngine<'a> {
         &mut self,
         offsets: HashSet<usize>,
         workspace: &'a TypeRegistry,
+        grades_sites: bool,
     ) {
         self.replay_bodies = Some((offsets, workspace));
+        self.grades_replayed_sites = grades_sites;
     }
 
     /// The return a CLI replay uses for a method body in its first walk. A body it does not
@@ -187,6 +189,10 @@ impl<'a> InferenceEngine<'a> {
                 Some(ParamReplayResult {
                     body: body.clone(),
                     block_value_facts,
+                    reference_sites: self
+                        .replayed_body_sites
+                        .remove(&body.def_offset)
+                        .unwrap_or_default(),
                     return_type: method.raw_return_type.clone(),
                     block_meta: self
                         .registry
@@ -1335,6 +1341,10 @@ impl<'a> InferenceEngine<'a> {
                 ..ActiveMethodBody::default()
             })
         });
+        let saved_coverage = (replay.records_facts && self.grades_replayed_sites).then(|| {
+            self.coverage_recorder
+                .replace(crate::coverage::CoverageRecorder::default())
+        });
         let implicit_return =
             self.infer_body_return_type(class_name, &body, parse_result, &mut scope);
         if let Some(saved) = saved_active_method_body {
@@ -1343,6 +1353,14 @@ impl<'a> InferenceEngine<'a> {
                 .unwrap_or_default();
             self.replayed_body_facts
                 .insert(def_node.location().start_offset(), facts);
+        }
+        if let Some(saved) = saved_coverage
+            && let Some(recorder) = std::mem::replace(&mut self.coverage_recorder, saved)
+        {
+            self.replayed_body_sites.insert(
+                def_node.location().start_offset(),
+                recorder.finish_replayed(),
+            );
         }
         self.replaying_method_body = saved_replaying;
         self.refresh_unresolved_yield_param_types(

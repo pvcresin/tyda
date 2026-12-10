@@ -768,6 +768,9 @@ pub struct InferenceEngine<'a> {
     /// The call sites and ivar writes of each replayed body that records its facts, keyed by
     /// the def's start offset.
     replayed_body_facts: HashMap<usize, Vec<BodyFact>>,
+    /// A replay that records a body's facts also grades its reference sites for coverage.
+    grades_replayed_sites: bool,
+    replayed_body_sites: HashMap<usize, crate::coverage::ReplayedSites>,
     active_method_body: Option<ActiveMethodBody>,
     active_loop_entry_scopes: Option<HashMap<usize, Scope>>,
     module_function_mirrors: Vec<(String, String)>,

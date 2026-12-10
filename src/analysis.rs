@@ -522,7 +522,8 @@ pub fn analyze_compact_file_snapshot_timed(
 
 /// Types the parameter-dependent bodies of one file again with their callers' merged
 /// argument types (see `ParamDependentBody`). `rbs_registry` is the first pass's context;
-/// `workspace` is the merged registry.
+/// `workspace` is the merged registry. With `grades_reference_sites`, a body that records
+/// its facts again also grades its reference sites for a coverage report.
 #[allow(clippy::too_many_arguments)]
 pub fn replay_param_dependent_bodies(
     source: &str,
@@ -533,6 +534,7 @@ pub fn replay_param_dependent_bodies(
     file_path: &str,
     options: AnalysisOptions,
     requests: &[ParamReplayRequest],
+    grades_reference_sites: bool,
 ) -> Vec<ParamReplayResult> {
     // The replay reads RBS but not the workspace's sources, so a workspace class answers
     // there with less than the merged registry knows (`is_a?` on it cannot narrow). Such a
@@ -611,6 +613,7 @@ pub fn replay_param_dependent_bodies(
                 replay_bodies: Some(ReplayBodies {
                     offsets: &offsets,
                     workspace,
+                    grades_sites: grades_reference_sites,
                 }),
             },
             &parse_result,
@@ -1837,6 +1840,7 @@ struct AnalysisRequest<'a> {
 struct ReplayBodies<'a> {
     offsets: &'a HashSet<usize>,
     workspace: &'a TypeRegistry,
+    grades_sites: bool,
 }
 
 fn compact_file_snapshot(mut analysis: FileAnalysisSnapshot) -> FileAnalysisSnapshot {
@@ -3580,7 +3584,11 @@ fn build_engine_from_parse<'a>(
     );
     engine.set_analyzing_rbi_declaration(rbi_declaration_source);
     if let Some(replay) = replay_bodies {
-        engine.limit_bodies_to_replay(replay.offsets.clone(), replay.workspace);
+        engine.limit_bodies_to_replay(
+            replay.offsets.clone(),
+            replay.workspace,
+            replay.grades_sites,
+        );
     }
     engine.set_defer_unresolved_body_call_sites(!resolution_depth.keeps_only_exported_facts());
     engine.set_track_deferred_block_receiver_bodies(

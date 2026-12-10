@@ -374,6 +374,9 @@ block 引数に型が付き、block 内の代入や呼び出しの引数にも�
 待っていなかった部分と、再推論が確定できなかった部分は初回の記録を残す。再推論しない本体の block の契約は、統合後の registry
 から読む（`replay_skipped_body_block_meta`）。ファイル単位の引数解決（`resolve_parameter_references_from_calls`）は、
 そのファイルで答えの出ない block の値を受け取るメソッドの引数参照を確定させず、統合後の解決に任せる。
+`--coverage` の参照箇所も同じ規則で判定し直す。初回の走査は block の値を待つ参照箇所を span 付きで残し
+（`CoverageFile::waiting_sites`）、再推論は本体の参照箇所を記録し直す（`ReplayedSites`）。同じ span の箇所に再推論が
+型を付けた場合だけ `typed` に数え、それ以外の箇所は統合後の registry で遅延参照を解決する通常の判定のままにする。
 `&block` で受けた block を receiver 付きの呼び出しへそのまま渡すメソッド（`File.open(path, &block)`）は、渡した先が block に
 与える値を yield したものとして扱う（本体の事前走査の `forwarded_block_yield_types`）。渡した先の block の型は、literal の
 block と同じ規則（RBS の block シグネチャ、組み込みの反復規則、ソースのメソッドの yield）で求める。渡すだけでは block は

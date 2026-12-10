@@ -524,6 +524,8 @@ pub struct ParamReplayResult {
     pub block_meta: Option<MethodBlockMeta>,
     /// What the replay recorded at the sites of `body.block_value_facts`.
     pub block_value_facts: Vec<BodyFact>,
+    /// The reference sites of the body as the replay graded them, for a coverage report.
+    pub reference_sites: crate::coverage::ReplayedSites,
 }
 
 /// Prints each CLI resolution step's time under `TYDA_RESOLUTION_TIMING`.

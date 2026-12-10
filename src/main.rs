@@ -1028,7 +1028,7 @@ fn run_cli(
                     return;
                 };
                 if let Some(coverage) = coverage.as_mut() {
-                    coverage.add_file(&mut snapshot);
+                    coverage.add_file(&file_path, &mut snapshot);
                 }
                 let merge_start = Instant::now();
                 batch_builder.apply_chunk(std::iter::once((file_path, snapshot)));
@@ -1055,6 +1055,7 @@ fn run_cli(
         // The replay types bodies against the same context as the first pass, with the
         // parameters known; the merged registry resolves what they read from other files.
         let replay_user_rbs = &base_user_rbs;
+        let replayed_sites = std::sync::Mutex::new(Vec::new());
         let replay =
             |merged: &tyda::registry::TypeRegistry,
              files: &[(String, Vec<tyda::registry::ParamReplayRequest>)]| {
@@ -1064,7 +1065,7 @@ fn run_cli(
                         let Ok(source) = fs::read_to_string(path) else {
                             return Vec::new();
                         };
-                        tyda::analysis::replay_param_dependent_bodies(
+                        let mut results = tyda::analysis::replay_param_dependent_bodies(
                             &source,
                             Some(replay_user_rbs),
                             merged,
@@ -1073,12 +1074,30 @@ fn run_cli(
                             path,
                             opts.clone(),
                             requests,
-                        )
+                            options.coverage,
+                        );
+                        if options.coverage {
+                            let sites: Vec<_> = results
+                                .iter_mut()
+                                .map(|result| std::mem::take(&mut result.reference_sites))
+                                .collect();
+                            if let Ok(mut replayed) = replayed_sites.lock() {
+                                replayed.push((path.clone(), sites));
+                            }
+                        }
+                        results
                     })
                     .collect::<Vec<_>>()
             };
         let workspace_rbs =
             batch_builder.finish_with_param_replay(Some(&stdlib_loader), Some(&pool), &replay);
+        if let Some(coverage) = coverage.as_mut() {
+            for (path, sites) in replayed_sites.into_inner().unwrap_or_default() {
+                for sites in sites {
+                    coverage.add_replayed_sites(&path, sites);
+                }
+            }
+        }
         // Context copy no longer needed once the replay has run.
         drop(base_user_rbs);
         tyda::reclaim_freed_memory(Some(&pool));

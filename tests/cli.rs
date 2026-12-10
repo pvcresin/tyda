@@ -9481,6 +9481,38 @@ fn block_of_a_method_from_another_file_types_what_it_gives_away() {
     }
 }
 
+// A coverage site in such a body counts the type the replay gives it, as it does when both
+// classes are in one file.
+#[test]
+fn coverage_grades_block_value_sites_from_the_replay() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        "class Helper\n  def self.run\n    yield \"a,b\"\n    nil\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        concat!(
+            "class User\n",
+            "  attr_reader :parts\n",
+            "  def load\n",
+            "    Helper.run do |line|\n",
+            "      line.chomp!\n",
+            "      @parts = line.split(\",\")\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let report = project_coverage_by_kind(dir.path());
+    for kind in ["value", "method_call"] {
+        assert_eq!(report[kind]["untyped"].as_u64(), Some(0), "{report}");
+        assert_eq!(report[kind]["unknown"].as_u64(), Some(0), "{report}");
+    }
+}
+
 // Known issue: a call with a block on a class whose method another file defines returns the
 // receiver when the method has the name of an `Enumerable` method. `Reader#run` should
 // return `Integer`, as it does when both classes are in one file.
