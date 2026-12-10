@@ -1,7 +1,10 @@
 name: Invalidate analysis approval
 
+# GitHub blocks pull_request_target on public repositories by default. Fork PRs
+# get a read-only token on pull_request, so they keep the label; the approval
+# check does not trust a label from an older commit anyway.
 on:
-  pull_request_target:
+  pull_request:
     types: [synchronize]
 
 permissions:
@@ -11,7 +14,9 @@ permissions:
 jobs:
   remove-label:
     name: remove stale analysis approval
-    if: contains(github.event.pull_request.labels.*.name, 'approved-analysis-change')
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'approved-analysis-change')
     runs-on: ubuntu-latest
     steps:
       - name: Remove approval label
