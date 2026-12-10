@@ -239,31 +239,50 @@ expect_failure \
 expect_approval() {
   local name="$1"
   local expected="$2"
-  local action="$3"
-  local permission="$4"
-  local labels="$5"
+  local permission="$3"
+  local labels="$4"
+  local events="$5"
   local output="$tmp_dir/approval-$name.out"
   printf '[%s]\n' "$labels" > "$tmp_dir/approval-$name-labels.json"
+  printf '[%s]\n' "$events" > "$tmp_dir/approval-$name-events.json"
+  printf '{"workflow_runs":[%s]}\n' \
+    '{"head_sha":"abc","created_at":"2026-01-02T00:00:00Z"},{"head_sha":"abc","created_at":"2026-01-02T00:05:00Z"},{"head_sha":"old","created_at":"2026-01-01T00:00:00Z"}' \
+    > "$tmp_dir/approval-$name-runs.json"
   : > "$output"
-  env EVENT_ACTION="$action" SENDER_LOGIN=maintainer PR_NUMBER=1 \
+  env PR_NUMBER=1 HEAD_SHA=abc \
     GITHUB_REPOSITORY=owner/repo GITHUB_OUTPUT="$output" \
-    TYDA_SENDER_PERMISSION="$permission" \
+    TYDA_LABELER_PERMISSION="$permission" \
     TYDA_PR_LABELS_JSON="$tmp_dir/approval-$name-labels.json" \
+    TYDA_LABEL_EVENTS_JSON="$tmp_dir/approval-$name-events.json" \
+    TYDA_ANALYSIS_RUNS_JSON="$tmp_dir/approval-$name-runs.json" \
     bash "$approval_resolver" >/dev/null || fail "$name: approval resolver failed"
   assert_output "$output" analysis_approved "$expected"
 }
 
+label_event() {
+  local event="$1"
+  local label="$2"
+  local actor="$3"
+  local created_at="$4"
+  printf '{"event":"%s","label":{"name":"%s"},"actor":{"login":"%s"},"created_at":"%s"}' \
+    "$event" "$label" "$actor" "$created_at"
+}
+
 approval_label='{"name":"approved-analysis-change"}'
 other_label='{"name":"documentation"}'
+approved_now="$(label_event labeled approved-analysis-change maintainer 2026-01-02T00:10:00Z)"
+approved_before_push="$(label_event labeled approved-analysis-change maintainer 2026-01-01T12:00:00Z)"
+other_later="$(label_event labeled documentation writer 2026-01-02T00:20:00Z)"
 
-expect_approval maintainer-label 1 labeled maintain "$approval_label"
-expect_approval admin-label 1 labeled admin "$other_label,$approval_label"
-expect_approval writer-label 0 labeled write "$approval_label"
-expect_approval unknown-permission 0 labeled "" "$approval_label"
-expect_approval label-removed 0 labeled maintain "$other_label"
-expect_approval unlabeled 0 unlabeled maintain ""
-expect_approval push-with-stale-label 0 synchronize maintain "$approval_label"
-expect_approval reopened-with-label 0 reopened maintain "$approval_label"
+expect_approval maintainer-label 1 maintain "$approval_label" "$approved_now"
+expect_approval admin-label 1 admin "$other_label,$approval_label" "$approved_now"
+expect_approval other-label-later 1 maintain "$other_label,$approval_label" \
+  "$approved_now,$other_later"
+expect_approval writer-label 0 write "$approval_label" "$approved_now"
+expect_approval unknown-permission 0 "" "$approval_label" "$approved_now"
+expect_approval label-removed 0 maintain "$other_label" "$approved_now"
+expect_approval no-label-event 0 maintain "$approval_label" ""
+expect_approval stale-label 0 maintain "$approval_label" "$approved_before_push"
 
 analysis_run() {
   local id="$1"
