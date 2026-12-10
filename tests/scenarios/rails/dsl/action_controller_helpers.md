@@ -233,3 +233,129 @@ module ProjectsHelper
   def project_link: (untyped project) -> String
 end
 ```
+
+## A view helper that renders is not void because a controller includes it
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/controllers/users_controller.rb
+
+```ruby
+class UsersController < ActionController::Base
+  include SortingHelper
+  include PlainHelper
+
+  def listing = plain("/users")
+end
+```
+
+```ruby
+module ButtonHelper
+  def link_button_to(name = nil, href = nil)
+    render Thing.new(href: href) do
+      name
+    end
+  end
+end
+
+module SortingHelper
+  include ButtonHelper
+
+  def sort_direction_button(url)
+    link_button_to nil, url
+  end
+end
+
+module PlainHelper
+  def plain(url) = render(Thing.new(url))
+end
+```
+
+### result
+
+```rbs
+module ButtonHelper
+  def link_button_to: (?nil name, ?nil href) -> untyped
+end
+
+module PlainHelper
+  def plain: (String url) -> untyped
+end
+
+module SortingHelper
+  include ButtonHelper
+
+  def sort_direction_button: (untyped url) -> untyped
+end
+```
+
+## A controller reads the render of a view helper it includes as void
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/helpers/plain_helper.rb
+
+```ruby
+module PlainHelper
+  def plain(url) = render(Thing.new(url))
+end
+```
+
+```ruby
+class UsersController < ActionController::Base
+  include PlainHelper
+
+  def listing = plain("/users")
+end
+```
+
+### result
+
+```rbs
+class UsersController < ActionController::Base
+  include PlainHelper
+
+  def listing: -> void
+end
+```
+
+## A controller concern that renders stays void
+
+```yaml
+rails_version: 7.1.0
+```
+
+### update
+
+### file: app/controllers/users_controller.rb
+
+```ruby
+class UsersController < ActionController::Base
+  include Denying
+end
+```
+
+```ruby
+module Denying
+  def deny = render(plain: "no")
+
+  def deny_twice = deny
+end
+```
+
+### result
+
+```rbs
+module Denying
+  def deny: -> void
+  def deny_twice: -> void
+end
+```

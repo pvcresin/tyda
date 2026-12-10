@@ -112,7 +112,8 @@ impl Plugin for ActionController {
 
 pub(super) fn is_controller_context(engine: &PluginCx<'_, '_>, class_name: &str) -> bool {
     engine.is_action_controller_class(class_name)
-        || (class_name.ends_with("Helper") && engine.rails_feature_enabled())
+        || (crate::rails::view_helpers::is_view_helper(class_name)
+            && engine.rails_feature_enabled())
         || engine.class_or_ancestors_include_module(class_name, "ActionController::Helpers")
 }
 

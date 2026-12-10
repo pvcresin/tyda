@@ -204,6 +204,35 @@ impl RecordKey {
 }
 
 impl Type {
+    /// The method name of the call that stands for `self.class` on an instance of a module.
+    /// No class defines it, so only the passes that know the classes mixing the module in
+    /// answer the call.
+    pub(crate) const MODULE_SELF_CLASS: &'static str = "__tyda_module_self_class__";
+
+    /// `self.class` in an instance method of `module`: the class of the object running the
+    /// method, which is some class that mixes the module in.
+    pub(crate) fn module_self_class(module: Sym) -> Type {
+        Type::ReceiverMethodRef(
+            Box::new(Type::Class(module)),
+            Sym::new(Self::MODULE_SELF_CLASS),
+        )
+    }
+
+    /// The module, when this is `Type::module_self_class` of one.
+    pub(crate) fn module_self_class_owner(&self) -> Option<Sym> {
+        match self {
+            Type::ReceiverMethodRef(receiver, method)
+                if method.as_str() == Self::MODULE_SELF_CLASS =>
+            {
+                match receiver.as_ref() {
+                    Type::Class(module) => Some(*module),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn proc(
         params: Vec<Type>,
         return_type: Type,
@@ -2712,6 +2741,20 @@ mod tests {
             wrapped.with_safe_navigation_receiver(&Type::String),
             Type::Tuple(vec![Type::String, (**inner).clone()])
         );
+    }
+
+    #[test]
+    fn module_self_class_names_its_module_and_no_other_call_does() {
+        let module = Sym::new("Tabled");
+        assert_eq!(
+            Type::module_self_class(module).module_self_class_owner(),
+            Some(module)
+        );
+        let class_call = Type::ReceiverMethodRef(Box::new(Type::Class(module)), Sym::new("class"));
+        assert_eq!(class_call.module_self_class_owner(), None);
+        let chained =
+            Type::ReceiverMethodRef(Box::new(Type::module_self_class(module)), Sym::new("name"));
+        assert_eq!(chained.module_self_class_owner(), None);
     }
 
     #[test]

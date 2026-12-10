@@ -1051,7 +1051,10 @@ impl<'a> InferenceEngine<'a> {
                 .all(|param| match param.kind {
                     ParamKind::Optional | ParamKind::KeywordOptional => {
                         param.default_type.as_ref().is_some_and(|ty| {
-                            has_bare_super_default || !Self::type_needs_backward_propagation(ty)
+                            has_bare_super_default
+                                || !Self::type_needs_backward_propagation(ty)
+                                // The class of a module's `self` is as known as a default gets.
+                                || ty.module_self_class_owner().is_some()
                         })
                     }
                     ParamKind::Rest | ParamKind::DoubleRest | ParamKind::Block => {

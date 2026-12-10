@@ -848,3 +848,53 @@ module Paginated
   def page_params: -> ActionController::Parameters
 end
 ```
+
+## A concern class method answers a call on self.class with its arguments
+
+### update
+
+```ruby
+module Stateful
+  extend ActiveSupport::Concern
+
+  class_methods do
+    def states = { open: 1, closed: 2 }
+    def label_for(value) = [value]
+  end
+
+  def state_id = self.class.states[:open]
+  def state_name = self.class.states.key(2)
+  def label = self.class.label_for(:open)
+  def table = self.class.table
+end
+
+class Ticket
+  include Stateful
+
+  def self.table = :tickets
+
+  def t = table
+end
+```
+
+### result
+
+```rbs
+module Stateful
+  extend ActiveSupport::Concern
+
+  def self.states: -> { open: 1, closed: 2 }
+  def self.label_for: [V] (V value) -> [V]
+  def state_id: -> 1
+  def state_name: -> :closed
+  def label: -> [:open]
+  def table: -> :tickets
+end
+
+class Ticket
+  include Stateful
+
+  def self.table: -> :tickets
+  def t: -> :tickets
+end
+```

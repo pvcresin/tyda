@@ -312,6 +312,8 @@ impl<'a> InferenceEngine<'a> {
         if self.replaying_method_body
             || self.active_method_body.is_none()
             || (Self::is_concrete(result) && !Self::type_contains_untyped(result))
+            // A replay reads the class of a module's `self` no better than the first pass.
+            || TypeRegistry::type_waits_on_module_self_class(receiver_type)
         {
             return;
         }

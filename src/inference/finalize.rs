@@ -7,6 +7,10 @@ impl<'a> InferenceEngine<'a> {
         self.registry.build_subclass_index();
     }
 
+    pub fn ensure_subclass_index(&mut self) {
+        self.registry.ensure_subclass_index();
+    }
+
     pub fn finalize_pending_scoped_type_refs(&mut self) {
         self.registry.finalize_pending_scoped_type_refs();
     }

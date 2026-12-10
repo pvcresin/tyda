@@ -198,6 +198,7 @@ impl TypeRegistry {
         self.has_source_numeric_case_equality_override |=
             rbs_registry.has_source_numeric_case_equality_override;
         self.has_source_block_given_override |= rbs_registry.has_source_block_given_override;
+        self.rails_view_helpers |= rbs_registry.rails_view_helpers;
         self.carry_source_namespaces(rbs_registry);
         self.void_when_unknown_returns
             .extend(rbs_registry.void_when_unknown_returns.iter().copied());
@@ -304,6 +305,7 @@ impl TypeRegistry {
         self.has_source_numeric_case_equality_override |=
             rbs_registry.has_source_numeric_case_equality_override;
         self.has_source_block_given_override |= rbs_registry.has_source_block_given_override;
+        self.rails_view_helpers |= rbs_registry.rails_view_helpers;
         self.carry_source_namespaces(rbs_registry);
         self.carry_abstract_method_facts(rbs_registry);
         for (alias_name, ty) in &rbs_registry.tail().type_aliases {

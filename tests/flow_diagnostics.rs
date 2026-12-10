@@ -2554,6 +2554,30 @@ fn nil_guarded_self_readers_match_with_and_without_explicit_self() {
     }
 }
 
+#[test]
+fn call_on_self_class_in_a_module_checks_its_arguments_and_not_the_module() {
+    let source = r#"
+module Queued
+  def requeue
+    job = nil
+    self.class.perform_in(job.id)
+  end
+end
+"#;
+    for compact in [false, true] {
+        let messages: Vec<String> = diagnostics(source, compact)
+            .into_iter()
+            .filter(|diagnostic| diagnostic.code == "missing_method")
+            .map(|diagnostic| diagnostic.message)
+            .collect();
+        assert_eq!(
+            messages,
+            ["Method `id` not found for `NilClass`"],
+            "compact: {compact}"
+        );
+    }
+}
+
 fn codes_in(source: &str, compact: bool) -> Vec<(u32, &'static str)> {
     diagnostics(source, compact)
         .into_iter()

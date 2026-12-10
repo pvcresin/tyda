@@ -698,6 +698,19 @@ impl<'a> InferenceEngine<'a> {
             }
         }
 
+        // A module's method runs on an object of a class that mixes the module in, which is
+        // known only once every file is read.
+        if matches!(receiver, Node::SelfNode { .. })
+            && let Type::Class(module) = receiver_type
+            && self
+                .registry
+                .class_data_for(module.as_str())
+                .is_some_and(|data| data.is_module)
+        {
+            self.ensure_class_available("Class");
+            return Some(Type::module_self_class(*module));
+        }
+
         if let Some(class_name) = Self::static_type_to_class_name(receiver_type) {
             return Some(Type::Singleton(Sym::new(class_name)));
         }
