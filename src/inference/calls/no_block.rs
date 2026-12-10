@@ -212,6 +212,43 @@ impl<'a> InferenceEngine<'a> {
 
     /// A private Kernel instance method, such as a `def self?.x` module function, cannot be
     /// reached through an explicit receiver.
+    /// Whether `module` defines `method_name` as a class method of every class that includes
+    /// it.
+    pub(in crate::inference) fn module_brings_class_method(
+        &mut self,
+        module: Sym,
+        method_name: &str,
+    ) -> bool {
+        self.ensure_class_available(module.as_str());
+        self.registry
+            .module_brings_class_method(module.as_str(), method_name)
+    }
+
+    /// Whether every class object answers `method_name` alike: `Class` or an ancestor declares
+    /// it as a method an explicit receiver can call, with a type that does not name the
+    /// receiver.
+    pub(in crate::inference) fn class_object_answers(&mut self, method_name: &str) -> bool {
+        self.ensure_class_available("Class");
+        let Some((owner, owner_is_singleton)) = self
+            .registry
+            .resolve_method_call_owners("Class", method_name, false)
+            .into_iter()
+            .next()
+        else {
+            return false;
+        };
+        if self
+            .registry
+            .method_visibility(&owner, method_name, owner_is_singleton)
+            == Some(Visibility::Private)
+        {
+            return false;
+        }
+        self.registry
+            .lookup_method_return_type_with_hint("Class", method_name, false)
+            .is_some_and(|ret| !TypeRegistry::type_names_its_receiver_or_nothing(&ret))
+    }
+
     pub(in crate::inference) fn is_private_kernel_method(&self, method_name: &str) -> bool {
         self.registry
             .method_visibility("Kernel", method_name, false)

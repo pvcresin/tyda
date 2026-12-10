@@ -257,6 +257,9 @@ fn write_symbolic(ty: &Type, out: &mut String) {
             write_symbolic(block, out);
             out.push_str(" }");
         }
+        Type::ReceiverMethodRef(..) if ty.module_self_class_owner().is_some() => {
+            out.push_str("<self.class>");
+        }
         Type::ReceiverMethodRef(receiver, method) => {
             out.push('<');
             write_symbolic(receiver, out);
@@ -535,6 +538,8 @@ impl Emitter<'_> {
                 self.collect_refs(owner, singleton, call, refs);
                 self.collect_refs(owner, singleton, block, refs);
             }
+            // The class of the object running a module's method is no declaration.
+            Type::ReceiverMethodRef(..) if ty.module_self_class_owner().is_some() => {}
             Type::ReceiverMethodRef(receiver, method) => {
                 self.collect_call_refs(owner, singleton, receiver, method.as_str(), refs);
                 self.collect_refs(owner, singleton, receiver, refs);

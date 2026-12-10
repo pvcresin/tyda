@@ -3761,6 +3761,9 @@ fn build_engine_from_parse<'a>(
             engine.preload_receiver_reference_types();
             timings.receiver_reference_preload = receiver_reference_preload_started.elapsed();
 
+            // The classes loaded for the passes above dropped the index that says which
+            // classes mix a module in.
+            engine.ensure_subclass_index();
             engine.settle_abstract_self_call_returns();
             engine.apply_void_when_unknown_returns();
         }
