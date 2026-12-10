@@ -355,9 +355,16 @@ block 引数は形によらず必ず束縛する（`bind_call_block_params`）�
 yield された型を受け取り、yield に現れない keyword 引数は既定値の型、`**opts` は `Hash[Symbol, untyped]`、`&blk` は `untyped` になる。
 yield の内容が不明な block は 2 通りに分ける。受け手がまだ分からない block では、すべての引数を `untyped`、`*rest` を
 `Array[untyped]` とする（`bind_unknown_block_params`）。受け手が分かった後の walk が本当の型を束縛するので、この walk は引数の
-証拠を残さない。受け手のない呼び出しで定義も見つからない block では、分からない値が 1 つ渡されたと見て block の規則で分解する
-（`bind_block_params_to_unknown_value`）。複数の引数はその値の各位置への参照になり、渡した先の引数は他の呼び出しの型に
-狭まらず `untyped` のまま残る。`*rest` は値の数も分からないので `Array[untyped]` とする。
+証拠を残さない。定義を待つ block（受け手のない呼び出しで yield が分からないもの、受け手の class 名は分かるがそのメソッドの定義が
+まだ見えないもの）では、引数を「その呼び出しが block に与える値」への遅延参照 `Type::BlockYieldRef` として束縛する
+（`bind_block_params_to_yield`）。引数が 1 つなら最初の yield 値、それ以外は yield 値を block の規則で分解した各位置への参照になる。
+`*rest` は値の数も分からないので `Array[untyped]` とする。この参照は統合後の registry が定義側の yield
+（`source_method_yield_types`。block を渡す先の yield も辿る）から解決するので、CLI のファイル単位推論でも別ファイルのメソッドの
+block 引数に型が付き、block 内の代入や呼び出しの引数にも届く。答える定義がない参照は、走査が `untyped` を束縛した場合と同じに読む
+（`without_unanswered_block_yields`）。受け手のない呼び出しでは各位置への参照が残り、渡した先の引数は他の呼び出しの型に狭まらず
+`untyped` のまま残る。受け手のある呼び出しでは引数の証拠にならない。この読み替えを正確にするため、参照を含む引数の call site は
+要約にまとめない。block の値を返す呼び出し（`def use = Helper.run { ... }`）の戻り値は、定義が別ファイルにある呼び出しとして記録し、
+統合後の本体の再推論（`replay_param_dependent_bodies`）で型を付ける。再推論は workspace から class と一緒に block の契約も読み込む。
 `&block` で受けた block を receiver 付きの呼び出しへそのまま渡すメソッド（`File.open(path, &block)`）は、渡した先が block に
 与える値を yield したものとして扱う（本体の事前走査の `forwarded_block_yield_types`）。渡した先の block の型は、literal の
 block と同じ規則（RBS の block シグネチャ、組み込みの反復規則、ソースのメソッドの yield）で求める。渡すだけでは block は

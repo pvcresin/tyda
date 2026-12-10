@@ -394,6 +394,20 @@ impl<'a> InferenceEngine<'a> {
                             }
                         }
                     }
+                } else if let Some(params_node) = block.parameters()
+                    && let Some(call) = self.block_call_waiting_for_definition(
+                        class_name,
+                        &receiver_type,
+                        method_name.as_ref(),
+                    )
+                {
+                    self.bind_block_params_to_yield(
+                        class_name,
+                        &params_node,
+                        call,
+                        parse_result,
+                        &mut block_scope,
+                    );
                 } else {
                     for (name, _, _) in &named_requireds {
                         block_scope.set(name, Type::Untyped);
@@ -428,12 +442,25 @@ impl<'a> InferenceEngine<'a> {
                     );
                 }
             } else if let Some(params_node) = block.parameters() {
-                self.bind_unknown_block_params(
+                match self.block_call_waiting_for_definition(
                     class_name,
-                    &params_node,
-                    parse_result,
-                    &mut block_scope,
-                );
+                    &receiver_type,
+                    method_name.as_ref(),
+                ) {
+                    Some(call) => self.bind_block_params_to_yield(
+                        class_name,
+                        &params_node,
+                        call,
+                        parse_result,
+                        &mut block_scope,
+                    ),
+                    None => self.bind_unknown_block_params(
+                        class_name,
+                        &params_node,
+                        parse_result,
+                        &mut block_scope,
+                    ),
+                }
             }
         } else if let Some(params_node) = block.parameters()
             && let Some((owner_class, method_is_singleton)) =
@@ -482,9 +509,11 @@ impl<'a> InferenceEngine<'a> {
                 )
             };
             if let Some(params_node) = block.parameters() {
-                self.bind_block_params_to_unknown_value(
+                let call = Self::self_block_call_reference(class_name, &method_name, scope);
+                self.bind_block_params_to_yield(
                     class_name,
                     &params_node,
+                    call,
                     parse_result,
                     &mut block_scope,
                 );

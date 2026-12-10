@@ -63,6 +63,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _) => Self::hover_type_has_untyped_part(subject),
             _ => Self::type_contains_untyped(ty),

@@ -9330,20 +9330,91 @@ fn known_issue_optional_parameter_drops_an_unknown_argument() {
     );
 }
 
-// Known issue: a block given to a method that another file defines gets `untyped` parameters,
-// also when that method only yields. `User#use` should return `Integer`, as it does when both
-// classes are in one file.
+// The CLI infers each file apart, so a block of a method that another file defines is typed
+// from that definition after the files are merged.
 #[test]
-fn known_issue_block_of_a_method_from_another_file_gets_untyped_parameters() {
+fn block_of_a_method_from_another_file_takes_its_yields() {
     let dir = tempfile::tempdir().expect("failed to create tempdir");
     fs::write(
         dir.path().join("helper.rb"),
-        "class Helper\n  def self.run\n    yield 1.5\n  end\nend\n",
+        concat!(
+            "class Helper\n",
+            "  def self.run\n    yield 1.5\n  end\n",
+            "  def self.pair\n    yield \"k\", 1\n  end\n",
+            "end\n",
+            "class Base\n",
+            "  def walk\n    yield \"k\", 1\n  end\n",
+            "end\n",
+        ),
     )
     .expect("failed to write source");
     fs::write(
         dir.path().join("user.rb"),
-        "class User\n  def use = Helper.run { |value| value.round }\nend\n",
+        concat!(
+            "class User\n",
+            "  def use = Helper.run { |value| value.round }\n",
+            "  def pass = Helper.run { |value| sink(value) }\n",
+            "  def sink(x) = nil\n",
+            "  def store = Helper.run { |value| @stored = value }\n",
+            "  def stored = @stored\n",
+            "  def count = Helper.pair { |key, count| note(key); count }\n",
+            "  def note(text) = nil\n",
+            "  def unknown = Helper.missing { |value| drop(value) }\n",
+            "  def drop(x) = nil\n",
+            "  def other = drop(:a)\n",
+            "end\n",
+            "class Child < Base\n",
+            "  def key = walk { |key, _count| label(key) }\n",
+            "  def label(text) = text\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in [
+        "  def self.run: [R] { (Float) -> R } -> R\n",
+        "  def use: -> Integer\n",
+        "  def sink: (Float x) -> nil\n",
+        "  def store: -> Float\n",
+        "  def stored: -> Float\n",
+        "  def count: -> 1\n",
+        "  def note: (String text) -> nil\n",
+        // No definition answers `Helper.missing`, so its block adds no evidence.
+        "  def unknown: -> untyped\n",
+        "  def drop: (Symbol x) -> nil\n",
+        // A call without a receiver reads the definition its class inherits.
+        "  def key: -> \"k\"\n",
+        "  def label: [T] (T text) -> T\n",
+    ] {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
+}
+
+// Known issue: a block of an inherited method from another file that yields its own argument
+// gets an `untyped` parameter, because the reference to the block value keeps no call
+// arguments. `Child#given` should return `Integer`, as it does when both classes are in one
+// file. A call with a receiver gets its return from the replay of the body.
+#[test]
+fn known_issue_block_of_a_method_from_another_file_misses_yielded_arguments() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("base.rb"),
+        "class Base\n  def with(value)\n    yield value\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("child.rb"),
+        concat!(
+            "class Child < Base\n",
+            "  def given = with(1) { |value| value + 1 }\n",
+            "  def outside = Base.new.with(1) { |value| value + 1 }\n",
+            "end\n",
+        ),
     )
     .expect("failed to write source");
     let output = tyda_bin()
@@ -9353,12 +9424,70 @@ fn known_issue_block_of_a_method_from_another_file_gets_untyped_parameters() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("  def self.run: [R] { (Float) -> R } -> R\n"),
-        "{stdout}"
+        stdout.contains("  def given: -> untyped\n"),
+        "known issue fixed; drop this check and assert `def given: -> Integer`: {stdout}"
     );
+    assert!(stdout.contains("  def outside: -> Integer\n"), "{stdout}");
+}
+
+// Known issue: a call with arguments on a block value from another file stays unknown,
+// because the reference to the call keeps no arguments. `User#keep` should take
+// `Array[String]`, as it does when both classes are in one file.
+#[test]
+fn known_issue_block_value_call_with_arguments_from_another_file_is_untyped() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("helper.rb"),
+        "class Helper\n  def self.run\n    yield \"a,b\"\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("user.rb"),
+        concat!(
+            "class User\n",
+            "  def use = Helper.run { |line| keep(line.split(\",\")) }\n",
+            "  def keep(parts) = nil\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("  def use: -> untyped\n"),
-        "known issue fixed; drop this check and assert `def use: -> Integer`: {stdout}"
+        stdout.contains("  def keep: (untyped parts) -> nil\n"),
+        "known issue fixed; drop this check and assert `Array[String] parts`: {stdout}"
+    );
+}
+
+// Known issue: a call with a block on a class whose method another file defines returns the
+// receiver when the method has the name of an `Enumerable` method. `Reader#run` should
+// return `Integer`, as it does when both classes are in one file.
+#[test]
+fn known_issue_block_call_named_like_enumerable_returns_the_receiver() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("source.rb"),
+        "class Source\n  def each_entry\n    yield 1\n  end\nend\n",
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("reader.rb"),
+        "class Reader\n  def run = Source.new.each_entry { |value| value + 1 }\nend\n",
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("  def run: -> Source\n"),
+        "known issue fixed; drop this check and assert `def run: -> Integer`: {stdout}"
     );
 }
 

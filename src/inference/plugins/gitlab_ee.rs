@@ -97,9 +97,10 @@ pub(in crate::inference) fn synthetic_method_return(
             method_name,
         );
         return match on_settings {
-            Type::ReceiverMethodRef(..) | Type::MethodReturnRef(..) | Type::BlockCallRef(..) => {
-                Some(Type::Untyped)
-            }
+            Type::ReceiverMethodRef(..)
+            | Type::MethodReturnRef(..)
+            | Type::BlockYieldRef(..)
+            | Type::BlockCallRef(..) => Some(Type::Untyped),
             other => Some(other),
         };
     }

@@ -129,8 +129,11 @@ impl<'a> InferenceEngine<'a> {
             .chain(&includer_sites)
             .filter_map(|site| site.block.as_ref())
             .map(|block| block.return_type.clone())
+            // A block value that waits for a definition is not known in this walk.
             .filter(|return_type| {
-                *return_type != Type::BlockReturnRef && !return_type.is_unknown_call_result()
+                *return_type != Type::BlockReturnRef
+                    && !return_type.is_unknown_call_result()
+                    && !return_type.contains_block_yield_ref()
             })
             .collect();
         if returns.is_empty() {

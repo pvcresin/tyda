@@ -130,6 +130,57 @@ class Pairs
 end
 ```
 
+## A block of a method defined later takes what that method yields
+
+### update
+
+```ruby
+class User
+  def use = Helper.run { |value| value.round }
+  def pass = Helper.run { |value| sink(value) }
+  def sink(x) = nil
+  def store = Helper.run { |value| @stored = value }
+  def stored = @stored
+  def count = Helper.pair { |key, count| note(key); count }
+  def note(text) = nil
+  def unknown = Helper.missing { |value| drop(value) }
+  def drop(x) = nil
+  def other = drop(:a)
+end
+
+class Helper
+  def self.run
+    yield 1.5
+  end
+
+  def self.pair
+    yield "k", 1
+  end
+end
+```
+
+### result
+
+```rbs
+class Helper
+  def self.run: [R] { (Float) -> R } -> R
+  def self.pair: [R] { (String, Integer) -> R } -> R
+end
+
+class User
+  def use: -> Integer
+  def pass: -> nil
+  def sink: (Float x) -> nil
+  def store: -> Float
+  def stored: -> Float
+  def count: -> 1
+  def note: (String text) -> nil
+  def unknown: -> untyped
+  def drop: (Symbol x) -> nil
+  def other: -> nil
+end
+```
+
 ## A block parameter of an unknown method keeps the parameter it is passed to `untyped`
 
 ### update

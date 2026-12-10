@@ -2728,6 +2728,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::KeywordParamRef(_)
                 | Type::IvarRef(_)
                 | Type::MethodReturnRef(_, _)
+                | Type::BlockYieldRef(..)
                 | Type::BlockCallRef(..)
                 | Type::ReceiverMethodRef(_, _)
                 | Type::DeferredSafeNavigation(_, _)
@@ -5195,6 +5196,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(..)
             | Type::PatternRestRef(..)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::SplatRef(..) => false,

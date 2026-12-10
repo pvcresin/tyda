@@ -23,6 +23,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::SplatRef(subject) => Self::type_contains_call_site_param_ref(subject),
             Type::PatternKeyRef(subject, _) | Type::PatternKeyRestRef(subject, _) => {
                 Self::type_contains_call_site_param_ref(subject)

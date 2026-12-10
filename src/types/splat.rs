@@ -171,6 +171,7 @@ impl Type {
             | Type::PatternIndexRef(..)
             | Type::PatternRestRef(_)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..)
             | Type::TruthyProjection(_)

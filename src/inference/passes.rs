@@ -242,12 +242,12 @@ impl<'a> InferenceEngine<'a> {
                         .collect();
                     let resolved_call_site_refs: Vec<&CallSite> =
                         resolved_call_sites.iter().collect();
-                    Self::resolve_param_types_from_grouped_call_sites(
+                    self.resolve_param_types_from_grouped_call_sites(
                         &method.param_infos,
                         &resolved_call_site_refs,
                     )
                 } else {
-                    Self::resolve_param_types_from_grouped_call_sites(
+                    self.resolve_param_types_from_grouped_call_sites(
                         &method.param_infos,
                         &method_call_sites,
                     )
@@ -1884,6 +1884,7 @@ impl<'a> InferenceEngine<'a> {
     }
 
     pub(super) fn resolve_param_types_from_grouped_call_sites(
+        &self,
         param_infos: &[ParamInfo],
         call_sites: &[&CallSite],
     ) -> Vec<Type> {
@@ -1898,7 +1899,8 @@ impl<'a> InferenceEngine<'a> {
             .count();
         let mut param_types: Vec<Vec<Type>> = vec![Vec::new(); param_count];
         for site in call_sites {
-            TypeRegistry::merge_call_site_positional_types(&mut param_types, site, param_infos);
+            self.registry
+                .merge_call_site_positional_types(&mut param_types, site, param_infos);
         }
 
         param_types
@@ -2015,10 +2017,17 @@ impl<'a> InferenceEngine<'a> {
                     projected.unwrap_or(Type::Bot)
                 }
             }
+            Type::BlockYieldRef(call, spread) => {
+                Type::block_yield_with_receiver(call, *spread, |receiver| {
+                    Self::substitute_param_refs_with_keywords(receiver, param_types, keyword_types)
+                })
+            }
             Type::PatternIndexRef(subject, index) => {
                 let resolved_subject =
                     Self::substitute_param_refs_with_keywords(subject, param_types, keyword_types);
-                if Self::type_contains_param_ref(&resolved_subject) {
+                if Self::type_contains_param_ref(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternIndexRef(Box::new(resolved_subject), *index)
                 } else {
                     Self::resolve_pattern_index_ref(&resolved_subject, *index)
@@ -2027,7 +2036,9 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternRestRef(subject) => {
                 let resolved_subject =
                     Self::substitute_param_refs_with_keywords(subject, param_types, keyword_types);
-                if Self::type_contains_param_ref(&resolved_subject) {
+                if Self::type_contains_param_ref(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternRestRef(Box::new(resolved_subject))
                 } else {
                     Self::resolve_pattern_rest_ref(&resolved_subject)
@@ -2039,7 +2050,9 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternKeyRef(subject, key) => {
                 let resolved_subject =
                     Self::substitute_param_refs_with_keywords(subject, param_types, keyword_types);
-                if Self::type_contains_param_ref(&resolved_subject) {
+                if Self::type_contains_param_ref(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternKeyRef(Box::new(resolved_subject), key.clone())
                 } else {
                     Self::resolve_pattern_key_ref(&resolved_subject, key)
@@ -2048,7 +2061,9 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternKeyRestRef(subject, matched_keys) => {
                 let resolved_subject =
                     Self::substitute_param_refs_with_keywords(subject, param_types, keyword_types);
-                if Self::type_contains_param_ref(&resolved_subject) {
+                if Self::type_contains_param_ref(&resolved_subject)
+                    || matches!(resolved_subject, Type::BlockYieldRef(..))
+                {
                     Type::PatternKeyRestRef(Box::new(resolved_subject), matched_keys.clone())
                 } else {
                     Self::resolve_pattern_key_rest_ref(&resolved_subject, matched_keys)

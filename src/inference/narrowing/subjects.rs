@@ -356,6 +356,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::KeywordParamRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(_, _)
+            | Type::BlockYieldRef(..)
             | Type::BlockCallRef(..)
             | Type::BlockReturnRef
             | Type::ReceiverMethodRef(_, _)

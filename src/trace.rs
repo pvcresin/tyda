@@ -172,6 +172,7 @@ fn has_ref(ty: &Type) -> bool {
         | Type::PatternIndexRef(inner, _)
         | Type::PatternRestRef(inner)
         | Type::PatternTrailingRef(inner, _)
+        | Type::BlockYieldRef(inner, _)
         | Type::PatternKeyRef(inner, _)
         | Type::PatternKeyRestRef(inner, _) => has_ref(inner),
         Type::Hash(key, value) => [key, value].into_iter().flatten().any(|ty| has_ref(ty)),
@@ -280,6 +281,7 @@ fn write_symbolic(ty: &Type, out: &mut String) {
         Type::PatternTrailingRef(subject, index) => {
             pattern(subject, &format!("-{}", index + 1), out)
         }
+        Type::BlockYieldRef(call, _) => projection("block of", call, out),
         Type::PatternKeyRef(subject, key) => {
             let key = match key.as_ref() {
                 RecordKey::Symbol(name) => format!(":{name}"),
@@ -560,6 +562,7 @@ impl Emitter<'_> {
             | Type::PatternIndexRef(inner, _)
             | Type::PatternRestRef(inner)
             | Type::PatternTrailingRef(inner, _)
+            | Type::BlockYieldRef(inner, _)
             | Type::PatternKeyRef(inner, _)
             | Type::PatternKeyRestRef(inner, _) => self.collect_refs(owner, singleton, inner, refs),
             Type::Hash(key, value) => {

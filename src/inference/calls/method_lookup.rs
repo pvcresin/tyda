@@ -212,6 +212,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::PatternKeyRef(_, _)
             | Type::PatternRestRef(_)
             | Type::PatternTrailingRef(_, _)
+            | Type::BlockYieldRef(_, _)
             | Type::PatternKeyRestRef(_, _)
             | Type::SplatRef(_) => {
                 return Type::ReceiverMethodRef(

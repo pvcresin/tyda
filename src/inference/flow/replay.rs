@@ -45,6 +45,8 @@ impl<'a> InferenceEngine<'a> {
             .is_some_and(ClassData::has_type_substance)
         {
             self.registry.merge_rbs_class_from(workspace, class_name);
+            self.registry
+                .copy_class_block_meta_from(workspace, class_name);
             self.class_loads += 1;
         }
     }
@@ -768,7 +770,7 @@ impl<'a> InferenceEngine<'a> {
                         && site.method_is_singleton == is_singleton
                 })
                 .collect();
-            Self::resolve_param_types_from_grouped_call_sites(
+            self.resolve_param_types_from_grouped_call_sites(
                 &method_info.param_infos,
                 &method_call_sites,
             )
@@ -963,7 +965,7 @@ impl<'a> InferenceEngine<'a> {
                 })
                 .collect();
             (
-                Self::resolve_param_types_from_grouped_call_sites(
+                self.resolve_param_types_from_grouped_call_sites(
                     &method_info.param_infos,
                     &method_call_sites,
                 ),
@@ -1482,6 +1484,7 @@ impl<'a> InferenceEngine<'a> {
             | Type::GlobalVariableRef(_)
             | Type::IvarRef(_)
             | Type::MethodReturnRef(..)
+            | Type::BlockYieldRef(..)
             | Type::BlockCallRef(..)
             | Type::SplatRef(_) => None,
             other => Some(other.clone()),
@@ -1508,6 +1511,7 @@ impl<'a> InferenceEngine<'a> {
                     | Type::PatternIndexRef(..)
                     | Type::PatternRestRef(..)
                     | Type::PatternTrailingRef(..)
+                    | Type::BlockYieldRef(..)
                     | Type::PatternKeyRef(..)
                     | Type::PatternKeyRestRef(..)
             )
@@ -1634,6 +1638,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
             | Type::PatternTrailingRef(subject, _)
+            | Type::BlockYieldRef(subject, _)
             | Type::PatternKeyRef(subject, _)
             | Type::PatternKeyRestRef(subject, _)
             | Type::SplatRef(subject) => {
@@ -1666,6 +1671,7 @@ impl<'a> InferenceEngine<'a> {
             Type::PatternIndexRef(..)
             | Type::PatternRestRef(..)
             | Type::PatternTrailingRef(..)
+            | Type::BlockYieldRef(..)
             | Type::PatternKeyRef(..)
             | Type::PatternKeyRestRef(..) => true,
             Type::Union(parts) | Type::Intersection(parts) => {

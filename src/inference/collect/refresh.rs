@@ -882,7 +882,7 @@ impl<'a> InferenceEngine<'a> {
             .collect();
         let site_refs: Vec<&CallSite> = call_sites.iter().collect();
         let supplied =
-            Self::resolve_param_types_from_grouped_call_sites(&method.param_infos, &site_refs);
+            self.resolve_param_types_from_grouped_call_sites(&method.param_infos, &site_refs);
         let supplied_keyword = |name: &str| -> Option<Type> {
             let types: Vec<Type> = call_sites
                 .iter()

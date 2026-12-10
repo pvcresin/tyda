@@ -349,34 +349,50 @@ impl<'a> InferenceEngine<'a> {
         );
     }
 
-    /// Binds the parameters of a block given to a method that no receiver and no definition
-    /// tells about. The walk takes one unknown value and destructures it by the block rules,
-    /// so a position beside others is a reference into that value: a parameter that receives
-    /// it stays unknown instead of taking the type of its other arguments. A `*rest` is an
-    /// array of any length, because the number of yielded values is unknown too.
-    pub(in crate::inference) fn bind_block_params_to_unknown_value(
+    /// Binds the parameters of a block to what `call` gives it. No definition seen so far
+    /// answers that call, so each parameter is a reference that the definition answers once
+    /// it is known. A block with one plain parameter gets the first yielded value; any other
+    /// block destructures the yielded values by the block rules. A `*rest` is an array of
+    /// any length.
+    pub(in crate::inference) fn bind_block_params_to_yield(
         &mut self,
         class_name: &str,
         params_node: &Node<'_>,
+        call: Type,
         parse_result: &ParseResult<'_>,
         scope: &mut Scope,
     ) {
         if let Some(numbered) = params_node.as_numbered_parameters_node() {
             let count = numbered.maximum() as usize;
+            let yielded = Type::BlockYieldRef(Box::new(call), count > 1);
             for index in 0..count {
                 let ty = if count == 1 {
-                    Type::Untyped
+                    yielded.clone()
                 } else {
-                    Type::PatternIndexRef(Box::new(Type::Untyped), index)
+                    Type::PatternIndexRef(Box::new(yielded.clone()), index)
                 };
                 scope.set(&format!("_{}", index + 1), ty);
             }
             return;
         }
+        let takes_one = params_node.as_it_parameters_node().is_some()
+            || params_node
+                .as_block_parameters_node()
+                .and_then(|block_params| block_params.parameters())
+                .is_some_and(|params| {
+                    let mut requireds = params.requireds().iter();
+                    matches!(requireds.next(), Some(Node::RequiredParameterNode { .. }))
+                        && requireds.next().is_none()
+                        && params.optionals().iter().next().is_none()
+                        && params.rest().is_none()
+                        && params.posts().iter().next().is_none()
+                        && params.keywords().iter().next().is_none()
+                        && params.keyword_rest().is_none()
+                });
         self.bind_call_block_params(
             class_name,
             params_node,
-            &[Type::Untyped],
+            &[Type::BlockYieldRef(Box::new(call), !takes_one)],
             Some(&RbsBlockKeywordParamTypes {
                 named: HashMap::new(),
                 rest: Some(Type::Untyped),
@@ -391,6 +407,59 @@ impl<'a> InferenceEngine<'a> {
         {
             Self::assign_block_param_target(&rest, Type::Array(None), scope);
         }
+    }
+
+    /// The reference a call without a receiver leaves for its definition, as the call's own
+    /// value does.
+    pub(in crate::inference) fn self_block_call_reference(
+        class_name: &str,
+        method_name: &str,
+        scope: &Scope,
+    ) -> Type {
+        let method = Sym::new(method_name);
+        match &scope.self_override {
+            Some(self_type) => Type::ReceiverMethodRef(Box::new(self_type.clone()), method),
+            None if scope.singleton_dispatch => {
+                Type::ReceiverMethodRef(Box::new(Type::Singleton(Sym::new(class_name))), method)
+            }
+            None => Type::MethodReturnRef(Sym::new(class_name), method),
+        }
+    }
+
+    /// The call whose definition a block's parameters wait on: a method of a class known by
+    /// name that no definition seen so far answers, so another file may define it.
+    pub(in crate::inference) fn block_call_waiting_for_definition(
+        &mut self,
+        class_name: &str,
+        receiver_type: &Type,
+        method_name: &str,
+    ) -> Option<Type> {
+        let receiver = self.try_resolve_receiver_inline(class_name, receiver_type);
+        self.call_waits_for_definition(&receiver, method_name)
+            .then(|| Type::ReceiverMethodRef(Box::new(receiver), Sym::new(method_name)))
+    }
+
+    /// Whether the receiver's class is known by name and no definition seen so far has the
+    /// method.
+    pub(in crate::inference) fn call_waits_for_definition(
+        &mut self,
+        receiver: &Type,
+        method_name: &str,
+    ) -> bool {
+        if !Self::is_concrete(receiver) {
+            return false;
+        }
+        let Some(class_name) = self.type_to_class_name(receiver) else {
+            return false;
+        };
+        self.ensure_class_available(&class_name);
+        self.registry
+            .resolve_method_call_owners(
+                &class_name,
+                method_name,
+                matches!(receiver, Type::Singleton(_)),
+            )
+            .is_empty()
     }
 
     fn bind_unknown_block_param_target(target: &Node<'_>, scope: &mut Scope) {
@@ -666,6 +735,7 @@ impl<'a> InferenceEngine<'a> {
                 | Type::PatternIndexRef(_, _)
                 | Type::PatternRestRef(_)
                 | Type::PatternTrailingRef(_, _)
+                | Type::BlockYieldRef(_, _)
                 | Type::PatternKeyRef(_, _)
                 | Type::PatternKeyRestRef(_, _)
                 | Type::SplatRef(_)

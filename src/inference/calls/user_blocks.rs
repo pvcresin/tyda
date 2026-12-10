@@ -119,14 +119,25 @@ impl<'a> InferenceEngine<'a> {
         {
             return None;
         }
-        let block_param_types = self
-            .resolve_user_defined_block_param_types(
-                owner_class,
+        let known_yields = self.resolve_user_defined_block_param_types(
+            owner_class,
+            method_name,
+            method_is_singleton,
+            0,
+        );
+        // No definition tells what the block gets, so its parameters wait for one.
+        let waiting_call = match (&known_yields, receiver_type) {
+            (Some(_), _) => None,
+            (None, Some(receiver_type)) => {
+                self.block_call_waiting_for_definition(class_name, receiver_type, method_name)
+            }
+            (None, None) => Some(Self::self_block_call_reference(
+                class_name,
                 method_name,
-                method_is_singleton,
-                0,
-            )
-            .unwrap_or_default();
+                scope,
+            )),
+        };
+        let block_param_types = known_yields.unwrap_or_default();
         let (positional_arg_types, keyword_arg_types) =
             self.collect_call_arg_types_with_kw_skip(call_node, parse_result, class_name, scope, 0);
         let block_param_types = Self::substitute_user_defined_block_param_types(
@@ -199,7 +210,31 @@ impl<'a> InferenceEngine<'a> {
         let has_only_plain_required_params = block
             .parameters()
             .is_some_and(|params| Self::block_has_only_plain_required_params(&params));
-        if has_only_plain_required_params && !named_requireds.is_empty() {
+        if let Some(call) = waiting_call
+            && let Some(params_node) = block.parameters()
+        {
+            self.bind_block_params_to_yield(
+                class_name,
+                &params_node,
+                call,
+                parse_result,
+                &mut block_scope,
+            );
+            if has_only_plain_required_params {
+                Self::set_named_block_param_definition_locations(
+                    &mut block_scope,
+                    &named_requireds,
+                    parse_result.source(),
+                );
+                self.record_named_block_param_hover_snapshots(
+                    class_name,
+                    scope,
+                    &named_requireds,
+                    &block_scope,
+                    parse_result.source(),
+                );
+            }
+        } else if has_only_plain_required_params && !named_requireds.is_empty() {
             // A block with several parameters splats a single yielded Array.
             let splatted = match block_param_types.as_slice() {
                 [single] => {

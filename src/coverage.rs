@@ -703,6 +703,7 @@ fn type_level(ty: &Type, class_context: &str, in_method: bool) -> CoverageLevel 
         Type::PatternIndexRef(subject, _)
         | Type::PatternRestRef(subject)
         | Type::PatternTrailingRef(subject, _)
+        | Type::BlockYieldRef(subject, _)
         | Type::PatternKeyRef(subject, _)
         | Type::PatternKeyRestRef(subject, _)
         | Type::SplatRef(subject) => match type_level(subject, class_context, in_method) {
