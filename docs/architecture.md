@@ -363,7 +363,11 @@ yield の内容が不明な block は 2 通りに分ける。受け手がまだ�
 block 引数に型が付き、block 内の代入や呼び出しの引数にも届く。答える定義がない参照は、走査が `untyped` を束縛した場合と同じに読む
 （`without_unanswered_block_yields`）。受け手のない呼び出しでは各位置への参照が残り、渡した先の引数は他の呼び出しの型に狭まらず
 `untyped` のまま残る。受け手のある呼び出しでは引数の証拠にならない。この読み替えを正確にするため、参照を含む引数の call site は
-要約にまとめない。block の値を返す呼び出し（`def use = Helper.run { ... }`）の戻り値は、定義が別ファイルにある呼び出しとして記録し、
+要約にまとめない。block の値を待つ型を key にした record の添字（`PLACEHOLDERS[arg]`）は、どの field も指しうるので、
+全 field の値と `nil` の union を返す。block の戻り値に参照が残る call site は、メソッドの block の戻り型を作るときに
+registry が確定した型へ読み替え、確定できない部分は `untyped` として読む（`block_return_evidence`）。本体を読み直して同じ
+call site を記録するとき、block の値をまだ待つ記録は前の記録を置き換えない（`drop_superseded_block_call_sites`）。
+block の値を返す呼び出し（`def use = Helper.run { ... }`）の戻り値は、定義が別ファイルにある呼び出しとして記録し、
 統合後の本体の再推論（`replay_param_dependent_bodies`）で型を付ける。再推論は workspace から class と一緒に block の契約も読み込む。
 参照は呼び出しの引数を持たないので、block の値への引数付きの呼び出し（`line.split(",")`）は参照のままでは解決できない。
 そこで、block の値を待つ型を call site や ivar 代入に記録したメソッド本体は、その記録をソース上の位置（呼び出しや代入の span）と

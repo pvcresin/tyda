@@ -5564,7 +5564,8 @@ impl TypeRegistry {
         }
     }
 
-    /// A body replay knows more about a block than the first pass that recorded it as unknown.
+    /// A body replay knows more about a block than the first pass that recorded it as unknown
+    /// or as waiting for a block value. A site that still waits knows no more than the other.
     pub(crate) fn drop_superseded_block_call_sites(&mut self, class_name: &str, site: &CallSite) {
         let Some(block) = site.block.as_deref() else {
             return;
@@ -5572,6 +5573,7 @@ impl TypeRegistry {
         if block.return_type.is_unknown_call_result() {
             return;
         }
+        let still_waits = block.return_type.contains_block_yield_ref();
         let Some(data) = self.class_data.get_mut(class_name) else {
             return;
         };
@@ -5582,7 +5584,7 @@ impl TypeRegistry {
                 && existing.keyword_arg_types == site.keyword_arg_types
                 && existing.block.as_deref().is_some_and(|existing| {
                     existing.return_type.is_unknown_call_result()
-                        || existing.return_type.contains_block_yield_ref()
+                        || (!still_waits && existing.return_type.contains_block_yield_ref())
                 })
         };
         if !data.call_sites.iter().any(superseded) {
@@ -13765,13 +13767,20 @@ impl TypeRegistry {
     }
 
     /// `ty` with the type of each block value the registry settles in place of its
-    /// reference. A block value it cannot settle stays a reference.
+    /// reference. A block value it cannot settle stays a reference. A destructured part of
+    /// a block value settles on its own, whatever the other parts are.
     pub(crate) fn with_settled_block_yields(&self, ty: &Type) -> Type {
         if !ty.contains_block_yield_ref() {
             return ty.clone();
         }
-        if matches!(ty, Type::BlockYieldRef(..)) {
-            let resolved = self.resolve_block_yield_with_known_receiver(ty.clone());
+        if let Some(call) = Self::block_value_call(ty) {
+            let receiver_waits = matches!(call, Type::ReceiverMethodRef(receiver, _)
+                if !Self::is_concrete_for_global_resolve(receiver));
+            if receiver_waits {
+                return ty.clone();
+            }
+            // The call names its class, so the context does not matter.
+            let resolved = self.resolve_deferred_refs_for_context("Object", false, ty);
             let settled = Self::is_concrete_for_global_resolve(&resolved)
                 && !Self::type_contains_untyped_member(&resolved);
             return if settled { resolved } else { ty.clone() };
@@ -13779,19 +13788,42 @@ impl TypeRegistry {
         ty.map_parts(&mut |part| self.with_settled_block_yields(part))
     }
 
-    fn is_part_of_undefined_receiver_call_block(&self, subject: &Type) -> bool {
-        match subject {
+    /// The call whose block value `ty` is, or is a destructured part of.
+    fn block_value_call(ty: &Type) -> Option<&Type> {
+        match ty {
+            Type::BlockYieldRef(call, _) => Some(call),
             Type::PatternIndexRef(subject, _)
             | Type::PatternRestRef(subject)
-            | Type::PatternTrailingRef(subject, _) => {
-                self.is_part_of_undefined_receiver_call_block(subject)
-            }
-            Type::BlockYieldRef(call, _) => {
-                matches!(&**call, Type::ReceiverMethodRef(..))
-                    && !self.block_yield_call_is_answered(call)
-            }
-            _ => false,
+            | Type::PatternTrailingRef(subject, _) => Self::block_value_call(subject),
+            _ => None,
         }
+    }
+
+    /// What the block of a call site returns, as evidence for the block's return type. A
+    /// block value reads as the type the registry settles for it, and one it cannot settle
+    /// as `untyped`.
+    pub(crate) fn block_return_evidence(&self, block_return: &Type) -> Type {
+        if !block_return.contains_block_yield_ref() {
+            return block_return.clone();
+        }
+        Self::with_untyped_block_values(&self.with_settled_block_yields(block_return))
+    }
+
+    /// `ty` with `untyped` in place of each block value it still refers to.
+    fn with_untyped_block_values(ty: &Type) -> Type {
+        if !ty.contains_block_yield_ref() {
+            return ty.clone();
+        }
+        if Self::block_value_call(ty).is_some() {
+            return Type::Untyped;
+        }
+        ty.map_parts(&mut |part| Self::with_untyped_block_values(part))
+    }
+
+    fn is_part_of_undefined_receiver_call_block(&self, subject: &Type) -> bool {
+        Self::block_value_call(subject).is_some_and(|call| {
+            matches!(call, Type::ReceiverMethodRef(..)) && !self.block_yield_call_is_answered(call)
+        })
     }
 
     /// Whether the block value of `call` resolves to plain `untyped`. A call whose receiver

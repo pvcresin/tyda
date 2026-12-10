@@ -1236,3 +1236,73 @@ class EnumeratorEach
   def counted: -> 3
 end
 ```
+
+## A block parameter that waits for a definition as a record key
+
+### update
+
+```ruby
+class Badge
+  PLACEHOLDERS = { "path" => :full_path, "sha" => ->(project) { project } }.freeze
+
+  def build(url, project)
+    Unknown::Replacer.replace(url) do |arg|
+      action(PLACEHOLDERS[arg], project)
+      label(PLACEHOLDERS[arg.to_s])
+    end
+  end
+
+  def action(action, project) = nil
+  def label(action) = nil
+end
+```
+
+### result
+
+```rbs
+class Badge
+  PLACEHOLDERS: { "path" => :full_path, "sha" => Proc }
+
+  def build: (untyped url, untyped project) -> untyped
+  def action: ((Symbol | Proc)? action, untyped project) -> nil
+  def label: ((Symbol | Proc)? action) -> nil
+end
+```
+
+## A block that returns a parameter of a method defined below
+
+### update
+
+```ruby
+class Import
+  def parse_file
+    count = 0
+    read_items { |row, i| count = i }
+    count
+  end
+
+  def run
+    read_items do |row, position|
+      1
+    end
+  end
+
+  def read_items
+    i = 0
+    read_rows do |row|
+      i += 1
+      yield row, i if block_given?
+    end
+  end
+end
+```
+
+### result
+
+```rbs
+class Import
+  def parse_file: -> Integer
+  def run: -> untyped
+  def read_items: ?{ (untyped, Integer) -> Integer } -> untyped
+end
+```

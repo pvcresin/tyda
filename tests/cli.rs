@@ -9481,6 +9481,52 @@ fn block_of_a_method_from_another_file_types_what_it_gives_away() {
     }
 }
 
+// A body is read again after `super` types its parameters. A call with a block whose value
+// still waits for a definition is the same site then, and keeps its arguments.
+#[test]
+fn calls_with_a_block_after_super_keep_their_arguments() {
+    let dir = tempfile::tempdir().expect("failed to create tempdir");
+    fs::write(
+        dir.path().join("command.rb"),
+        concat!(
+            "class Command\n",
+            "  def initialize(name)\n",
+            "    @options = []\n",
+            "  end\n",
+            "  def add_option(*opts, &handler)\n",
+            "    @options << [opts, handler]\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    fs::write(
+        dir.path().join("contents_command.rb"),
+        concat!(
+            "class ContentsCommand < Command\n",
+            "  def initialize\n",
+            "    super \"contents\"\n",
+            "    add_option(\"--all\", \"All gems\") do |all, options|\n",
+            "      options[:all] = all\n",
+            "    end\n",
+            "    add_option(\"-s\", Array, \"Spec dirs\") do |dirs, options|\n",
+            "      options[:dirs] = dirs\n",
+            "    end\n",
+            "  end\n",
+            "end\n",
+        ),
+    )
+    .expect("failed to write source");
+    let output = tyda_bin()
+        .arg(dir.path().to_str().unwrap())
+        .output()
+        .expect("failed to run");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let expected = "  def add_option: (*(String | singleton(Array)) opts) ?{ (?) -> untyped } -> ";
+    assert!(stdout.contains(expected), "missing `{expected}`: {stdout}");
+}
+
 // A coverage site in such a body counts the type the replay gives it, as it does when both
 // classes are in one file.
 #[test]

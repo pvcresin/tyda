@@ -1625,7 +1625,10 @@ impl TypeRegistry {
                     && call_site.method_is_singleton == method_is_singleton
                     && let Some(block) = &call_site.block
                 {
-                    Type::merge_into_vec(&mut types, block.return_type.clone());
+                    Type::merge_into_vec(
+                        &mut types,
+                        self.block_return_evidence(&block.return_type),
+                    );
                 }
             }
         }

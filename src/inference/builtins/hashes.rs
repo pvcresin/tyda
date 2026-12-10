@@ -428,7 +428,8 @@ impl<'a> InferenceEngine<'a> {
                         (RecordKey::Symbol(_), Type::Symbol) => true,
                         (RecordKey::String(_), Type::String) => true,
                         (_, Type::Untyped | Type::ParamRef(_) | Type::KeywordParamRef(_)) => true,
-                        _ => false,
+                        // A key that waits for a block value may name any field.
+                        (_, key) => key.contains_block_yield_ref(),
                     })
                     .map(|field| {
                         if field.optional {
