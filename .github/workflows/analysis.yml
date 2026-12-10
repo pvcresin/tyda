@@ -1,8 +1,10 @@
 name: Analysis
 
 
-# One workflow owns the analysis checks for every commit and every change of the
-# approved-analysis-change label, so the newest run is the only analysis result.
+# One workflow owns the analysis checks for every commit and every label change.
+# GitHub reads a required check only from the newest check suite of a workflow, so
+# every run, including one started by an unrelated label such as Dependabot's,
+# must report analysis-compatibility.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
@@ -10,25 +12,19 @@ on:
 permissions:
   contents: read
 
-# A push also removes the label, so only the newest run for the PR stays. Other label
-# changes get their own group so they never cancel a real run.
+# Only the newest run for the PR stays, as it is the one GitHub reads.
 concurrency:
-  group: >-
-    ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-    github.event.label.name != 'approved-analysis-change' &&
-    format('analysis-ignored-{0}', github.run_id) ||
-    format('analysis-{0}', github.event.pull_request.number) }}
+  group: analysis-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   changes:
     name: classify changes
-    if: >-
-      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-      github.event.label.name == 'approved-analysis-change'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
+      issues: read
       pull-requests: read
     outputs:
       run_analysis: ${{ steps.paths.outputs.run_analysis }}
@@ -51,9 +47,8 @@ jobs:
         id: approval
         env:
           GH_TOKEN: ${{ github.token }}
-          EVENT_ACTION: ${{ github.event.action }}
-          SENDER_LOGIN: ${{ github.event.sender.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash scripts/ci/resolve-analysis-approval.sh
 
   # An earlier run of this workflow may have built the binaries for the same commit.
@@ -145,23 +140,17 @@ jobs:
       contents: read
 
   analysis-compatibility:
-    # Other labels must not report a skipped or passing analysis-compatibility check:
-    # a skipped required check counts as passing, which would let auto-merge proceed.
-    # always() also makes a cancelled run report a failure instead of a skip.
-    name: >-
-      ${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
-      github.event.label.name != 'approved-analysis-change' &&
-      'ignored label change' || 'analysis-compatibility' }}
+    # always() makes a cancelled run report a failure instead of a skip, because a
+    # skipped required check counts as passing.
+    name: analysis-compatibility
     needs: [changes, runtime, analysis-build, analysis-subjects]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        if: needs.changes.result != 'skipped'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Require analysis workflows
-        if: needs.changes.result != 'skipped'
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           RUN_REQUIRED: ${{ needs.changes.outputs.run_analysis }}
