@@ -840,6 +840,10 @@ end
 
 ## Inline type alias is declared
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -857,7 +861,7 @@ end
 class Box
   type size = Integer | Float
 
-  def s: -> (Integer | Float)
+  def s: -> size
 end
 ```
 

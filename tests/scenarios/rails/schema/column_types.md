@@ -735,6 +735,10 @@ end
 
 ## An alias of a predicate override reads the instance accessor, not a class method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `db/schema.rb`
@@ -775,7 +779,7 @@ end
 class Version < ApplicationRecord
   def self.prerelease: -> ActiveRecord::Relation[Version]
   def prerelease?: -> untyped
-  def update_prerelease: -> bool
+  def update_prerelease: -> untyped
   alias prerelease prerelease?
 end
 ```

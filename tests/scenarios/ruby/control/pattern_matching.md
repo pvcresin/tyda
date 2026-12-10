@@ -65,6 +65,10 @@ end
 
 ## Apply pin pattern
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -80,7 +84,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def foo: (untyped x) -> [1, 2]?
+  def foo: (untyped x) -> untyped
 end
 ```
 

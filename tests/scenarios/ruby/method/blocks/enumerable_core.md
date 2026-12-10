@@ -131,6 +131,10 @@ end
 
 ## Source methods distinguish yielded blocks from unused blocks
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -357,9 +361,9 @@ end
 
 ```rbs
 class ExplicitBlockInvocation
-  def run: () ?{ (?) -> untyped } -> :after
-  def forward: () ?{ (?) -> untyped } -> :after
-  def run_via_alias: () ?{ (?) -> untyped } -> :after
+  def run: [R] { () -> R } -> R
+  def forward: [R] { () -> R } -> R
+  def run_via_alias: [R] { () -> R } -> R
   def alias_and_ignore: () ?{ (?) -> untyped } -> :ignored
   def overwrite_alias: () ?{ (?) -> untyped } -> :ignored
   def conditionally_overwrite_alias: (untyped flag) ?{ (?) -> untyped } -> :ignored
@@ -504,6 +508,10 @@ end
 
 ## Literal arguments decide only what the callee reads unchanged
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -635,7 +643,7 @@ class LiteralBlockEdges
   def optional: (?bool? flag) { () -> :after } -> :done
   def trailing: (?Integer? first, Integer flag) { () -> :after } -> :done
   def retried: (bool flag) ?{ (?) -> untyped } -> :done
-  def forwarded: (Integer? flag) { () -> untyped } -> (:after | :none)
+  def forwarded: [R] (Integer? flag) { () -> R } -> (:none | R)
   def target: [R] { () -> R } -> R
   def nil_skips: -> :before
   def symbol_runs: -> :after

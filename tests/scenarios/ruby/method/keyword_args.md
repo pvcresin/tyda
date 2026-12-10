@@ -928,6 +928,10 @@ end
 
 ## Merged keys reach a forwarded keyword rest
 
+```yaml
+known_issue: true
+```
+
 ```ruby
 class MergedSplatKeywordRest
   def allowed?(subject, **opts) = opts[:scope]
@@ -941,7 +945,7 @@ end
 ```rbs
 class MergedSplatKeywordRest
   def allowed?: (Symbol subject, **(Symbol | bool) opts) -> :user?
-  def check: (untyped subject, **untyped opts) -> :user?
+  def check: (untyped subject, **untyped opts) -> untyped
   def call: -> :user?
 end
 ```

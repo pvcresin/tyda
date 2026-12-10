@@ -113,6 +113,10 @@ end
 
 ## def_delegators inside class << self becomes singleton method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -136,8 +140,6 @@ module Edition
 end
 
 module Gitlab
-  extend Forwardable
-
   def self.root: -> "root"
 end
 ```

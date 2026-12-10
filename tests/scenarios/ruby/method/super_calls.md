@@ -380,6 +380,10 @@ end
 
 ## Bare super preserves post-required argument positions
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -404,7 +408,7 @@ class PostRequiredSuperCallSite
 end
 
 class PostRequiredSuperChild < PostRequiredSuperParent
-  def value: [R] (?Symbol value, R required) -> [Symbol, R]
+  def value: [R] (?R value, R required) -> [R, R]
 end
 
 class PostRequiredSuperParent

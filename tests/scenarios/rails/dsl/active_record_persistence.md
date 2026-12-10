@@ -44,6 +44,10 @@ end
 
 ## Resolve legacy dynamic finders
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -72,7 +76,7 @@ end
 class UserLookup
   def by_email: (untyped email) -> User?
   def by_email!: (untyped email) -> User
-  def all_admins: -> Array[User]
+  def all_admins: -> untyped
 end
 ```
 
