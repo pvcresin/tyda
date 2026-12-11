@@ -83,6 +83,7 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 - [ ] `&block` を渡し先へ渡すだけのメソッドで、渡し先が block なしの呼び出しで `Enumerator` を返すなら、戻り値に `Enumerator` を含める（`known-issues/block_flow.md` などの known issue）
 - [ ] 同じファイルで load 時に定義より前に読む定数（`A = B + 1` の後に `B = 1`）を診断する。型は後の定義から推論したまま、壊れた部分だけを報告する。別ファイルは読み込み順が分からないので Unknown として沈黙する
 - [ ] Ruby 3.3 以前では、既定値の中の引数なし `super` が、まだ代入していない引数を渡さない（3.4 以降は `nil` を渡す）。Ruby version に合わせる（`ruby/method/super_calls.md` の known issue）
+- [ ] literal を receiver にした呼び出しを畳み込む規則（`"a,b".split(",")` → `["a", "b"]`、`"name".to_sym` → `:name`）を、`literals.rs` の固定リストではなく、Tyda が同梱する RBS の `%a{...}` 注釈で宣言する。`42.to_s` は `String` なのに `[1].map(&:to_s)` は `Array["1"]` になるなど、今は呼び方で結果が変わる。`send` / `define_method` / `const_get` の名前解決もこの値に頼るため、畳み込みをやめて `untyped` を増やすことはしない
 - [ ] Ruby / Rails version、framework DSL、scenario coverage を継続する
 
 ### ジェネリクス
