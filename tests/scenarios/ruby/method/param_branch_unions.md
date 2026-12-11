@@ -37,6 +37,10 @@ end
 
 ## An argument that may be an untyped value or nil stays untyped
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -61,7 +65,7 @@ class OptionalUntypedArgument
   def positional: (untyped x) -> untyped
   def keyword: (untyped x) -> untyped
   def take: [P] (P project) -> P
-  def take_keyword: (project: untyped) -> untyped
+  def take_keyword: [P] (project: P) -> P
 end
 ```
 

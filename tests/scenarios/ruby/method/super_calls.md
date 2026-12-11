@@ -74,6 +74,49 @@ class DefaultSuperParent
 end
 ```
 
+## Bare super in a positional default skips the unset argument in Ruby 3.3
+
+```yaml
+known_issue: true
+ruby_version: 3.3.0
+```
+
+### update
+
+```ruby
+class DefaultSuperParent
+  def implicit(value = :parent) = value
+  def explicit(value = :parent) = value
+end
+
+class DefaultSuperChild < DefaultSuperParent
+  def implicit(value = super) = value
+  def explicit(value = super()) = value
+end
+
+class DefaultSuperCallSite
+  def call = [DefaultSuperChild.new.implicit, DefaultSuperChild.new.explicit]
+end
+```
+
+### result
+
+```rbs
+class DefaultSuperCallSite
+  def call: -> [Symbol, Symbol]
+end
+
+class DefaultSuperChild < DefaultSuperParent
+  def implicit: (?Symbol value) -> Symbol
+  def explicit: (?Symbol value) -> Symbol
+end
+
+class DefaultSuperParent
+  def implicit: (?Symbol value) -> Symbol
+  def explicit: (?Symbol value) -> Symbol
+end
+```
+
 ## Bare super in later and keyword defaults forwards current values
 
 ```yaml

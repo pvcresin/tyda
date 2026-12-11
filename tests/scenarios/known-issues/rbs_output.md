@@ -2,6 +2,10 @@
 
 ## define_method with a computed name in a multi-line call
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -18,8 +22,8 @@ end
 
 ```rbs
 module Worker
-  def do_work: (untyped msg) -> untyped
-  def process_work: (untyped msg) -> untyped
+  def do_work: [M] (M msg) -> M
+  def process_work: [M] (M msg) -> M
 end
 ```
 

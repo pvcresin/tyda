@@ -108,12 +108,12 @@ def f = Helper.wrap("x")
 
 ```rbs
 module Helper
-  private def wrap: (untyped value) -> [untyped]
-  def self.wrap: (String value) -> [String]
+  private def wrap: [V] (V value) -> [V]
+  def self.wrap: [V] (V value) -> [V]
 end
 
 class Object < BasicObject
-  def f: -> [String]
+  def f: -> ["x"]
 end
 ```
 

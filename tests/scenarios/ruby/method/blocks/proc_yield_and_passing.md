@@ -763,7 +763,7 @@ end
 class Reader
   def first_line: (untyped path) -> String
   def parts: (untyped path) -> Array[String]
-  def each_index: ?{ (Integer, Integer) -> untyped } -> [1, 2]
+  def each_index: ?{ (Integer, Integer) -> untyped } -> ([1, 2] | Enumerator[[1 | 2, Integer], [1, 2]])
   def helped: [R] { (Float) -> R } -> R
   def rounded: -> Integer
   def tapped: (Integer value) { (String) -> String } -> String

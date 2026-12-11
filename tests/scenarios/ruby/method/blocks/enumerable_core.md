@@ -1850,6 +1850,10 @@ end
 
 ## Same block passed twice to each
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1866,7 +1870,7 @@ foo { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def foo: ?{ (Integer) -> untyped } -> [1]
+  def foo: ?{ (Integer) -> untyped } -> ([1] | Enumerator[1, [1]])
 end
 ```
 

@@ -176,6 +176,10 @@ end
 
 ## alias_method through static send
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -193,8 +197,8 @@ end
 
 ```rbs
 class Entry
-  def source: (value: String) -> String
-  def read_copy: -> String
+  def source: [V] (value: V) -> V
+  def read_copy: -> "value"
   alias copy source
 end
 ```

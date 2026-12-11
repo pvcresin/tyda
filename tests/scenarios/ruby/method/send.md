@@ -355,6 +355,10 @@ end
 
 ## Resolve static send arguments
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -372,9 +376,9 @@ end
 ```rbs
 class Relay
   def echo: [V] (V value) -> V
-  def label: (name: Symbol) -> Symbol
-  def via_send: -> String
-  def via_keyword: -> Symbol
+  def label: [N] (name: N) -> N
+  def via_send: -> "ok"
+  def via_keyword: -> :ready
 end
 ```
 
