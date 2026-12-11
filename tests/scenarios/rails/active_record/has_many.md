@@ -111,7 +111,7 @@ class A < ApplicationRecord
 end
 ```
 
-## Use has_many inverse_of for inverse target class
+## inverse_of does not change the has_many target class
 
 ```yaml
 known_issue: true

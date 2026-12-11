@@ -172,7 +172,6 @@ class Profile < ApplicationRecord
   def saved_change_to_nickname: -> Array[String?]?
   def nickname_will_change!: -> void
   def restore_nickname!: -> void
-  def clear_nickname_change: -> void
   def theme: -> untyped
   def theme=: (untyped theme) -> untyped
   def locale: -> untyped

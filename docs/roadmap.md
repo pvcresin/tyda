@@ -78,7 +78,7 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 - [ ] PR 154 の subject 差分で見つけたが、最小再現ができていない後退を調べる。Redmine `link_to_project` の引数が `(Project | untyped)?` から `untyped?` になる。`respond_to?` を確かめる述語メソッドなど、別メソッドのガードを越えた nil・missing method の誤検出（条件なしの `before_action` が self メソッドの nil で止める場合は action 内で非 nil にする）
 - [ ] 明示した型（`#:`、`# @rbs @ivar`、attr の `#:`、`T.let`）を権威として扱う。今は後の `<<`・`[]=`・再代入で宣言した型が広がる。広げずに、宣言と合わない書き込みを `argument_type_mismatch` などで報告する（`known-issues/declared_type_widening.md`、`tests/flow_diagnostics.rs` の `known_issue_push_to_a_declared_array_is_not_checked` など）
 - [ ] 公式 RBS inline・rbs-inline・Sorbet の注釈の対応漏れを埋める。シグネチャ付きメソッドの本体を推論に使う、`# @rbs @ivar`・`include M #[T]`・`module-self`・`@rbs skip`・`Data.define` のメンバー型などを読む、型変数を呼び出し側に漏らさない、`T::Array` などを RBS に変換する（`known-issues/rbs_inline_*.md`、`known-issues/sorbet_*.md`）。`#:` の型注釈が式全体でなく内側の式に当たる診断の誤検知も直す（`known_issue_inline_type_assertion_applies_to_the_innermost_expression`）
-- [ ] 別のメソッドから追加する配列の ivar を tuple にしない。長さと順番が分かる（同じメソッドの中で直後に追加する）なら tuple、分からないならリテラルの union の配列（`Array[0 | 1]`）、それも追えないなら通常の配列（`Array[Integer]`）にする（`known-issues/collection_mutation.md`、`ruby/class/ivar_collection_ops.md` の known issue）
+- [ ] 別のメソッドから追加する配列の ivar を tuple にしない。長さと順番が分かる（同じメソッドの中で直後に追加する）なら tuple、分からないならリテラルの union の配列（`Array[0 | 1]`）、それも追えないなら通常の配列（`Array[Integer]`）にする。`merge!` で別のメソッドから変える Hash の ivar も、読む側で変更前の値を含める（`{ verbose: bool }`）（`known-issues/collection_mutation.md`、`ruby/class/ivar_collection_ops.md` の known issue）
 - [ ] Ruby / Rails version、framework DSL、scenario coverage を継続する
 
 ### ジェネリクス

@@ -113,10 +113,6 @@ end
 
 ## Resolve an RBS method inside a stored lambda
 
-```yaml
-known_issue: true
-```
-
 ### update
 
 ```ruby
@@ -250,7 +246,7 @@ class Rack::Directory::DirectoryBody < Struct[untyped]
   def path=: (untyped path) -> untyped
   def files: -> untyped
   def files=: (untyped files) -> untyped
-  def initialize: (?untyped root, ?untyped path, ?untyped files) -> void
+  def initialize: (untyped root, untyped path, untyped files) -> void
   def self.members: -> Array[:files | :path | :root]
   def each: -> nil
 end

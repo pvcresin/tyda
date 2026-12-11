@@ -20,8 +20,8 @@ end
 ```rbs
 class Post
   def avatar: -> ActiveStorage::Attached::One
-  def avatar=: (untyped attachable) -> untyped
+  def avatar=: (untyped avatar) -> untyped
   def photos: -> ActiveStorage::Attached::Many
-  def photos=: (untyped attachable) -> untyped
+  def photos=: (untyped photos) -> untyped
 end
 ```

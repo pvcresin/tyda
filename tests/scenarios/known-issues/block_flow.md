@@ -74,30 +74,10 @@ class Bag
   def initialize: -> void
   def each: ?{ (Integer) -> untyped } -> [1, 2]
   def run_later: [R] ?{ (Symbol) -> R } -> R
-  def open: [R] (untyped path) ?{ (File) -> R } -> R
+  def open: [R] (untyped path) ?{ (File) -> R } -> (File | R)
 end
 
 class Later
   def run: [R] { (Symbol) -> R } -> R
-end
-```
-
-## An optional block passed on to a core method also returns the result without a block
-
-### update
-
-```ruby
-module BlocklessOpen
-  def self.open_file(path, &block)
-    File.open(path, &block)
-  end
-end
-```
-
-### result
-
-```rbs
-module BlocklessOpen
-  def self.open_file: [R] (untyped path) ?{ (File) -> R } -> (File | R)
 end
 ```

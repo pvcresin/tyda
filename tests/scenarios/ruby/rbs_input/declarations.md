@@ -1315,7 +1315,7 @@ rbs_generic_ancestor_symbol_reduce_value(RbsGenericAdderSource.new)
 
 ```rbs
 class Object < BasicObject
-  def rbs_generic_ancestor_symbol_reduce_value: (RbsGenericAdderSource source) -> (RbsGenericIntegerAdder | Integer)?
+  def rbs_generic_ancestor_symbol_reduce_value: (RbsGenericAdderSource source) -> (RbsGenericIntegerAdder | Integer)
 end
 ```
 
