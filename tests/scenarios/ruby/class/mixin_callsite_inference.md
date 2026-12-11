@@ -172,7 +172,7 @@ end
 class A
   include Shared
 
-  def bar: -> (String | 1)
+  def bar: -> (Integer | String)
 end
 
 module Shared

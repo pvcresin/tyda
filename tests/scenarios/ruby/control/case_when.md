@@ -812,7 +812,7 @@ class Module
   end
 end
 
-module_override_unknown_case
+module_override_unknown_case(eval("1"))
 ```
 
 ### result

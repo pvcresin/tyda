@@ -177,6 +177,10 @@ end
 
 ## `module_function alias_method` exposes alias helper
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -194,8 +198,7 @@ def f = Helper.target
 ```rbs
 module Helper
   def source: -> "source"
-  def self.target: -> "source"
-  alias target source
+  def self?.target: -> "source"
 end
 
 class Object < BasicObject

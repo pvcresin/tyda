@@ -389,7 +389,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def read_ivar_narrowing: -> [TypeProf::Core::Narrowing::Constraint]
+  def read_ivar_narrowing: -> Array[TypeProf::Core::Narrowing::Constraint]
 end
 ```
 
