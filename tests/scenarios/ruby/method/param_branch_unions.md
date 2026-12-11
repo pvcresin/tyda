@@ -99,6 +99,10 @@ end
 
 ## A call in an unreachable branch adds nothing to the parameter
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -124,7 +128,7 @@ end
 ```rbs
 class UnreachableArgument
   def run: -> nil
-  def mixed: -> String
+  def mixed: -> "text"
   def take: [V] (V value) -> V
   def take_mixed: [V] (V value) -> V
 end

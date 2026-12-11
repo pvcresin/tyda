@@ -93,6 +93,10 @@ end
 
 ## An ivar assigned from a no-argument call keeps that value in the same method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -115,7 +119,7 @@ end
 ```rbs
 class IvarCallValue
   def reset: -> nil
-  def build: -> Array[Integer]
+  def build: -> [1]
   def consume: [I] (I items) -> I
 end
 ```

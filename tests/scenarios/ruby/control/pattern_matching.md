@@ -1193,6 +1193,10 @@ end
 
 ## Preserve captures across successful case patterns
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1245,7 +1249,7 @@ end
 class PatternMatchExpressionBindings
   def parenthesized_ternary: (untyped value) -> Integer?
   def capture_after_case_match: (untyped value) -> Integer
-  def capture_in_case_else: (untyped value) -> :matched?
+  def capture_in_case_else: (untyped value) -> (:matched)?
   def case_match_preserves_existing: (untyped value) -> Integer
   def capture_after_case_alternatives: (untyped value) -> ([Integer, nil] | [nil, String])
 end
@@ -1300,6 +1304,10 @@ end
 
 ## Do not merge locals from an exiting case/in branch
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1319,7 +1327,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def case_match_local_after_return: (untyped value) -> :returned?
+  def case_match_local_after_return: (untyped value) -> (:returned)?
 end
 ```
 

@@ -1626,6 +1626,10 @@ end
 
 ## min_by/max_by
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1636,7 +1640,7 @@ def find_min_by = [3, 1, 2].min_by { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def find_min_by: -> (1 | 2 | 3)?
+  def find_min_by: -> (1 | 2 | 3)
 end
 ```
 

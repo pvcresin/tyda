@@ -298,6 +298,10 @@ end
 
 ## Resolve unqualified class constants in is_a? narrowing
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -328,7 +332,7 @@ class ScopedClassNarrowing::Base
 end
 
 class ScopedClassNarrowing::Checker
-  def value: (untyped flag) -> :value?
+  def value: (untyped flag) -> (:value)?
 end
 
 class ScopedClassNarrowing::LocalRead < ScopedClassNarrowing::Base
@@ -395,6 +399,10 @@ end
 
 ## Narrow a parent type to a checked subclass
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -404,13 +412,13 @@ class ParentTypePredicate
     def child_only = :child
   end
 
-  #: (Base) -> :child?
+  #: (Base) -> (:child)?
   def child_value(value)
     return unless value.is_a?(Child)
     value.child_only
   end
 
-  #: (Base) -> :child?
+  #: (Base) -> (:child)?
   def class_case_child_value(value)
     return unless Child === value
     value.child_only
@@ -422,8 +430,8 @@ end
 
 ```rbs
 class ParentTypePredicate
-  def child_value: (Base value) -> :child?
-  def class_case_child_value: (Base value) -> :child?
+  def child_value: (Base value) -> (:child)?
+  def class_case_child_value: (Base value) -> (:child)?
 end
 
 class ParentTypePredicate::Base

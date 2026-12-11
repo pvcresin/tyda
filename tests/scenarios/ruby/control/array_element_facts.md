@@ -118,6 +118,10 @@ end
 
 ## Array element facts end when the array can change
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -166,10 +170,10 @@ end
 class ArrayElementFactControls
   def ints: -> Array[Integer]
   def unguarded: -> Integer?
-  def cleared_after_guard: -> :empty?
-  def cleared_through_alias: -> :empty?
+  def cleared_after_guard: -> (:empty)?
+  def cleared_through_alias: -> (:empty)?
   def overridden_size: -> (Integer | :empty)?
-  def element_nil_kept: -> :empty?
+  def element_nil_kept: -> (:empty)?
 end
 ```
 

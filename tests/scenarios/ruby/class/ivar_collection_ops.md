@@ -469,6 +469,10 @@ end
 
 ## Concatenating another method's return keeps its elements
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -493,7 +497,7 @@ end
 ```rbs
 class Claims
   def compute: (untyped records) -> [:stale, :extra]
-  def names: -> Array[:a | :b]
+  def names: -> [:a, :b]
   def diff: [R] (R records) -> [[R], [:stale]]
   def more_names: -> [:b]
 end

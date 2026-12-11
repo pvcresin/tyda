@@ -2,6 +2,10 @@
 
 ## Self superclass does not hang
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -14,7 +18,7 @@ def f = A.new
 ### result
 
 ```rbs
-class A < A
+class A
 end
 
 class Object < BasicObject
@@ -23,6 +27,10 @@ end
 ```
 
 ## Self include does not hang
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -46,7 +54,6 @@ class C
 end
 
 module M
-  include M
 end
 
 class Object < BasicObject

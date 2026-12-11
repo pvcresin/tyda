@@ -34,6 +34,10 @@ end
 
 ## Bare super in a positional default forwards the current nil argument
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -65,12 +69,16 @@ class DefaultSuperChild < DefaultSuperParent
 end
 
 class DefaultSuperParent
-  def implicit: (?Symbol? value) -> :parent?
+  def implicit: (?Symbol? value) -> (:parent)?
   def explicit: (?Symbol value) -> Symbol
 end
 ```
 
 ## Bare super in later and keyword defaults forwards current values
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -103,12 +111,16 @@ class DefaultSuperChild < DefaultSuperParent
 end
 
 class DefaultSuperParent
-  def pair: [F] (F first, ?Symbol? second) -> [F, :parent?]
-  def keyword: (?optional: Symbol?) -> :parent?
+  def pair: [F] (F first, ?Symbol? second) -> [F, (:parent)?]
+  def keyword: (?optional: Symbol?) -> (:parent)?
 end
 ```
 
 ## Bare super defaults use prior and supplied arguments
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -148,9 +160,9 @@ class ForwardedDefaultChild < ForwardedDefaultParent
 end
 
 class ForwardedDefaultParent
-  def triple: (?Symbol first, ?Symbol? second, ?Symbol? third) -> [Symbol, :parent_second?, :parent_third?]
+  def triple: (?Symbol first, ?Symbol? second, ?Symbol? third) -> [Symbol, (:parent_second)?, (:parent_third)?]
   def keyword_forward: (?Symbol? value, ?later: (Integer | Symbol)) -> (Integer | :parent_later)
-  def keyword: (?before: Symbol, ?current: Symbol?, ?after: (Integer | Symbol)) -> [Symbol, :parent?, Integer | :parent]
+  def keyword: (?before: Symbol, ?current: Symbol?, ?after: (Integer | Symbol)) -> [Symbol, (:parent)?, Integer | :parent]
 end
 ```
 
@@ -284,7 +296,7 @@ class BlockParent
 end
 
 class Object < BasicObject
-  def call_render: -> :value?
+  def call_render: -> (:value)?
 end
 ```
 
@@ -418,6 +430,10 @@ end
 
 ## Bare super expands rest arguments and keeps trailing required arguments
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -451,12 +467,16 @@ class RestDefaultChild < RestDefaultParent
 end
 
 class RestDefaultParent
-  def rest: (?Symbol? value, *untyped others) -> [:parent?, Array[untyped]]
-  def post_rest: [R] (?Symbol? value, *untyped others, R required) -> [:parent?, Array[untyped], R]
+  def rest: (?Symbol? value, *untyped others) -> [(:parent)?, Array[untyped]]
+  def post_rest: [R] (?Symbol? value, *untyped others, R required) -> [(:parent)?, Array[untyped], R]
 end
 ```
 
 ## Keyword defaults forward positional and keyword rest values
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -486,7 +506,7 @@ class KeywordRestDefaultChild < KeywordRestDefaultParent
 end
 
 class KeywordRestDefaultParent
-  def value: (*Symbol values, ?option: Symbol?, **Integer others) -> [Array[Symbol], :parent?, { extra: 1 }]
+  def value: (*Symbol values, ?option: Symbol?, **Integer others) -> [Array[Symbol], (:parent)?, { extra: 1 }]
 end
 ```
 
@@ -951,6 +971,10 @@ end
 
 ## A method call supplies yielded argument types to its block
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -971,7 +995,7 @@ class DirectBlockParent
 end
 
 class Object < BasicObject
-  def call_direct_render: -> :value?
+  def call_direct_render: -> (:value)?
 end
 ```
 

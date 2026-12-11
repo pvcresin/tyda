@@ -944,9 +944,9 @@ end
 
 ```rbs
 class MergedSplatKeywordRest
-  def allowed?: (Symbol subject, **(Symbol | bool) opts) -> :user?
+  def allowed?: (Symbol subject, **(Symbol | bool) opts) -> (:user)?
   def check: (untyped subject, **untyped opts) -> untyped
-  def call: -> :user?
+  def call: -> (:user)?
 end
 ```
 

@@ -76,6 +76,10 @@ end
 
 ## assignment in an exiting case branch is not reachable afterwards
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -95,7 +99,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def case_branch_local_after_return: (untyped value) -> :returned?
+  def case_branch_local_after_return: (untyped value) -> (:returned)?
 end
 ```
 

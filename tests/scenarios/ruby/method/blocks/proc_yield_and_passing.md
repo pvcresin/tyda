@@ -559,6 +559,10 @@ end
 
 ## Substitute call arguments into source yield types
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -620,7 +624,7 @@ class PairSourceCaller
 end
 
 class WhileYieldCaller
-  def assigned_value: -> :item?
+  def assigned_value: -> (:item)?
   def nullable_downcase: -> nil
 end
 

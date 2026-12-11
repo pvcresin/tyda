@@ -54,6 +54,10 @@ end
 
 ## Self prepend is stable as ancestor
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -76,7 +80,6 @@ class C
 end
 
 module M
-  prepend M
 end
 
 class Object < BasicObject

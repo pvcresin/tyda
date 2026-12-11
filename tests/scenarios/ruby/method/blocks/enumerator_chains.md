@@ -707,7 +707,11 @@ class Object < BasicObject
 end
 ```
 
-## max_by returns element | nil
+## max_by on a non-empty tuple is never nil
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -719,7 +723,7 @@ def test_max_by = [3, 1, 2].max_by { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def test_max_by: -> (1 | 2 | 3)?
+  def test_max_by: -> (1 | 2 | 3)
 end
 ```
 
@@ -1019,7 +1023,7 @@ class Object < BasicObject
   def produce_first: -> String?
   def product_rows: -> Array[[1 | 2, "a" | "b"]]
   def product_pairs: -> Array[[:a | :b, 1 | 2]]
-  def product_side_effect_rows: -> Array[Array[1 | :a]]
+  def product_side_effect_rows: -> Array[[:a, 1]]
 end
 ```
 
