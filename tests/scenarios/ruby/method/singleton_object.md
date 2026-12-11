@@ -22,6 +22,10 @@ end
 
 ## Dynamic singleton definition resolves a static method name
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -38,7 +42,7 @@ end
 
 ```rbs
 class Registry
-  def self.fetch: (Symbol key) -> Symbol
-  def self.read: -> Symbol
+  def self.fetch: [K] (K key) -> K
+  def self.read: -> :value
 end
 ```

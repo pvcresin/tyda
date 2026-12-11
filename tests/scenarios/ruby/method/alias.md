@@ -148,6 +148,10 @@ end
 
 ## alias_method inside visibility wrapper
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -166,11 +170,15 @@ end
 class Policy
   def allowed?: -> true
   def check: -> true
-  alias permitted? allowed?
+  private def permitted?: -> true
 end
 ```
 
 ## alias_method through static send
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -189,8 +197,8 @@ end
 
 ```rbs
 class Entry
-  def source: (value: String) -> String
-  def read_copy: -> String
+  def source: [V] (value: V) -> V
+  def read_copy: -> "value"
   alias copy source
 end
 ```

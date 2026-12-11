@@ -2,6 +2,10 @@
 
 ## Generate mattr_accessor class readers and writers
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -14,12 +18,18 @@ end
 
 ```rbs
 class AppConfig
+  def site_name: -> untyped
+  def site_name=: (untyped site_name) -> untyped
   def self.site_name: -> untyped
   def self.site_name=: (untyped site_name) -> untyped
 end
 ```
 
 ## Generate only mattr_reader readers
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -33,11 +43,16 @@ end
 
 ```rbs
 class Settings
+  def version: -> untyped
   def self.version: -> untyped
 end
 ```
 
 ## Generate only mattr_writer writers
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -51,11 +66,16 @@ end
 
 ```rbs
 class Logger
+  def log_level=: (untyped log_level) -> untyped
   def self.log_level=: (untyped log_level) -> untyped
 end
 ```
 
 ## cattr_accessor works like mattr_accessor
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -69,12 +89,18 @@ end
 
 ```rbs
 class Cache
+  def store: -> untyped
+  def store=: (untyped store) -> untyped
   def self.store: -> untyped
   def self.store=: (untyped store) -> untyped
 end
 ```
 
 ## cattr_reader / cattr_writer
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -89,6 +115,8 @@ end
 
 ```rbs
 class Db
+  def pool_size: -> untyped
+  def timeout=: (untyped timeout) -> untyped
   def self.pool_size: -> untyped
   def self.timeout=: (untyped timeout) -> untyped
 end

@@ -746,6 +746,10 @@ end
 
 ## Retry preserves an earlier method return
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -763,7 +767,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def return_before_retry: (untyped uri) -> :conversation?
+  def return_before_retry: (untyped uri) -> (:conversation)?
 end
 ```
 

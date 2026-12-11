@@ -2,6 +2,10 @@
 
 ## each_slice / each_cons preserve window element types
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -45,7 +49,7 @@ class Object < BasicObject
   def slice_rows_to_hash: -> Array[Hash["a" | "b", 1 | 2]]
   def slice_positions_hash: -> Hash[:a | :b, 1 | 2]
   def slice_missing_values: -> Array[[:a | :b, 1?]]
-  def adjacent_windows: -> Array[Array[1 | 2 | 3]]
+  def adjacent_windows: -> Array[[1 | 2, 2 | 3]]
   def indexed_values_hash: -> Hash["a" | "b", Integer]
 end
 ```

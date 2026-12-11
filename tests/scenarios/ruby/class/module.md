@@ -51,6 +51,10 @@ end
 
 ## module_function splatted names expose helpers
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -75,10 +79,8 @@ end
 module Helper
   NAMES: [:label, :size]
 
-  def label: -> "label"
-  def size: -> 1
-  def self.label: -> "label"
-  def self.size: -> 1
+  def self?.label: -> "label"
+  def self?.size: -> 1
 end
 
 class Use
@@ -88,6 +90,10 @@ end
 ```
 
 ## module_function exposes later def as module helper
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -107,8 +113,7 @@ end
 
 ```rbs
 module Helper
-  def greet: -> "hello"
-  def self.greet: -> "hello"
+  def self?.greet: -> "hello"
 end
 
 class Use
@@ -117,6 +122,10 @@ end
 ```
 
 ## module_function name exposes existing method as module helper
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -135,8 +144,7 @@ end
 
 ```rbs
 module Helper
-  def greet: -> "hello"
-  def self.greet: -> "hello"
+  def self?.greet: -> "hello"
 end
 
 class Use

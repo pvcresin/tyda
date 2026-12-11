@@ -1286,6 +1286,10 @@ end
 
 ## RBS generic ancestor binary overloads feed symbol reduce
 
+```yaml
+known_issue: true
+```
+
 ```rbs
 class RbsGenericAdderParent[T]
   def +: (RbsGenericAdderParent[T] other) -> T
@@ -1311,7 +1315,7 @@ rbs_generic_ancestor_symbol_reduce_value(RbsGenericAdderSource.new)
 
 ```rbs
 class Object < BasicObject
-  def rbs_generic_ancestor_symbol_reduce_value: (RbsGenericAdderSource source) -> Integer
+  def rbs_generic_ancestor_symbol_reduce_value: (RbsGenericAdderSource source) -> (RbsGenericIntegerAdder | Integer)
 end
 ```
 

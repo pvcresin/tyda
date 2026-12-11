@@ -232,6 +232,10 @@ end
 
 ## Singleton method append makes class body array ivar an array
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -260,8 +264,8 @@ def hooks = Hooks.before.each { |hook| hook.call }
 
 ```rbs
 module Hooks
-  def self.add_before: () ?{ (?) -> untyped } -> [Proc]
-  def self.add_name: (untyped value) -> [untyped]
+  def self.add_before: () ?{ (?) -> untyped } -> Array[Proc]
+  def self.add_name: (untyped value) -> Array[untyped]
   def self.before: -> Array[Proc]
   def self.names: -> Array[untyped]?
 end
@@ -272,6 +276,10 @@ end
 ```
 
 ## Singleton method append reaches class body array ivar from another file
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -304,7 +312,7 @@ end
 module Hooks
   def self.add_done: () ?{ (?) -> untyped } -> nil
   def self.done: -> Array[Proc]
-  def self.text: -> ""
+  def self.text: -> String
 end
 ```
 

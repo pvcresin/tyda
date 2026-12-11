@@ -371,6 +371,10 @@ end
 
 ## Resolve RBS proc self return
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```rbs
@@ -392,7 +396,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def rbs_proc_self_return: -> Context
+  def rbs_proc_self_return: -> User
 end
 ```
 
@@ -427,6 +431,10 @@ end
 
 ## Bind RBS optional block positional parameter
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```rbs
@@ -445,11 +453,15 @@ end
 
 ```rbs
 class Object < BasicObject
-  def rbs_block_optional_value: -> Integer
+  def rbs_block_optional_value: -> Integer?
 end
 ```
 
 ## Bind RBS rest and trailing block parameters
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -469,7 +481,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def rbs_block_trailing_value: -> String
+  def rbs_block_trailing_value: -> (Integer | String)?
 end
 ```
 

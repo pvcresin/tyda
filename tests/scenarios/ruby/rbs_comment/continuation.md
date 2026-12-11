@@ -22,6 +22,10 @@ end
 
 ## Multiple #: lines as overloads
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -36,7 +40,7 @@ end
 
 ```rbs
 class Formatter
-  def format: (?Integer n) -> String
+  def format: (Integer n) -> String
             | -> String
 end
 ```

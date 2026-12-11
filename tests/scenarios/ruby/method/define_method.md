@@ -22,6 +22,10 @@ end
 
 ## define_method with args
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -36,11 +40,15 @@ end
 
 ```rbs
 class A
-  def double: (untyped x) -> untyped
+  def double: [X] (X x) -> X
 end
 ```
 
 ## define_method with lambda argument
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -55,12 +63,16 @@ end
 
 ```rbs
 class A
-  def foo: (untyped x) -> untyped
+  def foo: [X] (X x) -> X
   def bar: -> "b"
 end
 ```
 
 ## define_method with proc argument
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -75,7 +87,7 @@ end
 
 ```rbs
 class A
-  def baz: (untyped y) -> untyped
+  def baz: [Y] (Y y) -> Y
   def qux: -> 1
 end
 ```
@@ -102,6 +114,10 @@ end
 
 ## define_method inside visibility wrapper
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -118,8 +134,8 @@ end
 
 ```rbs
 class Rule
-  def status: -> "ok"
-  def code: -> 200
+  private def status: -> "ok"
+  private def code: -> 200
   def run: -> "ok"
   def number: -> 200
 end
@@ -170,6 +186,10 @@ end
 
 ## define_method from project unbound method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `lib/source.rb`
@@ -192,7 +212,7 @@ end
 
 ```rbs
 class Copy < Source
-  def name: (untyped value) -> String
+  def name: (Integer value) -> String
   def call: -> String
 end
 ```
@@ -553,6 +573,10 @@ end
 
 ## Register define_singleton_method as class method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -569,11 +593,11 @@ def create_item = Factory.create("item")
 
 ```rbs
 class Factory
-  def self.create: (String name) -> String
+  def self.create: [N] (N name) -> N
 end
 
 class Object < BasicObject
-  def create_item: -> String
+  def create_item: -> "item"
 end
 ```
 

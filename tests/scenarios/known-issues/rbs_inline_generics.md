@@ -92,7 +92,7 @@ end
 ### update
 
 ```ruby
-# @rbs module-self: _Each[String]
+# @rbs module-self _Each[String]
 module Enumerable2
 end
 ```
@@ -109,8 +109,8 @@ end
 ### update
 
 ```ruby
-# @rbs module-self: _Each[String]
-# @rbs module-self: Comparable
+# @rbs module-self _Each[String]
+# @rbs module-self Comparable
 module StringCollection
 end
 ```
@@ -130,7 +130,7 @@ end
 class Base
   def name = "n"
 end
-# @rbs module-self: Base
+# @rbs module-self Base
 module Greets
   def hello = name
 end

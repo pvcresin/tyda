@@ -79,7 +79,7 @@ class A
 end
 ```
 
-## Repeated self Hash write collapses to Hash[Symbol, untyped]
+## Repeated self Hash write collapses the value to untyped
 
 ### update
 

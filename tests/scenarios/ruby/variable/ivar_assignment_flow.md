@@ -93,6 +93,10 @@ end
 
 ## An ivar assigned from a no-argument call keeps that value in the same method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -115,7 +119,7 @@ end
 ```rbs
 class IvarCallValue
   def reset: -> nil
-  def build: -> Array[Integer]
+  def build: -> [1]
   def consume: [I] (I items) -> I
 end
 ```
@@ -161,6 +165,10 @@ end
 
 ## A replayed method pushes onto an instance variable once
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -188,7 +196,7 @@ Errors.new.check(1)
 
 ```rbs
 class Errors
-  def errors: -> ["a"]
+  def errors: -> Array["a"]
   def initialize: -> void
   def check: (Integer x) -> Integer?
   def later: [X] (X x) -> X

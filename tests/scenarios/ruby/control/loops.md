@@ -1124,11 +1124,15 @@ end
 
 ## Short-circuit exits reach their targets
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
 def and_return(flag)
-  flag && return(:early)
+  flag && (return :early)
   :late
 end
 
@@ -1139,7 +1143,7 @@ end
 
 def and_break_value(flag)
   while true
-    flag && break(:broken)
+    flag && (break :broken)
   end
 end
 
@@ -1158,7 +1162,7 @@ class Object < BasicObject
   def and_return: (untyped flag) -> (:early | :late)
   def or_return: (untyped flag) -> (:early | :late)
   def and_break_value: (untyped flag) -> :broken
-  def or_next_value: (untyped values) -> Array[:kept?]
+  def or_next_value: (untyped values) -> Array[(:kept)?]
 end
 ```
 
@@ -1495,6 +1499,10 @@ end
 
 ## For body assignment before next reaches the loop exit
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1516,11 +1524,15 @@ end
 
 ```rbs
 class Scanner
-  def run: -> :hit?
+  def run: -> (:hit)?
 end
 ```
 
 ## Block assignment before next reaches code after each
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1543,7 +1555,7 @@ end
 
 ```rbs
 class Scanner
-  def run: -> :hit?
+  def run: -> (:hit)?
 end
 ```
 
@@ -1578,6 +1590,10 @@ end
 
 ## Block assignment before break reaches code after each
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1599,7 +1615,7 @@ end
 
 ```rbs
 class Scanner
-  def run: (untyped items) -> :hit?
+  def run: (untyped items) -> (:hit)?
 end
 ```
 

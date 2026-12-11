@@ -2,6 +2,10 @@
 
 ## let and subject stay lexical to the example group
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -38,9 +42,9 @@ class Calculator
 end
 
 class Object < BasicObject
-  def result: -> Integer
-  def eager_result: -> Integer
-  def stored_result: -> Integer
+  def result: -> untyped
+  def eager_result: -> untyped
+  def stored_result: -> untyped
   def outside: -> untyped
 end
 ```

@@ -131,6 +131,10 @@ end
 
 ## Source methods distinguish yielded blocks from unused blocks
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -357,9 +361,9 @@ end
 
 ```rbs
 class ExplicitBlockInvocation
-  def run: () ?{ (?) -> untyped } -> :after
-  def forward: () ?{ (?) -> untyped } -> :after
-  def run_via_alias: () ?{ (?) -> untyped } -> :after
+  def run: [R] { () -> R } -> R
+  def forward: [R] { () -> R } -> R
+  def run_via_alias: [R] { () -> R } -> R
   def alias_and_ignore: () ?{ (?) -> untyped } -> :ignored
   def overwrite_alias: () ?{ (?) -> untyped } -> :ignored
   def conditionally_overwrite_alias: (untyped flag) ?{ (?) -> untyped } -> :ignored
@@ -367,7 +371,7 @@ class ExplicitBlockInvocation
   def invoke_after_loop: (untyped flag) ?{ (?) -> untyped } -> :ignored
   def invoke_from_rescue: (untyped flag) ?{ (?) -> untyped } -> :ignored
   def invoke_after_short_circuit: (untyped flag) ?{ (?) -> untyped } -> :ignored
-  def invoke_before_overwrite: () ?{ (?) -> untyped } -> :ignored
+  def invoke_before_overwrite: { () -> untyped } -> :ignored
   def ignore: () ?{ (?) -> untyped } -> :ignored
   def block_call_updates_outer_local: -> :after
   def forwarded_block_updates_outer_local: -> :after
@@ -381,7 +385,7 @@ class ExplicitBlockInvocation
   def rescue_block_alias_updates_outer_local: (untyped flag) -> (:after | :before)
   def short_circuit_block_alias_updates_outer_local: (untyped flag) -> (:after | :before)
   def mutation_in_repeated_block_widens: -> Array[1]
-  def guarded_yield: () ?{ (?) -> untyped } -> :done
+  def guarded_yield: ?{ () -> untyped } -> :done
   def guarded_yield_updates_outer_local: -> :after
   def early_return_before_yield: [R] (untyped flag) { () -> R } -> (:early | R)
   def early_return_joins_outer_local: (untyped flag) -> (:after | :before)
@@ -503,6 +507,10 @@ end
 ```
 
 ## Literal arguments decide only what the callee reads unchanged
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -635,7 +643,7 @@ class LiteralBlockEdges
   def optional: (?bool? flag) { () -> :after } -> :done
   def trailing: (?Integer? first, Integer flag) { () -> :after } -> :done
   def retried: (bool flag) ?{ (?) -> untyped } -> :done
-  def forwarded: (Integer? flag) { () -> untyped } -> (:after | :none)
+  def forwarded: [R] (Integer? flag) { () -> R } -> (:none | R)
   def target: [R] { () -> R } -> R
   def nil_skips: -> :before
   def symbol_runs: -> :after
@@ -700,6 +708,10 @@ end
 
 ## Record direct block calls without changing unused block returns
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -718,7 +730,7 @@ end
 
 ```rbs
 class DirectBlockCall
-  def invoke: () ?{ (?) -> untyped } -> untyped
+  def invoke: [R] { () -> R } -> R
   def ignore: () ?{ (?) -> untyped } -> :ignored
 end
 ```
@@ -1618,6 +1630,10 @@ end
 
 ## min_by/max_by
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1628,11 +1644,15 @@ def find_min_by = [3, 1, 2].min_by { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def find_min_by: -> (1 | 2 | 3)?
+  def find_min_by: -> (1 | 2 | 3)
 end
 ```
 
 ## reject
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1644,7 +1664,7 @@ def reject_small = [1, 2, 3].reject { |x| x < 2 }
 
 ```rbs
 class Object < BasicObject
-  def reject_small: -> [1, 2, 3]
+  def reject_small: -> Array[1 | 2 | 3]
 end
 ```
 
@@ -1830,6 +1850,10 @@ end
 
 ## Same block passed twice to each
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1846,7 +1870,7 @@ foo { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def foo: ?{ (Integer) -> untyped } -> [1]
+  def foo: ?{ (Integer) -> untyped } -> ([1] | Enumerator[1, [1]])
 end
 ```
 

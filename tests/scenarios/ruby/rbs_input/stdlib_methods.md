@@ -472,6 +472,10 @@ end
 
 ## Hash#empty?
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -482,7 +486,7 @@ def test = {}.empty?
 
 ```rbs
 class Object < BasicObject
-  def test: -> bool
+  def test: -> true
 end
 ```
 

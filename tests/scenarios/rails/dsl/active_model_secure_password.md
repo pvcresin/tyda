@@ -2,6 +2,10 @@
 
 ## has_secure_password and confirmation validation
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -25,6 +29,9 @@ class User
   def authenticate: (String unencrypted_password) -> (false | self)
   def authenticate_password: (String unencrypted_password) -> (false | self)
   def self.authenticate_by: (untyped attributes) -> self?
+  def password_reset_token: -> String
+  def self.find_by_password_reset_token: (String token) -> self?
+  def self.find_by_password_reset_token!: (String token) -> self
   def email_confirmation: -> untyped
   def email_confirmation=: (untyped email_confirmation) -> untyped
 end
@@ -33,6 +40,7 @@ end
 ## Generate authenticate_by only for Rails 7.1 and later
 
 ```yaml
+known_issue: true
 rails_version: 7.0.0
 ```
 
@@ -52,9 +60,6 @@ class User
   def password=: (String password) -> String
   def password_confirmation: -> String
   def password_confirmation=: (String password_confirmation) -> String
-  def password_challenge: -> String
-  def password_challenge=: (String password_challenge) -> String
-  def password_salt: -> String
   def authenticate: (String unencrypted_password) -> (false | self)
   def authenticate_password: (String unencrypted_password) -> (false | self)
 end

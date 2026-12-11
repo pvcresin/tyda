@@ -77,7 +77,11 @@ class Object < BasicObject
 end
 ```
 
-## Preserve an explicit Object superclass
+## An explicit Object superclass does not replace BasicObject
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -90,7 +94,7 @@ end
 ### result
 
 ```rbs
-class Object < CustomBase
+class Object < BasicObject
   def answer: -> 42
 end
 ```

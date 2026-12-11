@@ -286,7 +286,11 @@ module Tracker
 end
 ```
 
-## An abstract method inside a union adds nothing from the including classes
+## An abstract method inside a union adds what the including classes define
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -316,7 +320,7 @@ class ProjectTracker
 end
 
 module Tracker
-  def run: (untyped flag) -> 1
+  def run: (untyped flag) -> (1 | "project")
   def track: -> bot
 end
 ```
@@ -539,6 +543,10 @@ end
 
 ## Parent call passes its arguments to a subclass override of a default hook
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -556,7 +564,7 @@ end
 
 ```rbs
 class Base
-  def run: -> nil
+  def run: -> 1?
   def hook: (Integer value) -> nil
 end
 

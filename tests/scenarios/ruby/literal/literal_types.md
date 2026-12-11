@@ -267,7 +267,7 @@ class Object < BasicObject
 end
 ```
 
-## Convert Tuple to Array with <<
+## Append with << grows the tuple
 
 ### update
 

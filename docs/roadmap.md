@@ -78,7 +78,12 @@ gem の `lib/` を解析した出力を、そのまま RBS として読み込め
 - [ ] PR 154 の subject 差分で見つけたが、最小再現ができていない後退を調べる。Redmine `link_to_project` の引数が `(Project | untyped)?` から `untyped?` になる。`respond_to?` を確かめる述語メソッドなど、別メソッドのガードを越えた nil・missing method の誤検出（条件なしの `before_action` が self メソッドの nil で止める場合は action 内で非 nil にする）
 - [ ] 明示した型（`#:`、`# @rbs @ivar`、attr の `#:`、`T.let`）を権威として扱う。今は後の `<<`・`[]=`・再代入で宣言した型が広がる。広げずに、宣言と合わない書き込みを `argument_type_mismatch` などで報告する（`known-issues/declared_type_widening.md`、`tests/flow_diagnostics.rs` の `known_issue_push_to_a_declared_array_is_not_checked` など）
 - [ ] 公式 RBS inline・rbs-inline・Sorbet の注釈の対応漏れを埋める。シグネチャ付きメソッドの本体を推論に使う、`# @rbs @ivar`・`include M #[T]`・`module-self`・`@rbs skip`・`Data.define` のメンバー型などを読む、型変数を呼び出し側に漏らさない、`T::Array` などを RBS に変換する（`known-issues/rbs_inline_*.md`、`known-issues/sorbet_*.md`）。`#:` の型注釈が式全体でなく内側の式に当たる診断の誤検知も直す（`known_issue_inline_type_assertion_applies_to_the_innermost_expression`）
-- [ ] 別のメソッドから追加する配列の ivar を tuple にしない。長さと順番が分かる（同じメソッドの中で直後に追加する）なら tuple、分からないならリテラルの union の配列（`Array[0 | 1]`）、それも追えないなら通常の配列（`Array[Integer]`）にする（`known-issues/collection_mutation.md`。`ruby/class/ivar_collection_ops.md` の既存の期待値も合わせて直す）
+- [ ] 別のメソッドから追加する配列の ivar を tuple にしない。長さと順番が分かる（同じメソッドの中で直後に追加する）なら tuple、分からないならリテラルの union の配列（`Array[0 | 1]`）、それも追えないなら通常の配列（`Array[Integer]`）にする。`merge!` で別のメソッドから変える Hash の ivar も、読む側で変更前の値を含める（`{ verbose: bool }`）（`known-issues/collection_mutation.md`、`ruby/class/ivar_collection_ops.md` の known issue）
+- [ ] 必須キーワード引数と、`define_method` / `define_singleton_method` に渡す block・lambda の必須引数も、必須位置引数と同じく、読み出しがすべて戻り値に流れるなら型パラメータにする（`[X] (x: X) -> X`、`ruby/method/keyword_args.md`・`ruby/method/define_method.md` などの known issue）
+- [ ] `&block` を渡し先へ渡すだけのメソッドで、渡し先が block なしの呼び出しで `Enumerator` を返すなら、戻り値に `Enumerator` を含める（`known-issues/block_flow.md` などの known issue）
+- [ ] 同じファイルで load 時に定義より前に読む定数（`A = B + 1` の後に `B = 1`）を診断する。型は後の定義から推論したまま、壊れた部分だけを報告する。別ファイルは読み込み順が分からないので Unknown として沈黙する
+- [ ] Ruby 3.3 以前では、既定値の中の引数なし `super` が、まだ代入していない引数を渡さない（3.4 以降は `nil` を渡す）。Ruby version に合わせる（`ruby/method/super_calls.md` の known issue）
+- [ ] literal を receiver にした呼び出しを畳み込む規則（`"a,b".split(",")` → `["a", "b"]`、`"name".to_sym` → `:name`）を、`literals.rs` の固定リストではなく、Tyda が同梱する RBS の `%a{...}` 注釈で宣言する。`42.to_s` は `String` なのに `[1].map(&:to_s)` は `Array["1"]` になるなど、今は呼び方で結果が変わる。`send` / `define_method` / `const_get` の名前解決もこの値に頼るため、畳み込みをやめて `untyped` を増やすことはしない
 - [ ] Ruby / Rails version、framework DSL、scenario coverage を継続する
 
 ### ジェネリクス

@@ -46,7 +46,7 @@ class Object < BasicObject
 end
 ```
 
-## Method without RBS stays untyped
+## Method without RBS is inferred from its body
 
 ### update
 

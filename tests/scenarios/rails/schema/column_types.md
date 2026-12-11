@@ -254,6 +254,10 @@ end
 
 ## Resolve dirty-tracking methods from schema columns
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `db/schema.rb`
@@ -289,7 +293,7 @@ end
 class Post < ApplicationRecord
   def a: -> bool
   def b: -> String?
-  def c: -> [String?, String?]
+  def c: -> [String?, String?]?
   def d: -> Array[String?]?
   def e: -> Integer?
   def f: -> void
@@ -731,6 +735,10 @@ end
 
 ## An alias of a predicate override reads the instance accessor, not a class method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `db/schema.rb`
@@ -771,7 +779,7 @@ end
 class Version < ApplicationRecord
   def self.prerelease: -> ActiveRecord::Relation[Version]
   def prerelease?: -> untyped
-  def update_prerelease: -> bool
+  def update_prerelease: -> untyped
   alias prerelease prerelease?
 end
 ```

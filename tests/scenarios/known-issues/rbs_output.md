@@ -2,6 +2,10 @@
 
 ## define_method with a computed name in a multi-line call
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -18,8 +22,8 @@ end
 
 ```rbs
 module Worker
-  def do_work: (untyped msg) -> untyped
-  def process_work: (untyped msg) -> untyped
+  def do_work: [M] (M msg) -> M
+  def process_work: [M] (M msg) -> M
 end
 ```
 
@@ -421,7 +425,7 @@ module EventMachine::Protocols
 end
 ```
 
-## Empty inner hash of a nested hash ivar stays a separate union arm
+## Empty inner hash of a nested hash ivar merges into the filled hash
 
 ### update
 
@@ -511,5 +515,66 @@ class Name
   def h: -> (String | Symbol)
   def to_symbol: -> Symbol
   def to_text: -> String
+end
+```
+
+## A Data.define class declares its constructors
+
+### update
+
+```ruby
+PosData = Data.define(:x, :y)
+
+def positional_data = PosData.new(1, "s").y
+def keyword_data = PosData[x: 2, y: "t"].x
+```
+
+### result
+
+```rbs
+class Object < BasicObject
+  def positional_data: -> String
+  def keyword_data: -> Integer
+end
+
+class PosData < Data
+  def x: -> Integer
+  def y: -> String
+  def initialize: (x: Integer, y: String) -> void
+  def self.new: (Integer x, String y) -> instance
+              | (x: Integer, y: String) -> instance
+  def self.[]: (Integer x, String y) -> instance
+             | (x: Integer, y: String) -> instance
+  def self.members: -> Array[:x | :y]
+  def with: (?x: Integer, ?y: String) -> PosData
+end
+```
+
+## A Struct.new class declares its constructors
+
+### update
+
+```ruby
+Pair = Struct.new(:left, :right)
+
+def pair_left = Pair.new(1, "s").left
+```
+
+### result
+
+```rbs
+class Object < BasicObject
+  def pair_left: -> Integer
+end
+
+class Pair < Struct[untyped]
+  def left: -> Integer
+  def left=: (Integer left) -> Integer
+  def right: -> String
+  def right=: (String right) -> String
+  def initialize: (?Integer left, ?String right) -> void
+  def self.new: (?Integer left, ?String right) -> instance
+  def self.[]: (?Integer left, ?String right) -> instance
+  def self.members: -> Array[:left | :right]
 end
 ```
