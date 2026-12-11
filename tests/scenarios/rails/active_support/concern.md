@@ -586,7 +586,7 @@ module Statused
   STATUSES = { active: 0, archived: 1 }.with_indifferent_access.freeze
 
   included do
-    enum status: STATUSES
+    enum :status, STATUSES
   end
 end
 

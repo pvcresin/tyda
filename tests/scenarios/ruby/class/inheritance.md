@@ -89,17 +89,17 @@ end
 ### update
 
 ```ruby
+module B
+  class C
+    def bar = 1
+  end
+end
+
 module A
   module B
     class C < ::B::C
       def foo = bar
     end
-  end
-end
-
-module B
-  class C
-    def bar = 1
   end
 end
 ```

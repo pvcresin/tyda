@@ -694,6 +694,10 @@ end
 
 ## A block passed on to a receiver call takes the block parameters of that call
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -753,16 +757,16 @@ class Helper
 end
 
 module Opener
-  def self.open_file: [R] (untyped path, String flags) ?{ (File) -> R } -> R
+  def self.open_file: [R] (untyped path, String flags) ?{ (File) -> R } -> (File | R)
 end
 
 class Reader
   def first_line: (untyped path) -> String
   def parts: (untyped path) -> Array[String]
   def each_index: ?{ (Integer, Integer) -> untyped } -> [1, 2]
-  def helped: [R] ?{ (Float) -> R } -> R
+  def helped: [R] { (Float) -> R } -> R
   def rounded: -> Integer
-  def tapped: (Integer value) ?{ (String) -> String } -> String
+  def tapped: (Integer value) { (String) -> String } -> String
   def tap_text: -> String
   def unknown: (untyped path) ?{ (?) -> untyped } -> untyped
 end

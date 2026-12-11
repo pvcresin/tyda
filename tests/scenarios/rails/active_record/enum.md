@@ -6,7 +6,7 @@
 
 ```ruby
 class Order
-  enum status: { pending: 0, shipped: 1, delivered: 2 }
+  enum :status, { pending: 0, shipped: 1, delivered: 2 }
 end
 ```
 
@@ -117,6 +117,10 @@ end
 
 ## Generate predicates from keyword array values
 
+```yaml
+rails_version: 7.1.0
+```
+
 ### update
 
 ```ruby
@@ -142,12 +146,16 @@ end
 
 ## Accept legacy _prefix and _suffix options
 
+```yaml
+rails_version: 7.1.0
+```
+
 ### update
 
 ```ruby
 class C
-  enum :status, { active: 0, archived: 1 }, _prefix: true
-  enum :role, { admin: 0, guest: 1 }, _suffix: true
+  enum status: { active: 0, archived: 1 }, _prefix: true
+  enum role: { admin: 0, guest: 1 }, _suffix: true
 end
 ```
 

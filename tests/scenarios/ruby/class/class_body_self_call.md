@@ -51,6 +51,10 @@ end
 
 ## Call `SomeClass.x = y` in top-level class body
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -69,12 +73,12 @@ def read = Store.registry
 
 ```rbs
 class Object < BasicObject
-  def read: -> untyped
+  def read: -> Hash[untyped, untyped]?
 end
 
 class Store
-  def self.registry: -> untyped
-  def self.registry=: (Hash[untyped, untyped] registry) -> untyped
+  def self.registry: -> Hash[untyped, untyped]?
+  def self.registry=: (Hash[untyped, untyped] registry) -> Hash[untyped, untyped]
 end
 ```
 

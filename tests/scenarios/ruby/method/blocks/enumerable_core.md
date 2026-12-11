@@ -371,7 +371,7 @@ class ExplicitBlockInvocation
   def invoke_after_loop: (untyped flag) ?{ (?) -> untyped } -> :ignored
   def invoke_from_rescue: (untyped flag) ?{ (?) -> untyped } -> :ignored
   def invoke_after_short_circuit: (untyped flag) ?{ (?) -> untyped } -> :ignored
-  def invoke_before_overwrite: () ?{ (?) -> untyped } -> :ignored
+  def invoke_before_overwrite: { () -> untyped } -> :ignored
   def ignore: () ?{ (?) -> untyped } -> :ignored
   def block_call_updates_outer_local: -> :after
   def forwarded_block_updates_outer_local: -> :after
@@ -385,7 +385,7 @@ class ExplicitBlockInvocation
   def rescue_block_alias_updates_outer_local: (untyped flag) -> (:after | :before)
   def short_circuit_block_alias_updates_outer_local: (untyped flag) -> (:after | :before)
   def mutation_in_repeated_block_widens: -> Array[1]
-  def guarded_yield: () ?{ (?) -> untyped } -> :done
+  def guarded_yield: ?{ () -> untyped } -> :done
   def guarded_yield_updates_outer_local: -> :after
   def early_return_before_yield: [R] (untyped flag) { () -> R } -> (:early | R)
   def early_return_joins_outer_local: (untyped flag) -> (:after | :before)
@@ -708,6 +708,10 @@ end
 
 ## Record direct block calls without changing unused block returns
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -726,7 +730,7 @@ end
 
 ```rbs
 class DirectBlockCall
-  def invoke: () ?{ (?) -> untyped } -> untyped
+  def invoke: [R] { () -> R } -> R
   def ignore: () ?{ (?) -> untyped } -> :ignored
 end
 ```

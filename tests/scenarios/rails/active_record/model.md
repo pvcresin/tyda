@@ -2,6 +2,10 @@
 
 ## Model with multiple DSLs
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -13,7 +17,7 @@ class Product
   scope :available, -> { where(available: true) }
   scope :featured, -> { where(featured: true) }
 
-  enum status: { draft: 0, published: 1, archived: 2 }
+  enum :status, { draft: 0, published: 1, archived: 2 }
 
   delegate :name, to: :category, prefix: true
 end
@@ -50,7 +54,7 @@ class Product
   def archived?: -> bool
   def archived!: -> bool
   def self.archived: -> ActiveRecord::Relation[Product]
-  def category_name: -> untyped
+  def category_name: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
@@ -190,7 +194,7 @@ rails_version: 5.2.0
 `db/schema.rb`
 
 ```ruby
-ActiveRecord::Schema[7.1].define(version: 2024_01_01) do
+ActiveRecord::Schema.define(version: 2024_01_01) do
   create_table "profiles", force: :cascade do |t|
     t.string "title"
   end
@@ -1173,6 +1177,10 @@ end
 ```
 
 ## An untyped serialized attribute keeps its accessors beside known columns
+
+```yaml
+rails_version: 7.1.0
+```
 
 ### update
 

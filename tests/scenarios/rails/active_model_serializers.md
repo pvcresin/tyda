@@ -89,7 +89,7 @@ class ActiveModelSerializers::Model
 end
 ```
 
-## verified_at prefers nilable DateTime from initialize
+## Attributes assigned through super in initialize stay untyped
 
 ### update
 

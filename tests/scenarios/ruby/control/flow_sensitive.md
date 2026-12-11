@@ -2893,7 +2893,7 @@ module AlwaysEmptyArray
 end
 using AlwaysEmptyArray
 
-class NeverEmptyArray < Array[untyped]
+class NeverEmptyArray < Array
   def empty? = false
 end
 

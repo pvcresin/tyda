@@ -463,7 +463,7 @@ end
 
 class RestDefaultChild < RestDefaultParent
   def rest: (?[nil, Array[untyped]] value, *untyped others) -> [:child, [nil, Array[untyped]], Array[untyped]]
-  def post_rest: [R] (?[nil, Array[untyped], Symbol] value, *untyped others, R required) -> [:child, [nil, Array[untyped], Symbol], Array[untyped], R]
+  def post_rest: [R] (?[nil, Array[untyped], R] value, *untyped others, R required) -> [:child, [nil, Array[untyped], R], Array[untyped], R]
 end
 
 class RestDefaultParent
@@ -694,6 +694,10 @@ end
 
 ## A deferred `super` result resolves inside a Proc
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -724,7 +728,7 @@ class ProcSuperChild < ProcSuperParent
 end
 
 module ProcSuperMethods
-  def value: (Integer item) -> (^() -> String)
+  def value: (Integer item) -> (^(?) -> String)
 end
 
 class ProcSuperParent

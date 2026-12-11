@@ -6,7 +6,7 @@
 
 ```ruby
 class Bag
-  include Enumerable[untyped]
+  include Enumerable
 
   def initialize = @items = [1, 2, 3]
   def each(&block) = @items.each(&block)
@@ -50,7 +50,7 @@ end
 
 ```ruby
 class NumberBag
-  include Enumerable[untyped]
+  include Enumerable
 
   def each
     yield 1
@@ -88,7 +88,7 @@ end
 
 ```ruby
 class Items
-  include Enumerable[untyped]
+  include Enumerable
 
   def initialize = @items = [1, 2, 3]
   def each(&block) = @items.each(&block)
@@ -118,7 +118,7 @@ end
 
 ```ruby
 class Pair
-  include Enumerable[untyped]
+  include Enumerable
 
   def each
     yield 1

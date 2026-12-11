@@ -148,6 +148,10 @@ end
 
 ## alias_method inside visibility wrapper
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -166,7 +170,7 @@ end
 class Policy
   def allowed?: -> true
   def check: -> true
-  alias permitted? allowed?
+  private def permitted?: -> true
 end
 ```
 

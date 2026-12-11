@@ -73,7 +73,7 @@ end
 class Bag
   def initialize: -> void
   def each: ?{ (Integer) -> untyped } -> [1, 2]
-  def run_later: [R] ?{ (Symbol) -> R } -> R
+  def run_later: [R] { (Symbol) -> R } -> R
   def open: [R] (untyped path) ?{ (File) -> R } -> (File | R)
 end
 

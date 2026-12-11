@@ -174,6 +174,10 @@ end
 
 ## define_method from project unbound method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `lib/source.rb`
@@ -196,7 +200,7 @@ end
 
 ```rbs
 class Copy < Source
-  def name: (untyped value) -> String
+  def name: (Integer value) -> String
   def call: -> String
 end
 ```

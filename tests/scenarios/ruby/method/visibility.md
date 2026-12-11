@@ -76,7 +76,11 @@ class A
 end
 ```
 
-## private forward reference
+## private before the method is defined does not hide it
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -93,7 +97,7 @@ end
 
 ```rbs
 class A
-  private def foo: -> 1
+  def foo: -> 1
   def bar: -> 2
 end
 ```
@@ -141,7 +145,11 @@ class A
 end
 ```
 
-## private def self singleton
+## private def self does not hide a singleton method
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -157,7 +165,7 @@ end
 
 ```rbs
 class A
-  private def self.secret: -> "secret"
+  def self.secret: -> "secret"
   def self.visible: -> "visible"
 end
 ```

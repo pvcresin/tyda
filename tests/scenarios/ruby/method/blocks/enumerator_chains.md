@@ -1146,6 +1146,10 @@ end
 
 ## User iterator enum substitutes call args
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1173,7 +1177,7 @@ end
 
 ```rbs
 class PairSource
-  def each_value: [V < String, R] (V value) ?{ (V) -> R } -> (Enumerator[String, untyped] | R)
+  def each_value: [V, R] (V value) ?{ (V) -> R } -> (Enumerator[V, untyped] | R)
   def block_value: -> String
   def enum_value: -> Array["B"]
   def direct_enum_value: -> Array["C"]

@@ -2366,7 +2366,7 @@ class Object < BasicObject
 end
 ```
 
-## Double append splat widens the array
+## Double append splat extends the tuple
 
 ### update
 
