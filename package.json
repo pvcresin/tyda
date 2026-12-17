@@ -28,7 +28,7 @@
     "oxfmt": "^0.82.0",
     "oxlint": "^1.97.0",
     "typescript": "^7.0.2",
-    "vite": "^8.4.1",
+    "vite": "^8.4.3",
     "vitepress": "2.0.0-alpha.21"
   }
 }
