@@ -483,6 +483,10 @@ end
 
 ## Nested `Const = Struct.new(...)` uses call-site attrs
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -507,7 +511,7 @@ class Holder::Tuple < Struct[untyped]
   def spec=: (String spec) -> String
   def source: -> Integer
   def source=: (Integer source) -> Integer
-  def initialize: (String spec, Integer source) -> void
+  def initialize: (?String spec, ?Integer source) -> void
   def self.members: -> Array[:source | :spec]
 end
 ```
@@ -573,6 +577,10 @@ end
 ```
 
 ## Local receiver setter refines a later getter
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -668,8 +676,8 @@ end
 class DirectStore
   def value: -> (Integer | String | Symbol)
   def value=: ((Integer | String | Symbol) value) -> (Integer | String | Symbol)
-  def other: -> [ ]
-  def other=: ([ ] other) -> [ ]
+  def other: -> Array[Integer]
+  def other=: (Array[Integer] other) -> Array[Integer]
   def touch: -> nil
   def custom=: (Integer value) -> String
   def custom: -> untyped

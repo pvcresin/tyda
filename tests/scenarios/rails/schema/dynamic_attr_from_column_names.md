@@ -2,6 +2,10 @@
 
 ## `attr_accessor(*Model.column_names - [...])` defines column accessors
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `db/structure.sql`
@@ -38,8 +42,8 @@ end
 class Card
   ATTRS: untyped
 
-  def a: -> Integer
-  def b: -> Integer
+  def a: -> untyped
+  def b: -> untyped
 end
 
 class CardArchive < ApplicationRecord

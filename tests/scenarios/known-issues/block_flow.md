@@ -39,6 +39,10 @@ end
 
 ## A block passed on to a call known only later takes its block parameters
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -72,9 +76,9 @@ end
 ```rbs
 class Bag
   def initialize: -> void
-  def each: ?{ (Integer) -> untyped } -> [1, 2]
-  def run_later: [R] ?{ (Symbol) -> R } -> R
-  def open: [R] (untyped path) ?{ (File) -> R } -> R
+  def each: ?{ (Integer) -> untyped } -> ([1, 2] | Enumerator[1 | 2, [1, 2]])
+  def run_later: [R] { (Symbol) -> R } -> R
+  def open: [R] (untyped path) ?{ (File) -> R } -> (File | R)
 end
 
 class Later

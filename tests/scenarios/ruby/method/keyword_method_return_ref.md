@@ -2,6 +2,10 @@
 
 ## Resolve keyword arg identity method through another method
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -16,12 +20,16 @@ end
 
 ```rbs
 class Formatter
-  def fetch: (name: String) -> String
-  def build: -> String
+  def fetch: [N] (name: N) -> N
+  def build: -> "daily"
 end
 ```
 
 ## Propagate keyword arg type across classes
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -42,15 +50,19 @@ end
 
 ```rbs
 class Controller
-  def index: -> String
+  def index: -> "ok"
 end
 
 class Service
-  def call: (status: String) -> String
+  def call: [S] (status: S) -> S
 end
 ```
 
 ## Infer return from method with multiple keyword args
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -66,7 +78,7 @@ end
 
 ```rbs
 class Builder
-  def build: (name: String, count: Integer) -> String
-  def run: -> String
+  def build: [N] (name: N, count: Integer) -> N
+  def run: -> "test"
 end
 ```

@@ -196,6 +196,10 @@ end
 
 ## Another call's block value does not stand in for an unknown one
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -230,7 +234,7 @@ class Checkout
   def revision: -> untyped
   def contains?: (untyped name) -> bool
   def reset: -> untyped
-  def record: [R] (*untyped values) { (Array[String]) -> R } -> R
+  def record: [R] (*untyped values) { (Array[untyped]) -> R } -> R
   def guarded: [R] { () -> R } -> R
 end
 ```

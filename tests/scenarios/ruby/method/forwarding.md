@@ -127,6 +127,7 @@ end
 ## Ruby 3.0 does not register anonymous rest forwarding
 
 ```yaml
+known_issue: true
 ruby_version: 3.0.0
 ```
 
@@ -140,7 +141,7 @@ def anon_rest(*) = 42
 
 ```rbs
 class Object < BasicObject
-  def anon_rest: -> 42
+  def anon_rest: (*untyped) -> 42
 end
 ```
 

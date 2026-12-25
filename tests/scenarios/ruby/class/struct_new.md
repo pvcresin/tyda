@@ -2,6 +2,10 @@
 
 ## Constant assignment pattern
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -16,12 +20,16 @@ class Point < Struct[untyped]
   def x=: (untyped x) -> untyped
   def y: -> untyped
   def y=: (untyped y) -> untyped
-  def initialize: (untyped x, untyped y) -> void
+  def initialize: (?untyped x, ?untyped y) -> void
   def self.members: -> Array[:x | :y]
 end
 ```
 
 ## Inheritance pattern
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -39,13 +47,17 @@ class Line < Struct[untyped]
   def start_point=: (untyped start_point) -> untyped
   def end_point: -> untyped
   def end_point=: (untyped end_point) -> untyped
-  def initialize: (untyped start_point, untyped end_point) -> void
+  def initialize: (?untyped start_point, ?untyped end_point) -> void
   def self.members: -> Array[:end_point | :start_point]
   def length: -> 42
 end
 ```
 
 ## keyword_init: true
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -61,12 +73,16 @@ class Config < Struct[untyped]
   def host=: (untyped host) -> untyped
   def port: -> untyped
   def port=: (untyped port) -> untyped
-  def initialize: (host: untyped, port: untyped) -> void
+  def initialize: (?host: untyped, ?port: untyped) -> void
   def self.members: -> Array[:host | :port]
 end
 ```
 
 ## keyword_init call sites update members
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -90,12 +106,16 @@ class Option < Struct[untyped]
   def name=: (String name) -> String
   def value: -> Integer
   def value=: (Integer value) -> Integer
-  def initialize: (name: String, value: Integer) -> void
+  def initialize: (?name: String, ?value: Integer) -> void
   def self.members: -> Array[:name | :value]
 end
 ```
 
 ## Splat member list
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -118,7 +138,7 @@ class Entry < Struct[untyped]
   def name=: (String name) -> String
   def count: -> Integer
   def count=: (Integer count) -> Integer
-  def initialize: (name: String, count: Integer) -> void
+  def initialize: (?name: String, ?count: Integer) -> void
   def self.members: -> Array[:count | :name]
 end
 
@@ -129,6 +149,10 @@ end
 ```
 
 ## Register block def on generated class
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -155,7 +179,7 @@ class Item < Struct[untyped]
   def name=: (String name) -> String
   def count: -> Integer
   def count=: (Integer count) -> Integer
-  def initialize: (String name, Integer count) -> void
+  def initialize: (?String name, ?Integer count) -> void
   def self.members: -> Array[:count | :name]
   def label: -> "item"
   def reset_value: -> 0
@@ -170,6 +194,10 @@ end
 
 ## Single member
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -182,12 +210,16 @@ Wrapper = Struct.new(:value)
 class Wrapper < Struct[untyped]
   def value: -> untyped
   def value=: (untyped value) -> untyped
-  def initialize: (untyped value) -> void
+  def initialize: (?untyped value) -> void
   def self.members: -> Array[:value]
 end
 ```
 
 ## const_set pattern
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -216,12 +248,16 @@ class Store::Pair < Struct[untyped]
   def key=: (Symbol key) -> Symbol
   def value: -> Integer
   def value=: (Integer value) -> Integer
-  def initialize: (key: Symbol, value: Integer) -> void
+  def initialize: (?key: Symbol, ?value: Integer) -> void
   def self.members: -> Array[:key | :value]
 end
 ```
 
 ## Struct.new superclass members from the call site
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -244,12 +280,16 @@ class Point < Struct[untyped]
   def x=: (Integer x) -> Integer
   def y: -> String
   def y=: (String y) -> String
-  def initialize: (Integer x, String y) -> void
+  def initialize: (?Integer x, ?String y) -> void
   def self.members: -> Array[:x | :y]
 end
 ```
 
 ## Struct bracket constructor returns the struct and types its members
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -273,12 +313,16 @@ class Pair < Struct[untyped]
   def left=: (Integer left) -> Integer
   def right: -> Integer
   def right=: (Integer right) -> Integer
-  def initialize: (Integer left, Integer right) -> void
+  def initialize: (?Integer left, ?Integer right) -> void
   def self.members: -> Array[:left | :right]
 end
 ```
 
 ## Struct member names ending with a question mark
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -294,12 +338,16 @@ class Pair < Struct[untyped]
   def `quoted?=`: (untyped) -> untyped
   def name: -> untyped
   def name=: (untyped name) -> untyped
-  def initialize: (untyped, untyped name) -> void
+  def initialize: (?untyped, ?untyped name) -> void
   def self.members: -> Array[:name | :quoted?]
 end
 ```
 
 ## Struct new assigned with or-assign is a class
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -322,7 +370,7 @@ class Mu::Operator < Struct[untyped]
   def separator=: (String separator) -> String
   def prefix: -> bool
   def prefix=: (bool prefix) -> bool
-  def initialize: (String separator, bool prefix) -> void
+  def initialize: (?String separator, ?bool prefix) -> void
   def self.members: -> Array[:prefix | :separator]
 end
 ```

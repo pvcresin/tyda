@@ -1427,6 +1427,10 @@ end
 
 ## is_a? narrows a union of Struct classes
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1454,7 +1458,7 @@ end
 class StructNarrow::Mapping < Struct[untyped]
   def tag: -> untyped
   def tag=: (untyped tag) -> untyped
-  def initialize: (tag: untyped) -> void
+  def initialize: (?tag: untyped) -> void
   def self.members: -> Array[:tag]
 end
 
@@ -1466,7 +1470,7 @@ end
 class StructNarrow::Scalar < Struct[untyped]
   def value: -> untyped
   def value=: (untyped value) -> untyped
-  def initialize: (value: untyped) -> void
+  def initialize: (?value: untyped) -> void
   def self.members: -> Array[:value]
 end
 ```

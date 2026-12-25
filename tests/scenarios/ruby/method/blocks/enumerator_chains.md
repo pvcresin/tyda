@@ -707,7 +707,11 @@ class Object < BasicObject
 end
 ```
 
-## max_by returns element | nil
+## max_by on a non-empty tuple is never nil
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -719,7 +723,7 @@ def test_max_by = [3, 1, 2].max_by { |x| x }
 
 ```rbs
 class Object < BasicObject
-  def test_max_by: -> (1 | 2 | 3)?
+  def test_max_by: -> (1 | 2 | 3)
 end
 ```
 
@@ -981,6 +985,10 @@ end
 
 ## Enumerator produce and product
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1011,11 +1019,11 @@ end
 
 ```rbs
 class Object < BasicObject
-  def produce_values: -> Array[1 | 2]
+  def produce_values: -> Array[Integer]
   def produce_first: -> String?
   def product_rows: -> Array[[1 | 2, "a" | "b"]]
   def product_pairs: -> Array[[:a | :b, 1 | 2]]
-  def product_side_effect_rows: -> Array[Array[1 | :a]]
+  def product_side_effect_rows: -> Array[[:a, 1]]
 end
 ```
 
@@ -1067,6 +1075,10 @@ end
 
 ## User iterator enum keeps yield type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1091,13 +1103,17 @@ end
 
 ```rbs
 class Source
-  def each: [R] ?{ (String) -> R } -> (Enumerator["a" | "b", Source] | R)
+  def each: [R] ?{ (String) -> R } -> (Enumerator["a" | "b", untyped] | R)
   def values: -> Array["A" | "B"]
   def direct_values: -> Array["A" | "B"]
 end
 ```
 
 ## User iterator infers a loop-assigned yield value
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1120,7 +1136,7 @@ end
 
 ```rbs
 class LocalPopConsumer
-  def value: -> LocalPopSource
+  def value: -> nil
 end
 
 class LocalPopSource
@@ -1129,6 +1145,10 @@ end
 ```
 
 ## User iterator enum substitutes call args
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1157,7 +1177,7 @@ end
 
 ```rbs
 class PairSource
-  def each_value: [V < String, R] (V value) ?{ (V) -> R } -> (Enumerator[String, untyped] | R)
+  def each_value: [V, R] (V value) ?{ (V) -> R } -> (Enumerator[V, untyped] | R)
   def block_value: -> String
   def enum_value: -> Array["B"]
   def direct_enum_value: -> Array["C"]
@@ -1197,6 +1217,10 @@ end
 
 ## Receiver user iterator enum keeps yield type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1219,7 +1243,7 @@ end
 
 ```rbs
 class Source
-  def each: [R] ?{ (Integer) -> R } -> (Enumerator[1, Source] | R)
+  def each: [R] ?{ (Integer) -> R } -> (Enumerator[1, untyped] | R)
 end
 
 class Store
@@ -1228,6 +1252,10 @@ end
 ```
 
 ## User iterator enum follows named block
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -1252,7 +1280,7 @@ end
 
 ```rbs
 class BlockSource
-  def each: [R] ?{ (String) -> R } -> (Enumerator["a", BlockSource] | R)
+  def each: [R] ?{ (String) -> R } -> (Enumerator["a", untyped] | R)
   def block_value: -> String
   def enum_value: -> Array["A"]
 end

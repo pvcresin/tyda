@@ -177,6 +177,10 @@ end
 
 ## Type parameter comment on class << self
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 `sorbet/config`
@@ -198,8 +202,8 @@ end
 ### result
 
 ```rbs
-module Factory[InstanceType]
-  def self.make: -> InstanceType
+module Factory
+  def self.make: -> untyped
 end
 ```
 

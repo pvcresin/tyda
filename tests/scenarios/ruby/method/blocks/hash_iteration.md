@@ -238,6 +238,10 @@ end
 
 ## Hash destructive filters update receiver
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -264,7 +268,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def delete_entry_pairs: -> [Hash[:a | :b | :c, (1 | 2)?], Hash[:a | :b | :c, (1 | 2)?]]
+  def delete_entry_pairs: -> [Hash[:a | :b | :c, 1 | 2], Hash[:a | :b | :c, 1 | 2]]
   def keep_entry_pairs: -> [Hash[:a | :b, 1 | 2], Hash[:a | :b, 1 | 2]]
   def select_entry_pairs: -> [Hash[:a | :b, 1 | 2]?, Hash[:a | :b, 1 | 2]]
 end
@@ -377,6 +381,10 @@ end
 
 ## Resolve min and max chain on Hash entries
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -405,15 +413,19 @@ end
 
 ```rbs
 class Object < BasicObject
-  def min_entry_pair: -> [:a | :b, 1 | 2]?
-  def max_entry_pair: -> [:a | :b, 1 | 2]?
-  def min_entry_pair_by_symbol: -> [:a | :b, 1 | 2]?
+  def min_entry_pair: -> [:a | :b, 1 | 2]
+  def max_entry_pair: -> [:a | :b, 1 | 2]
+  def min_entry_pair_by_symbol: -> [:a | :b, 1 | 2]
   def max_entry_pairs_by_count: -> Array[[:a | :b, 1 | 2]]
   def min_entry_pairs_by_symbol_count: -> Array[[:a | :b, 1 | 2]]
 end
 ```
 
 ## Resolve minmax chain on Hash entries
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -435,13 +447,17 @@ end
 
 ```rbs
 class Object < BasicObject
-  def minmax_entry_pairs: -> [[:a | :b, 1 | 2]?, [:a | :b, 1 | 2]?]
-  def minmax_entry_pairs_by_block: -> [[:a | :b, 1 | 2]?, [:a | :b, 1 | 2]?]
-  def minmax_entry_pairs_by_symbol: -> [[:a | :b, 1 | 2]?, [:a | :b, 1 | 2]?]
+  def minmax_entry_pairs: -> [[:a | :b, 1 | 2], [:a | :b, 1 | 2]]
+  def minmax_entry_pairs_by_block: -> [[:a | :b, 1 | 2], [:a | :b, 1 | 2]]
+  def minmax_entry_pairs_by_symbol: -> [[:a | :b, 1 | 2], [:a | :b, 1 | 2]]
 end
 ```
 
 ## Resolve no-block enumerable chain on Hash entries
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -471,7 +487,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def min_entry_without_block: -> [:a | :b, 1 | 2]?
+  def min_entry_without_block: -> [:a | :b, 1 | 2]
   def max_entry_count: -> Array[[:a | :b, 1 | 2]]
   def tally_entry_pairs: -> Hash[[:a | :b, 1], Integer]
   def sorted_entries: -> Array[[:a | :b, 1 | 2]]

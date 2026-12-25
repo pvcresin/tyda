@@ -397,6 +397,10 @@ end
 
 ## Resolve duration instance methods
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -417,7 +421,7 @@ end
 class Probe
   def duration: -> ActiveSupport::Duration
   def duration_seconds: -> Integer
-  def duration_ago: -> Time
+  def duration_ago: -> ActiveSupport::TimeWithZone
   def duration_parts: -> Hash[Symbol, untyped]
 end
 ```

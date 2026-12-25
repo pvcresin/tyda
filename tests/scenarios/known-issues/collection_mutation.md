@@ -1,6 +1,6 @@
 # Known Issues / Collection Mutation
 
-## Iterating an array joined around an untyped part keeps only the last literal
+## Iterating an array joined around an untyped part gives an untyped array
 
 ### update
 

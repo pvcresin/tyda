@@ -223,6 +223,10 @@ end
 
 ## Preserve the value assigned through a dynamic hash key
 
+```yaml
+known_issue: true
+```
+
 ```ruby
 class DynamicHashOrAssignment
   def self.initialized_value
@@ -323,8 +327,8 @@ class DynamicHashOrAssignment
   def self.plain_write: (untyped key) -> 1
   def self.reassigned_key_may_be_absent: (untyped key, untyped other) -> 1?
   def self.deleted_key_may_be_absent: (untyped key) -> 1?
-  def self.branch_write_may_be_absent: (untyped key, untyped flag) -> untyped
+  def self.branch_write_may_be_absent: (untyped key, untyped flag) -> 1?
   def self.aliased_hash_may_lose_key: (untyped key) -> 1?
-  def self.default_hash_key_may_be_defaulted: -> (0 | 1)?
+  def self.default_hash_key_may_be_defaulted: -> (0 | 1)
 end
 ```

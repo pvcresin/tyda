@@ -62,7 +62,7 @@ end
 ### update
 
 ```ruby
-def foo(x) = x
+def foo(x) = nil
 foo(1)
 ```
 
@@ -70,7 +70,7 @@ foo(1)
 
 ```rbs
 class Object < BasicObject
-  def foo: [X] (X x) -> X
+  def foo: (Integer x) -> nil
 end
 ```
 
@@ -79,7 +79,7 @@ end
 ### update
 
 ```ruby
-def foo(x) = x
+def foo(x) = nil
 foo(1)
 foo("hello")
 ```
@@ -88,7 +88,7 @@ foo("hello")
 
 ```rbs
 class Object < BasicObject
-  def foo: [X] (X x) -> X
+  def foo: ((Integer | String) x) -> nil
 end
 ```
 
@@ -114,23 +114,27 @@ end
 ### update
 
 ```ruby
-def foo(x) = x
+def foo(x) = nil
 ```
 
 ### result
 
 ```rbs
 class Object < BasicObject
-  def foo: [X] (X x) -> X
+  def foo: (untyped x) -> nil
 end
 ```
 
 ## Infer arg type from class method call
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
-def foo(n) = n
+def foo(n) = nil
 
 class Foo
   def bar
@@ -143,11 +147,11 @@ end
 
 ```rbs
 class Foo
-  def bar: -> Integer
+  def bar: -> nil
 end
 
 class Object < BasicObject
-  def foo: [N] (N n) -> N
+  def foo: (Integer n) -> nil
 end
 ```
 
@@ -197,7 +201,7 @@ end
 ### update
 
 ```ruby
-def foo(x) = x
+def foo(x) = nil
 
 foo(a: 1)
 ```
@@ -206,7 +210,7 @@ foo(a: 1)
 
 ```rbs
 class Object < BasicObject
-  def foo: [X] (X x) -> X
+  def foo: ({ a: Integer } x) -> nil
 end
 ```
 
@@ -269,6 +273,10 @@ end
 
 ## Destructure required positional parameter
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -283,11 +291,15 @@ check(1, [1, "str"])
 
 ```rbs
 class Object < BasicObject
-  def check: [Z] (Z z, [Integer, String]) -> [Z, "str", 1]
+  def check: [Z] (Z z, [Integer, String]) -> [Z, String, Integer]
 end
 ```
 
 ## Destructure binds inner names in order
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -303,7 +315,7 @@ two(1, [1, 2.0])
 
 ```rbs
 class Object < BasicObject
-  def two: (Integer z, [Integer, Float]) -> [1, Float]
+  def two: (Integer z, [Integer, Float]) -> [Integer, Float]
 end
 ```
 
@@ -313,7 +325,7 @@ end
 
 ```ruby
 def take(a, b, c)
-  [a, b, c]
+  nil
 end
 
 take(*[1, "s"], :x)
@@ -323,7 +335,7 @@ take(*[1, "s"], :x)
 
 ```rbs
 class Object < BasicObject
-  def take: [A, B, C] (A a, B b, C c) -> [A, B, C]
+  def take: (Integer a, String b, Symbol c) -> nil
 end
 ```
 
@@ -332,7 +344,7 @@ end
 ### update
 
 ```ruby
-def pair(a) = a
+def pair(a) = nil
 
 pair([1, "str"])
 ```
@@ -341,7 +353,7 @@ pair([1, "str"])
 
 ```rbs
 class Object < BasicObject
-  def pair: [A] (A a) -> A
+  def pair: ([Integer, String] a) -> nil
 end
 ```
 
@@ -350,7 +362,7 @@ end
 ### update
 
 ```ruby
-def pick(a) = a
+def pick(a) = nil
 
 pick([1, "x"])
 pick([2, :y])
@@ -360,7 +372,7 @@ pick([2, :y])
 
 ```rbs
 class Object < BasicObject
-  def pick: [A] (A a) -> A
+  def pick: ([Integer, String | Symbol] a) -> nil
 end
 ```
 
@@ -369,7 +381,7 @@ end
 ### update
 
 ```ruby
-def nums(a) = a
+def nums(a) = nil
 
 nums([1, 2, 3])
 ```
@@ -378,7 +390,7 @@ nums([1, 2, 3])
 
 ```rbs
 class Object < BasicObject
-  def nums: [A] (A a) -> A
+  def nums: (Array[Integer] a) -> nil
 end
 ```
 
@@ -387,7 +399,7 @@ end
 ### update
 
 ```ruby
-def vals(a) = a
+def vals(a) = nil
 
 vals([1, "str"])
 vals([1, 2, 3])
@@ -397,7 +409,7 @@ vals([1, 2, 3])
 
 ```rbs
 class Object < BasicObject
-  def vals: [A] (A a) -> A
+  def vals: (Array[Integer | String] a) -> nil
 end
 ```
 

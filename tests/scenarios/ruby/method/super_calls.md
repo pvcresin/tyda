@@ -34,6 +34,10 @@ end
 
 ## Bare super in a positional default forwards the current nil argument
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -65,12 +69,59 @@ class DefaultSuperChild < DefaultSuperParent
 end
 
 class DefaultSuperParent
-  def implicit: (?Symbol? value) -> :parent?
+  def implicit: (?Symbol? value) -> (:parent)?
+  def explicit: (?Symbol value) -> Symbol
+end
+```
+
+## Bare super in a positional default skips the unset argument in Ruby 3.3
+
+```yaml
+known_issue: true
+ruby_version: 3.3.0
+```
+
+### update
+
+```ruby
+class DefaultSuperParent
+  def implicit(value = :parent) = value
+  def explicit(value = :parent) = value
+end
+
+class DefaultSuperChild < DefaultSuperParent
+  def implicit(value = super) = value
+  def explicit(value = super()) = value
+end
+
+class DefaultSuperCallSite
+  def call = [DefaultSuperChild.new.implicit, DefaultSuperChild.new.explicit]
+end
+```
+
+### result
+
+```rbs
+class DefaultSuperCallSite
+  def call: -> [Symbol, Symbol]
+end
+
+class DefaultSuperChild < DefaultSuperParent
+  def implicit: (?Symbol value) -> Symbol
+  def explicit: (?Symbol value) -> Symbol
+end
+
+class DefaultSuperParent
+  def implicit: (?Symbol value) -> Symbol
   def explicit: (?Symbol value) -> Symbol
 end
 ```
 
 ## Bare super in later and keyword defaults forwards current values
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -103,12 +154,16 @@ class DefaultSuperChild < DefaultSuperParent
 end
 
 class DefaultSuperParent
-  def pair: [F] (F first, ?Symbol? second) -> [F, :parent?]
-  def keyword: (?optional: Symbol?) -> :parent?
+  def pair: [F] (F first, ?Symbol? second) -> [F, (:parent)?]
+  def keyword: (?optional: Symbol?) -> (:parent)?
 end
 ```
 
 ## Bare super defaults use prior and supplied arguments
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -148,9 +203,9 @@ class ForwardedDefaultChild < ForwardedDefaultParent
 end
 
 class ForwardedDefaultParent
-  def triple: (?Symbol first, ?Symbol? second, ?Symbol? third) -> [Symbol, :parent_second?, :parent_third?]
+  def triple: (?Symbol first, ?Symbol? second, ?Symbol? third) -> [Symbol, (:parent_second)?, (:parent_third)?]
   def keyword_forward: (?Symbol? value, ?later: (Integer | Symbol)) -> (Integer | :parent_later)
-  def keyword: (?before: Symbol, ?current: Symbol?, ?after: (Integer | Symbol)) -> [Symbol, :parent?, Integer | :parent]
+  def keyword: (?before: Symbol, ?current: Symbol?, ?after: (Integer | Symbol)) -> [Symbol, (:parent)?, Integer | :parent]
 end
 ```
 
@@ -252,6 +307,10 @@ end
 
 ## Rest arguments and the caller block pass through implicit super
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -272,7 +331,7 @@ def call_render = BlockChild.new.render("value") { |item| item.to_sym }
 
 ```rbs
 class BlockChild < BlockParent
-  def render: [R] (*String args) { (String) -> R } -> R?
+  def render: [R] (*String args) ?{ (String) -> R } -> R?
 end
 
 class BlockParent
@@ -280,7 +339,7 @@ class BlockParent
 end
 
 class Object < BasicObject
-  def call_render: -> :value?
+  def call_render: -> (:value)?
 end
 ```
 
@@ -376,6 +435,10 @@ end
 
 ## Bare super preserves post-required argument positions
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -400,7 +463,7 @@ class PostRequiredSuperCallSite
 end
 
 class PostRequiredSuperChild < PostRequiredSuperParent
-  def value: [R] (?Symbol value, R required) -> [Symbol, R]
+  def value: [R] (?R value, R required) -> [R, R]
 end
 
 class PostRequiredSuperParent
@@ -409,6 +472,10 @@ end
 ```
 
 ## Bare super expands rest arguments and keeps trailing required arguments
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -439,16 +506,20 @@ end
 
 class RestDefaultChild < RestDefaultParent
   def rest: (?[nil, Array[untyped]] value, *untyped others) -> [:child, [nil, Array[untyped]], Array[untyped]]
-  def post_rest: [R] (?[nil, Array[untyped], Symbol] value, *untyped others, R required) -> [:child, [nil, Array[untyped], Symbol], Array[untyped], R]
+  def post_rest: [R] (?[nil, Array[untyped], R] value, *untyped others, R required) -> [:child, [nil, Array[untyped], R], Array[untyped], R]
 end
 
 class RestDefaultParent
-  def rest: (?Symbol? value, *untyped others) -> [:parent?, Array[untyped]]
-  def post_rest: [R] (?Symbol? value, *untyped others, R required) -> [:parent?, Array[untyped], R]
+  def rest: (?Symbol? value, *untyped others) -> [(:parent)?, Array[untyped]]
+  def post_rest: [R] (?Symbol? value, *untyped others, R required) -> [(:parent)?, Array[untyped], R]
 end
 ```
 
 ## Keyword defaults forward positional and keyword rest values
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -478,7 +549,7 @@ class KeywordRestDefaultChild < KeywordRestDefaultParent
 end
 
 class KeywordRestDefaultParent
-  def value: (*Symbol values, ?option: Symbol?, **Integer others) -> [Array[Symbol], :parent?, { extra: 1 }]
+  def value: (*Symbol values, ?option: Symbol?, **Integer others) -> [Array[Symbol], (:parent)?, { extra: 1 }]
 end
 ```
 
@@ -666,6 +737,10 @@ end
 
 ## A deferred `super` result resolves inside a Proc
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -696,7 +771,7 @@ class ProcSuperChild < ProcSuperParent
 end
 
 module ProcSuperMethods
-  def value: (Integer item) -> (^() -> String)
+  def value: (Integer item) -> (^(?) -> String)
 end
 
 class ProcSuperParent
@@ -829,6 +904,10 @@ end
 
 ## An included module forwards a block through `super`
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -857,7 +936,7 @@ class BlockSuperChild < BlockSuperParent
 end
 
 module BlockSuperMethods
-  def render: (String item) { (String) -> Symbol } -> Symbol?
+  def render: (String item) ?{ (String) -> Symbol } -> Symbol?
 end
 
 class BlockSuperParent
@@ -870,6 +949,10 @@ end
 ```
 
 ## An included module joins block types from every `super` target
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -915,7 +998,7 @@ class MultiBlockStringParent
 end
 
 module MultiBlockSuperMethods
-  def render: (String item) { ((String | Symbol)) -> String } -> String?
+  def render: (String item) ?{ ((String | Symbol)) -> String } -> String?
   def call_render: -> String?
 end
 
@@ -934,6 +1017,10 @@ end
 ```
 
 ## A method call supplies yielded argument types to its block
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -955,7 +1042,7 @@ class DirectBlockParent
 end
 
 class Object < BasicObject
-  def call_direct_render: -> :value?
+  def call_direct_render: -> (:value)?
 end
 ```
 

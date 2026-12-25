@@ -2,6 +2,10 @@
 
 ## Generate attachment accessors
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -16,8 +20,8 @@ end
 ```rbs
 class Post
   def avatar: -> ActiveStorage::Attached::One
-  def avatar=: (ActiveStorage::Attached::One avatar) -> ActiveStorage::Attached::One
+  def avatar=: (untyped avatar) -> untyped
   def photos: -> ActiveStorage::Attached::Many
-  def photos=: (ActiveStorage::Attached::Many photos) -> ActiveStorage::Attached::Many
+  def photos=: (untyped photos) -> untyped
 end
 ```

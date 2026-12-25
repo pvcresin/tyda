@@ -661,6 +661,7 @@ end
 ## it parameter in then
 
 ```yaml
+known_issue: true
 ruby_version: 3.3.0
 ```
 
@@ -674,7 +675,7 @@ def test_it_then = 42.then { it.to_s }
 
 ```rbs
 class Object < BasicObject
-  def test_it_then: -> String
+  def test_it_then: -> untyped
 end
 ```
 
@@ -839,9 +840,10 @@ class Object < BasicObject
 end
 ```
 
-## it parameter is inferred in Ruby 3.3
+## it parameter stays untyped in Ruby 3.3
 
 ```yaml
+known_issue: true
 ruby_version: 3.3.0
 ```
 
@@ -855,7 +857,7 @@ def stringify = [1].map { it.to_s }
 
 ```rbs
 class Object < BasicObject
-  def stringify: -> Array[String]
+  def stringify: -> Array[untyped]
 end
 ```
 

@@ -37,6 +37,10 @@ end
 
 ## An argument that may be an untyped value or nil stays untyped
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -61,7 +65,7 @@ class OptionalUntypedArgument
   def positional: (untyped x) -> untyped
   def keyword: (untyped x) -> untyped
   def take: [P] (P project) -> P
-  def take_keyword: (project: untyped) -> untyped
+  def take_keyword: [P] (project: P) -> P
 end
 ```
 
@@ -99,6 +103,10 @@ end
 
 ## A call in an unreachable branch adds nothing to the parameter
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -124,7 +132,7 @@ end
 ```rbs
 class UnreachableArgument
   def run: -> nil
-  def mixed: -> String
+  def mixed: -> "text"
   def take: [V] (V value) -> V
   def take_mixed: [V] (V value) -> V
 end

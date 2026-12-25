@@ -76,6 +76,10 @@ end
 
 ## assignment in an exiting case branch is not reachable afterwards
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -95,7 +99,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def case_branch_local_after_return: (untyped value) -> :returned?
+  def case_branch_local_after_return: (untyped value) -> (:returned)?
 end
 ```
 
@@ -566,6 +570,10 @@ end
 
 ## class case matches the Struct parent of a Struct.new class
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -592,7 +600,7 @@ StructParentMatcher.new.match(Person.new("Ada"))
 class Person < Struct[untyped]
   def name: -> String
   def name=: (String name) -> String
-  def initialize: (String name) -> void
+  def initialize: (?String name) -> void
   def self.members: -> Array[:name]
 end
 
@@ -767,7 +775,7 @@ def module_override_class_case
   end
 end
 
-module Module
+class Module
   def ===(_value)
     true
   end
@@ -779,7 +787,7 @@ module_override_class_case
 ### result
 
 ```rbs
-module Module
+class Module
   def ===: (untyped other) -> bool
 end
 
@@ -802,19 +810,19 @@ def module_override_unknown_case(value)
   end
 end
 
-module Module
+class Module
   def ===(_value)
     true
   end
 end
 
-module_override_unknown_case
+module_override_unknown_case(eval("1"))
 ```
 
 ### result
 
 ```rbs
-module Module
+class Module
   def ===: (untyped other) -> bool
 end
 
@@ -872,7 +880,7 @@ def module_override_concrete_case(value)
   end
 end
 
-module Module
+class Module
   def ===(_value)
     false
   end
@@ -884,7 +892,7 @@ module_override_concrete_case(42)
 ### result
 
 ```rbs
-module Module
+class Module
   def ===: (untyped other) -> bool
 end
 

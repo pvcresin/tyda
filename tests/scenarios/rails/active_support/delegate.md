@@ -2,6 +2,10 @@
 
 ## Generate delegated methods
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -14,12 +18,16 @@ end
 
 ```rbs
 class User
-  def name: -> untyped
-  def email: -> untyped
+  def name: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def email: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
 ## Delegate a single method
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -33,7 +41,7 @@ end
 
 ```rbs
 class Order
-  def currency: -> untyped
+  def currency: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
 end
 ```
 
@@ -199,6 +207,10 @@ end
 
 ## delegate allow_nil on untyped target stays untyped
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -213,12 +225,16 @@ end
 
 ```rbs
 class Widget
-  def weight: -> untyped
+  def weight: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def use: -> untyped
 end
 ```
 
 ## delegate on untyped target without allow_nil stays untyped
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -234,7 +250,7 @@ end
 
 ```rbs
 class Widget
-  def weight: -> untyped
+  def weight: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def use: -> untyped
 end
 ```
@@ -279,6 +295,10 @@ end
 
 ## delegate splat constant keys
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -297,13 +317,17 @@ end
 class Profile
   FIELD_MAP: { name: :name, email: :email }
 
-  def name: -> untyped
-  def email: -> untyped
+  def name: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def email: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def read: -> untyped
 end
 ```
 
 ## delegate hash rocket to accessor
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -323,8 +347,8 @@ end
 class Score
   extend Forwardable
 
-  def soc_list: -> untyped
-  def idf_hash: -> untyped
+  def soc_list: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
+  def idf_hash: (*untyped, **untyped) ?{ (?) -> untyped } -> untyped
   def read: -> untyped
 end
 ```

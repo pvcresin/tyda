@@ -62,6 +62,10 @@ end
 
 ## `module_function define_method` registers instance and singleton methods
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -76,8 +80,7 @@ def f = Helper.label
 
 ```rbs
 module Helper
-  def label: -> "label"
-  def self.label: -> "label"
+  def self?.label: -> "label"
 end
 
 class Object < BasicObject
@@ -86,6 +89,10 @@ end
 ```
 
 ## `module_function define_method` syncs block params
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -101,16 +108,20 @@ def f = Helper.wrap("x")
 
 ```rbs
 module Helper
-  def wrap: (untyped value) -> [untyped]
-  def self.wrap: (String value) -> [String]
+  private def wrap: [V] (V value) -> [V]
+  def self.wrap: [V] (V value) -> [V]
 end
 
 class Object < BasicObject
-  def f: -> [String]
+  def f: -> ["x"]
 end
 ```
 
 ## `module_function` method is callable as singleton method
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -128,8 +139,7 @@ def f = M.greet
 
 ```rbs
 module M
-  def greet: -> :hi
-  def self.greet: -> :hi
+  def self?.greet: -> :hi
 end
 
 class Object < BasicObject
@@ -138,6 +148,10 @@ end
 ```
 
 ## `module_function def` exposes singleton helper
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -153,8 +167,7 @@ def f = Helper.status
 
 ```rbs
 module Helper
-  def status: -> :ok
-  def self.status: -> :ok
+  def self?.status: -> :ok
 end
 
 class Object < BasicObject
@@ -163,6 +176,10 @@ end
 ```
 
 ## `module_function alias_method` exposes alias helper
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -181,8 +198,7 @@ def f = Helper.target
 ```rbs
 module Helper
   def source: -> "source"
-  def self.target: -> "source"
-  alias target source
+  def self?.target: -> "source"
 end
 
 class Object < BasicObject

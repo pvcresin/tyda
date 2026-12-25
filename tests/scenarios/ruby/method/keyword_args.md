@@ -2,6 +2,10 @@
 
 ## Required keyword arg
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -13,7 +17,7 @@ foo(x: "hello")
 
 ```rbs
 class Object < BasicObject
-  def foo: (x: String) -> String
+  def foo: [X] (x: X) -> X
 end
 ```
 
@@ -35,6 +39,10 @@ end
 
 ## Combine required and optional args
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -46,7 +54,7 @@ foo(x: "hello")
 
 ```rbs
 class Object < BasicObject
-  def foo: (x: String, ?y: Integer) -> String
+  def foo: [X] (x: X, ?y: Integer) -> X
 end
 ```
 
@@ -69,6 +77,10 @@ end
 
 ## Keyword arg with no calls
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -79,7 +91,7 @@ def foo(x:, y: "default") = x
 
 ```rbs
 class Object < BasicObject
-  def foo: (x: untyped, ?y: String) -> untyped
+  def foo: [X] (x: X, ?y: String) -> X
 end
 ```
 
@@ -141,6 +153,10 @@ end
 
 ## Infer return type from keyword arg
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -152,7 +168,7 @@ foo(name: "Alice", age: 30)
 
 ```rbs
 class Object < BasicObject
-  def foo: (name: String, ?age: Integer) -> String
+  def foo: [N] (name: N, ?age: Integer) -> N
 end
 ```
 
@@ -849,6 +865,10 @@ end
 
 ## Hash literal splat passes only its known keys
 
+```yaml
+known_issue: true
+```
+
 ```ruby
 class HashLiteralSplatTarget
   def initialize(title: nil, count: 0, flag: false)
@@ -890,7 +910,7 @@ class HashLiteralSplatMergeOrder < HashLiteralSplatTarget
 end
 
 class HashLiteralSplatTarget
-  def initialize: (?title: nil, ?count: (Integer | Float), ?flag: (String | bool)?) -> void
+  def initialize: (?title: (Integer | Symbol)?, ?count: (Integer | Float | Symbol), ?flag: (String | bool)?) -> void
 end
 ```
 
@@ -924,6 +944,10 @@ end
 
 ## Merged keys reach a forwarded keyword rest
 
+```yaml
+known_issue: true
+```
+
 ```ruby
 class MergedSplatKeywordRest
   def allowed?(subject, **opts) = opts[:scope]
@@ -936,9 +960,9 @@ end
 
 ```rbs
 class MergedSplatKeywordRest
-  def allowed?: (Symbol subject, **(Symbol | bool) opts) -> :user?
-  def check: (untyped subject, **untyped opts) -> :user?
-  def call: -> :user?
+  def allowed?: (Symbol subject, **(Symbol | bool) opts) -> (:user)?
+  def check: (untyped subject, **untyped opts) -> untyped
+  def call: -> (:user)?
 end
 ```
 

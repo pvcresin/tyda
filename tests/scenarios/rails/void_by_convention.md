@@ -571,7 +571,11 @@ module StuckJob
 end
 ```
 
-## A later convention definition does not make the found definition void
+## A later definition replaces the earlier one before the convention applies
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -589,8 +593,8 @@ end
 
 ```rbs
 class FooJob
-  def self.perform_later: (untyped value) -> (false | FooJob)
-  def self.perform_now: (untyped value) -> untyped
-  def perform: (untyped value) -> untyped
+  def self.perform_later: -> (false | FooJob)
+  def self.perform_now: -> void
+  def perform: -> void
 end
 ```

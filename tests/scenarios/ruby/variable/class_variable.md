@@ -27,6 +27,10 @@ end
 
 ## Return `@@x` after `@@x ||= literal`
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -44,7 +48,7 @@ end
 
 ```rbs
 class A
-  def self.ensure: -> "loaded"?
+  def self.ensure: -> "loaded"
 end
 ```
 

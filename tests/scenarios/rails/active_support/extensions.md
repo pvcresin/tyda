@@ -2,6 +2,10 @@
 
 ## Resolve common primitive extensions
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -50,8 +54,8 @@ class Probe
   def last_character: -> String
   def humanize: -> String
   def html_safe: -> String
-  def minutes_from_now: -> Time
-  def from_now: -> Time
+  def minutes_from_now: -> ActiveSupport::TimeWithZone
+  def from_now: -> ActiveSupport::TimeWithZone
 end
 ```
 

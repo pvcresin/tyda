@@ -89,17 +89,17 @@ end
 ### update
 
 ```ruby
+module B
+  class C
+    def bar = 1
+  end
+end
+
 module A
   module B
     class C < ::B::C
       def foo = bar
     end
-  end
-end
-
-module B
-  class C
-    def bar = 1
   end
 end
 ```
@@ -356,6 +356,10 @@ end
 
 ## Generic superclass and mixin get type arguments
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -401,7 +405,7 @@ end
 class Pt < Struct[untyped]
   def a: -> untyped
   def a=: (untyped a) -> untyped
-  def initialize: (untyped a) -> void
+  def initialize: (?untyped a) -> void
   def self.members: -> Array[:a]
   def x: -> 1
 end

@@ -219,6 +219,10 @@ end
 
 ## A subclass of an including class reads its own class
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -258,7 +262,7 @@ end
 
 module Tabled
   def klass: -> singleton(Base)
-  def table: -> :base
+  def table: -> (:base | :child)
 end
 ```
 

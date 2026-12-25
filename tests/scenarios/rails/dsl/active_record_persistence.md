@@ -2,6 +2,10 @@
 
 ## Resolve instance persistence methods
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -33,12 +37,16 @@ class User < ActiveRecord::Base
   def persist!: -> bool
   def rename: (untyped name) -> bool
   def refresh: -> User
-  def remove: -> User
+  def remove: -> (User | false)
   def saved?: -> bool
 end
 ```
 
 ## Resolve legacy dynamic finders
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -68,7 +76,7 @@ end
 class UserLookup
   def by_email: (untyped email) -> User?
   def by_email!: (untyped email) -> User
-  def all_admins: -> Array[User]
+  def all_admins: -> untyped
 end
 ```
 

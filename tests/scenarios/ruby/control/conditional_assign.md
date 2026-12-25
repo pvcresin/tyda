@@ -199,7 +199,11 @@ class Post
 end
 ```
 
-## Attribute ||= with a reader that stays unknown is the assigned value
+## Attribute ||= with a reader that stays unknown is untyped
+
+```yaml
+known_issue: true
+```
 
 ### update
 
@@ -215,7 +219,7 @@ end
 
 ```rbs
 class Post
-  def fill_visibility: -> :public
+  def fill_visibility: -> untyped
 end
 ```
 

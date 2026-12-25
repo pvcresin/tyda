@@ -250,6 +250,10 @@ end
 
 ## Lambda block parameter receives the call block
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -265,7 +269,7 @@ end
 
 ```rbs
 class Runner
-  def run: -> (^() -> 1)
+  def run: -> (^(?) -> 1)
 end
 ```
 

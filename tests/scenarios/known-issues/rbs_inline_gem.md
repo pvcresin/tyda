@@ -68,7 +68,7 @@ class Account < Struct[Integer | String]
   def id=: (Integer id) -> Integer
   def email: -> String
   def email=: (String email) -> String
-  def initialize: (Integer id, String email) -> void
+  def initialize: (?Integer id, ?String email) -> void
   def self.members: -> Array[:email | :id]
 end
 ```

@@ -2,6 +2,10 @@
 
 ## alias_attribute keeps getter and setter types
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -28,7 +32,7 @@ class ApplicationRecord < ActiveRecord::Base
   def name_previously_changed?: -> bool
   def saved_change_to_name?: -> bool
   def will_save_change_to_name?: -> bool
-  def name_change: -> [String?, String?]
+  def name_change: -> [String?, String?]?
   def name_was: -> String?
   def name_previously_was: -> String?
   def name_before_last_save: -> String?

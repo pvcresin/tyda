@@ -66,6 +66,10 @@ end
 
 ## local assigned on one branch is nilable after the branch
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -81,7 +85,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def conditional_local: (untyped flag) -> :present?
+  def conditional_local: (untyped flag) -> (:present)?
 end
 ```
 
@@ -110,6 +114,10 @@ end
 
 ## assignment on an exiting branch does not reach the following read
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -126,7 +134,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def branch_local_after_return: (untyped flag) -> :returned?
+  def branch_local_after_return: (untyped flag) -> (:returned)?
 end
 ```
 

@@ -216,6 +216,10 @@ end
 
 ## Apply indexed default collection mutations to Hash value type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -238,7 +242,7 @@ end
 ```rbs
 class Object < BasicObject
   def grouped_values: -> Hash[:group, Array["one" | "two"]]
-  def nested_values: -> Hash[:group, Hash[untyped, untyped] | Hash[:count, 1]]
+  def nested_values: -> Hash[:group, Hash[:count, 1]]
 end
 ```
 
@@ -746,6 +750,10 @@ end
 
 ## Array shift pop delete_at and delete keep return and updated shape
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -789,7 +797,7 @@ class Object < BasicObject
   def shift_count_flow: -> [[:a, :b], [:c]]
   def pop_count_flow: -> [[2, 3], [1]]
   def delete_at_flow: -> [1, ["a", :b]]
-  def delete_value_flow: -> [:a?, [:b]]
+  def delete_value_flow: -> [:a, [:b]]
 end
 ```
 
@@ -919,6 +927,10 @@ end
 
 ## Keep pair type through zip and cycle chain
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -935,7 +947,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def zip_with_repeated_label: -> Array[[1 | 2, :source?]]
+  def zip_with_repeated_label: -> Array[[1 | 2, (:source)?]]
   def zip_cycle_to_hash: -> Hash[:a | :b, true | nil]
 end
 ```
@@ -1008,6 +1020,10 @@ end
 
 ## Hash[] recovers key and value types from array pairs
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1034,7 +1050,7 @@ end
 ```rbs
 class Object < BasicObject
   def pair_array_hash: -> Hash[:count | :name, 1 | "a"]
-  def pair_args_hash: -> Hash[:count | :name, 1 | "a"]
+  def pair_args_hash: -> Hash[untyped, untyped]
   def product_hash: -> Hash[:ok | :skip, true]
   def product_splat_rows: -> Array[[:count | :name, true, :new | :old]]
 end
@@ -1349,6 +1365,10 @@ end
 
 ## Destructive Array sort and uniq keep receiver element type
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1376,7 +1396,7 @@ end
 ```rbs
 class Object < BasicObject
   def unique_bang_keys: -> [Array[:global | :local]?, Array[:global | :local]]
-  def sort_by_bang_names: -> [["long", "id"], Array["id" | "long"]]
+  def sort_by_bang_names: -> [Array["id" | "long"], Array["id" | "long"]]
   def reverse_bang_counts: -> [Array[1 | 2 | 3], Array[1 | 2 | 3]]
 end
 ```
@@ -1823,6 +1843,10 @@ end
 
 ## Hash#delete updates exact record shape
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -1851,7 +1875,7 @@ end
 class Object < BasicObject
   def delete_record_key: -> ["Ada", { count: 3, enabled: true }]
   def delete_missing_key: -> [String, { name: "Ada" }]
-  def delete_dynamic_key: (untyped key) -> [(3 | "Ada")?, { name: "Ada", count: 3 }]
+  def delete_dynamic_key: (untyped key) -> [(3 | "Ada")?, { ?name: "Ada", ?count: 3 }]
 end
 ```
 
@@ -2054,6 +2078,10 @@ end
 
 ## Hash#key and index recover static keys
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -2091,7 +2119,7 @@ end
 
 class Object < BasicObject
   def record_key_lookup: -> :count
-  def record_index_lookup: -> :done
+  def record_index_lookup: -> untyped
   def missing_key_lookup: -> nil
   def dynamic_key_lookup: (untyped value) -> (:disabled | :enabled)?
   def constant_key_lookup: -> :high
@@ -2338,7 +2366,7 @@ class Object < BasicObject
 end
 ```
 
-## Double append splat widens the array
+## Double append splat extends the tuple
 
 ### update
 

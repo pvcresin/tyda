@@ -447,6 +447,10 @@ end
 
 ## Heredoc
 
+```yaml
+known_issue: true
+```
+
 ### update
 
 ```ruby
@@ -463,7 +467,7 @@ end
 
 ```rbs
 class Object < BasicObject
-  def heredoc_test: -> String
+  def heredoc_test: -> "Hello\nWorld\n"
 end
 ```
 

@@ -110,7 +110,6 @@ end
 
 ```rbs
 module M
-  def h: (Integer x) -> String
-  def self.h: (Integer x) -> String
+  def self?.h: (Integer x) -> String
 end
 ```
