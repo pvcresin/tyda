@@ -54,7 +54,7 @@ futures = "0.3"
 rmcp = { version = "3.4.1", default-features = false, features = ["client", "transport-child-process"] }
 tempfile = "3.26.0"
 tower = "0.5"
-walkdir = "2"
+walkdir = "3"
 
 [dev-dependencies.cargo-husky]
 version = "1.5.0"
